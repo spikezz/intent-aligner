@@ -1,0 +1,5 @@
+# Synthetic placeholders. Copy to sessions.yaml and fill in local values.
+# Session identifiers are local CLI prefixes. Explicit offsets avoid timezone ambiguity.
+- platform: claude
+  session: replace-with-local-session-prefix
+  intent_start: 2000-01-01T12:00:00+00:00

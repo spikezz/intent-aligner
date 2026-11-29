@@ -1,0 +1,60 @@
+# Synthetic example, not extracted from a conversation.
+meta:
+  topic: T001
+  graph:
+    nodes:
+      I001:
+        type: intent
+        actor: user
+        label: Run the demo tests.
+      G001:
+        type: aggregate
+        label: Execute the demo test suite.
+      O001:
+        type: aggregate_observation
+        aggregate: G001
+        label: All demo tests passed.
+    edges:
+      - from: G001
+        to: I001
+        relation: serves
+        span: S002
+        evidence: [[0, r, 0, 19]]
+      - from: O001
+        to: I001
+        relation: satisfies
+        evidence: [[2, d, 0, 22]]
+  tool_intents:
+    G001:
+      L001: Run pytest on the demo suite.
+  tool_pairs:
+    G001:
+      - tool_use_id: demo-call
+        call: python -m pytest
+        result: All demo tests passed.
+spans:
+  - id: S001
+    kind: user_text
+    source:
+      merged_file: corpus/merged/claude-demo.jsonl
+      session: demo-session
+      uuid: demo-message
+      timestamp: '2000-01-01T12:00:00+00:00'
+    chars: [0, 19]
+    text: Run the demo tests.
+    intents:
+      - id: I001
+        evidence: [[0, r, 0, 19]]
+        explicit: true
+  - id: S002
+    kind: tool_calls
+    source:
+      merged_file: corpus/merged/claude-demo.jsonl
+      session: demo-session
+      tool_use_ids: [demo-call]
+      timestamp: '2000-01-01T12:01:00+00:00'
+    text: python -m pytest
+    intents:
+      - id: L001
+        evidence: [[1, r, 0, 16]]
+        explicit: true

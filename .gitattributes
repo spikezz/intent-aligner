@@ -1,0 +1,4 @@
+/.github export-ignore
+/.githooks export-ignore
+/tests export-ignore
+/scripts/privacy_check.py export-ignore

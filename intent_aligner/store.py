@@ -1,0 +1,651 @@
+"""Topic store files and the builder that fills them as the pointer walks.
+
+The YAML shape is the one docs/public/storage.md defines; the models below are
+that shape, and the synthetic examples/topic.yaml load through them. The builder
+is a pure fold over the units and their records, so a resumed run rebuilds the same
+stores by replaying assignments.jsonl.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Annotated, Literal
+
+import attrs
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+
+from intent_aligner.evidence import Pointers
+from intent_aligner.units import Item, Speech, ToolCall, UserSignal
+from intent_aligner.window import Digests, ToolCompression, resolve_address
+
+STORE_HEADER = "# 结构和填写规则见 docs/public/storage.md（路径相对于工具根目录）\n"
+UNASSIGNED_FILE = "unassigned.yaml"
+EVIDENCE_FILE = "evidence.jsonl"
+
+Relation = Literal["serves", "satisfies", "blocks", "triggers", "responds"]
+
+
+class IntentNode(BaseModel):
+    """An intent someone stated in a topic's registry; `label` is its one standard text.
+
+    `done_when_said` marks an intent that saying it already did, which is done from the start.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["intent"] = "intent"
+    actor: Literal["user", "ai"] = "user"
+    label: str = Field(min_length=1)
+    done_when_said: Literal[True] | None = None
+
+
+class AggregateNode(BaseModel):
+    """What a run of tool calls is doing, at the level of a speech.
+
+    Tool-call intents are too low-level for the graph; `Meta.tool_intents` lists them
+    under their aggregate.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["aggregate"] = "aggregate"
+    label: str = Field(min_length=1)
+
+
+class ObservationSource(BaseModel):
+    """The record an observation came from; `tool_use_id` only for tool results."""
+
+    model_config = ConfigDict(frozen=True)
+
+    uuid: str
+    tool_use_id: str | None = None
+
+
+class AggregateObservationNode(BaseModel):
+    """How the tool calls of `aggregate` have turned out so far; only the latest state."""
+
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["aggregate_observation"] = "aggregate_observation"
+    aggregate: str
+    label: str = Field(min_length=1)
+
+
+class ObservationNode(BaseModel):
+    """A pushed observation that moved the trajectory, or one whose extraction failed."""
+
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["observation"] = "observation"
+    label: str = Field(min_length=1)
+    source: ObservationSource
+    needs_review: Literal[True] | None = None
+
+
+Node = Annotated[
+    IntentNode | AggregateNode | AggregateObservationNode | ObservationNode,
+    Field(discriminator="type"),
+]
+
+
+class Edge(BaseModel):
+    """A relation between two nodes of one topic.
+
+    `span` is the span that set it up; satisfies and blocks come from an observation,
+    which has no span, so theirs is None. `via` lists the tool-call intents of the one
+    step that set up an edge of an aggregate that already had a node: the edge is about
+    that step, not the whole aggregate. A span can merge several steps of one aggregate,
+    so `span` alone cannot tell.
+    """
+
+    model_config = ConfigDict(frozen=True, populate_by_name=True)
+
+    from_: str = Field(alias="from")
+    to: str
+    relation: Relation
+    span: str | None = None
+    via: list[str] | None = None
+    evidence: Pointers
+
+
+class Graph(BaseModel):
+    """A topic's intent graph; its intent nodes are also the topic's intent registry."""
+
+    model_config = ConfigDict(frozen=True)
+
+    nodes: dict[str, Node] = Field(default_factory=dict)
+    edges: list[Edge] = Field(default_factory=list)
+
+
+class ToolPair(BaseModel):
+    """A tool call and its result; `result` is the level-1 summary of the result."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tool_use_id: str
+    call: str
+    result: str
+
+
+class Meta(BaseModel):
+    """`topic` is None for the unassigned file.
+
+    `tool_intents` maps aggregate id -> tool-call intent id -> its text, and `tool_pairs`
+    aggregate id -> its calls with their results. They sit outside `graph` because the
+    graph goes into every call's header and these do not.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    topic: str | None
+    graph: Graph = Field(default_factory=Graph)
+    tool_intents: dict[str, dict[str, str]] = Field(default_factory=dict)
+    tool_pairs: dict[str, list[ToolPair]] = Field(default_factory=dict)
+
+
+class SpanSource(BaseModel):
+    """Where a span's content is in the merged conversation.
+
+    A user text or user signal span names its record by `uuid`; a tool call span names
+    its calls by `tool_use_ids`; a rejection also names the rejected call.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    merged_file: str
+    session: str
+    uuid: str | None = None
+    tool_use_ids: list[str] | None = None
+    tool_use_id: str | None = None
+    timestamp: str
+
+
+class SpanIntent(BaseModel):
+    """How intent `id` shows up in one span; `note` gives the grounds of an inferred one."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    evidence: Pointers
+    explicit: bool
+    note: str | None = None
+
+
+class Span(BaseModel):
+    """A stretch of the timeline over which the intent set does not change."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    kind: Literal["user_text", "ai_text", "tool_calls", "user_signal"]
+    source: SpanSource
+    chars: tuple[int, int] | None = None
+    text: str
+    intents: list[SpanIntent]
+    note: str | None = None
+    needs_review: Literal[True] | None = None
+
+
+class TopicStore(BaseModel):
+    """One topic file, or the unassigned file."""
+
+    model_config = ConfigDict(frozen=True)
+
+    meta: Meta
+    spans: list[Span] = Field(default_factory=list)
+
+
+def load_store(path: Path) -> TopicStore:
+    """Read and validate one store file."""
+    return TopicStore.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+
+
+def completed(graph: Graph) -> set[str]:
+    """The intents done when said and what a satisfies edge points at, which the header shows as done."""
+    said = {
+        node_id
+        for node_id, node in graph.nodes.items()
+        if isinstance(node, IntentNode) and node.done_when_said
+    }
+    return said | {e.to for e in graph.edges if e.relation == "satisfies"}
+
+
+def graph_with_status(
+    graph: Graph,
+    evidence_ids: Mapping[Pointers, str],
+    expanded: Mapping[str, int],
+    resolve: Callable[[Pointers], str],
+) -> dict[str, object]:
+    """The graph as a call's header shows it: each intent and aggregate with its status.
+
+    Each edge's evidence is shown as its id in `evidence_ids`, so the header grows by an
+    id per edge instead of an excerpt; the store and the evidence table hold its source ranges.
+    An edge whose id is in `expanded` shows its excerpt and the round that expanded it.
+    """
+    done = completed(graph)
+    # Calls are not shown tool-call intents, so `via` would be ids they cannot read.
+    data = graph.model_dump(
+        by_alias=True, exclude_none=True, exclude={"edges": {"__all__": {"via"}}}
+    )
+    for node_id, node in data["nodes"].items():
+        if node["type"] in ("intent", "aggregate"):
+            node["status"] = "已完成" if node_id in done else "待完成"
+    for edge, original in zip(data["edges"], graph.edges, strict=True):
+        evidence_id = evidence_ids[original.evidence]
+        if evidence_id in expanded:
+            edge["evidence"] = resolve(original.evidence)
+            edge["expanded_round"] = expanded[evidence_id]
+        else:
+            edge["evidence"] = evidence_id
+    return data
+
+
+class EvidenceEntry(BaseModel):
+    """One line of evidence.jsonl: the header ID and the ranges from which to recover its text."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    evidence: Pointers
+
+
+class _TopicDumper(yaml.SafeDumper):
+    """Keep fixed-column addresses and character ranges compact in the YAML file."""
+
+
+def _inline_tuple(dumper: yaml.SafeDumper, value: tuple[object, ...]) -> yaml.SequenceNode:
+    return dumper.represent_sequence("tag:yaml.org,2002:seq", value, flow_style=True)
+
+
+_TopicDumper.add_representer(tuple, _inline_tuple)
+
+
+def dump_store(store: TopicStore) -> str:
+    """The store as YAML in the field order of the format, leaving out unset fields."""
+    TopicStore.model_validate(store.model_dump(by_alias=True))
+    data = store.model_dump(by_alias=True, exclude_none=True)
+    # The unassigned file says `topic: null` rather than leaving the key out.
+    data["meta"] = {"topic": store.meta.topic, **data["meta"]}
+    if not store.meta.tool_intents:
+        del data["meta"]["tool_intents"]
+    if not store.meta.tool_pairs:
+        del data["meta"]["tool_pairs"]
+    return STORE_HEADER + yaml.dump(data, Dumper=_TopicDumper, allow_unicode=True, sort_keys=False)
+
+
+@attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
+class _OpenToolSpan:
+    """The last tool call span, which the next call may still join."""
+
+    topic: str | None
+    position: int
+    aggregates: frozenset[str]
+    item_index: int
+
+
+@attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
+class _Call:
+    """What a tool call's result is paired with: the call's text and its aggregates."""
+
+    text: str
+    aggregates: frozenset[str]
+
+
+@attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
+class PendingObservation:
+    """A pushed observation without a node, a candidate for a later triggers edge.
+
+    `text` is call D's summary, which becomes the node's label once an edge names it.
+    """
+
+    topic: str
+    text: str
+    source: ObservationSource
+
+
+@attrs.define(slots=True, kw_only=True)
+class Stores:
+    """Every store of one run, filled unit by unit; ids are global across topics.
+
+    `None` keys the unassigned file. Merging a tool call into the span before it
+    needs the timeline, to see that nothing the user or the AI said came between.
+    """
+
+    merged_file: str
+    items: Sequence[Item]
+    stores: dict[str | None, TopicStore] = attrs.field(factory=dict)
+    intents: int = 0
+    aggregates: int = 0
+    tool_intents: int = 0
+    spans: int = 0
+    observations: int = 0
+    digests: Digests = attrs.field(factory=Digests)
+    compressions: Sequence[ToolCompression] = attrs.field(factory=tuple)
+    evidence_ids: dict[Pointers, str] = attrs.field(factory=dict)
+    pending: dict[int, PendingObservation] = attrs.field(factory=dict)
+    _calls: dict[str, _Call] = attrs.field(factory=dict)
+    _open_tool_span: _OpenToolSpan | None = None
+
+    def next_intent_id(self, offset: int = 0) -> str:
+        """The id the intent registered `offset` places after the next one will take."""
+        return f"I{self.intents + offset + 1:03d}"
+
+    def topic_nodes(self, topic: str) -> dict[str, Node]:
+        """The nodes of `topic`'s graph so far."""
+        return self.stores[topic].meta.graph.nodes
+
+    def open_topic(self, topic: str) -> None:
+        """Start the empty store of a newly opened topic."""
+        self.stores[topic] = TopicStore(meta=Meta(topic=topic))
+
+    def next_aggregate_id(self, offset: int = 0) -> str:
+        """The id the aggregate registered `offset` places after the next one will take."""
+        return f"G{self.aggregates + offset + 1:03d}"
+
+    def next_tool_intent_id(self, offset: int = 0) -> str:
+        """The id the tool-call intent registered `offset` places after the next will take."""
+        return f"L{self.tool_intents + offset + 1:03d}"
+
+    def next_observation_id(self, offset: int = 0) -> str:
+        """The observation id `offset` places after the last one given out."""
+        return f"O{self.observations + 1 + offset:03d}"
+
+    def aggregates_of(self, tool_use_id: str) -> list[str]:
+        """The aggregates of a tool call in id order; empty when the call has none."""
+        call = self._calls.get(tool_use_id)
+        return sorted(call.aggregates) if call is not None else []
+
+    def aggregate_observation(self, topic: str, aggregate: str) -> str | None:
+        """The id of `aggregate`'s observation node, None before its first result."""
+        for node_id, node in self.topic_nodes(topic).items():
+            if isinstance(node, AggregateObservationNode) and node.aggregate == aggregate:
+                return node_id
+        return None
+
+    def add_tool_pair(self, topic: str, tool_use_id: str, result: str) -> None:
+        """List the call and its result under each of the call's aggregates."""
+        call = self._calls[tool_use_id]
+        pair = ToolPair(tool_use_id=tool_use_id, call=call.text, result=result)
+        store = self.stores[topic]
+        pairs = dict(store.meta.tool_pairs)
+        for aggregate in sorted(call.aggregates):
+            pairs[aggregate] = [*pairs.get(aggregate, []), pair]
+        self.stores[topic] = store.model_copy(
+            update={"meta": store.meta.model_copy(update={"tool_pairs": pairs})}
+        )
+
+    def set_aggregate_observation(
+        self, topic: str, node_id: str, aggregate: str, label: str
+    ) -> None:
+        """Put the latest text on the node and drop its old satisfies and blocks edges.
+
+        The caller adds the edges of the new text, so an intent the latest text no
+        longer satisfies goes back to pending.
+        """
+        if node_id not in self.topic_nodes(topic):
+            if node_id != self.next_observation_id():
+                raise AssertionError(
+                    f"Registering {node_id} when the next id is {self.next_observation_id()}."
+                )
+            self.observations += 1
+        self._add_node(topic, node_id, AggregateObservationNode(aggregate=aggregate, label=label))
+        store = self.stores[topic]
+        kept = [
+            e
+            for e in store.meta.graph.edges
+            if e.from_ != node_id or e.relation not in ("satisfies", "blocks")
+        ]
+        graph = store.meta.graph.model_copy(update={"edges": kept})
+        self.stores[topic] = store.model_copy(
+            update={"meta": store.meta.model_copy(update={"graph": graph})}
+        )
+
+    def add_observation(
+        self,
+        topic: str | None,
+        node_id: str,
+        label: str,
+        source: ObservationSource,
+        *,
+        review: bool,
+    ) -> None:
+        """Add an observation node; `node_id` must be the next global id."""
+        if node_id != self.next_observation_id():
+            raise AssertionError(
+                f"Registering {node_id} when the next id is {self.next_observation_id()}."
+            )
+        node = ObservationNode(label=label, source=source, needs_review=True if review else None)
+        self._add_node(topic, node_id, node)
+        self.observations += 1
+
+    def resolve(self, evidence: Pointers) -> str:
+        """The text the evidence's ranges cut from the representations the calls were shown."""
+        return "…".join(
+            resolve_address(p, self.items, self.digests, self.compressions) for p in evidence
+        )
+
+    def add_edges(self, topic: str | None, edges: Sequence[Edge]) -> None:
+        """Append `edges`, leaving out any whose ends and relation are already recorded.
+
+        An appended edge's evidence gets the next global id the first time its address is
+        seen; edges quoting the same ranges share the id.
+        """
+        store = self._store(topic)
+        kept = list(store.meta.graph.edges)
+        seen = {(e.from_, e.to, e.relation) for e in kept}
+        for edge in edges:
+            if (edge.from_, edge.to, edge.relation) not in seen:
+                seen.add((edge.from_, edge.to, edge.relation))
+                kept.append(edge)
+                self.evidence_ids.setdefault(edge.evidence, f"E{len(self.evidence_ids) + 1:03d}")
+        graph = store.meta.graph.model_copy(update={"edges": kept})
+        self.stores[topic] = store.model_copy(
+            update={"meta": store.meta.model_copy(update={"graph": graph})}
+        )
+
+    def register_intent(
+        self,
+        topic: str,
+        node_id: str,
+        label: str,
+        actor: Literal["user", "ai"],
+        done_when_said: bool,
+    ) -> None:
+        """Add speech or signal intent `node_id` to `topic`'s registry; it must be the next global id."""
+        if node_id != self.next_intent_id():
+            raise AssertionError(
+                f"Registering {node_id} when the next id is {self.next_intent_id()}."
+            )
+        node = IntentNode(label=label, actor=actor, done_when_said=done_when_said or None)
+        self._add_node(topic, node_id, node)
+        self.intents += 1
+
+    def register_aggregate(self, topic: str, node_id: str, label: str) -> None:
+        """Add aggregate `node_id` to `topic`'s graph; it must be the next global id."""
+        if node_id != self.next_aggregate_id():
+            raise AssertionError(
+                f"Registering {node_id} when the next id is {self.next_aggregate_id()}."
+            )
+        self._add_node(topic, node_id, AggregateNode(label=label))
+        self.aggregates += 1
+
+    def register_tool_intent(self, topic: str, aggregate: str, intent_id: str, text: str) -> None:
+        """List tool-call intent `intent_id` under `aggregate`; it must be the next global id."""
+        if intent_id != self.next_tool_intent_id():
+            raise AssertionError(
+                f"Registering {intent_id} when the next id is {self.next_tool_intent_id()}."
+            )
+        store = self.stores[topic]
+        members = store.meta.tool_intents.get(aggregate, {})
+        mapping = {**store.meta.tool_intents, aggregate: {**members, intent_id: text}}
+        self.stores[topic] = store.model_copy(
+            update={"meta": store.meta.model_copy(update={"tool_intents": mapping})}
+        )
+        self.tool_intents += 1
+
+    def _store(self, topic: str | None) -> TopicStore:
+        return self.stores.get(topic) or TopicStore(meta=Meta(topic=topic))
+
+    def _add_node(self, topic: str | None, node_id: str, node: Node) -> None:
+        store = self._store(topic)
+        nodes = {**store.meta.graph.nodes, node_id: node}
+        graph = store.meta.graph.model_copy(update={"nodes": nodes})
+        self.stores[topic] = store.model_copy(
+            update={"meta": store.meta.model_copy(update={"graph": graph})}
+        )
+
+    def add_speech_text(
+        self,
+        topic: str | None,
+        message: Speech,
+        chars: tuple[int, int],
+        intents: list[SpanIntent],
+        needs_review: bool,
+    ) -> str:
+        """A span for one speech segment, returning its id; the last segment of a speech triggers its coverage check."""
+        source = self._source(message.source.session, message.source.timestamp.isoformat())
+        span = self._span(
+            kind="user_text" if message.speaker == "user" else "ai_text",
+            source=source.model_copy(update={"uuid": message.source.uuid}),
+            chars=chars,
+            text=message.body[chars[0] : chars[1]],
+            intents=intents,
+            needs_review=needs_review,
+        )
+        self._append(topic, span)
+        self._open_tool_span = None
+        if chars[1] == len(message.body):
+            self.check_coverage(message)
+        return span.id
+
+    def add_user_signal(
+        self, topic: str | None, signal: UserSignal, intents: list[SpanIntent], needs_review: bool
+    ) -> str:
+        """A user signal always stands alone; returns its span's id."""
+        source = self._source(signal.source.session, signal.source.timestamp.isoformat())
+        update = {"uuid": signal.source.uuid, "tool_use_id": signal.tool_use_id}
+        span = self._span(
+            kind="user_signal",
+            source=source.model_copy(update=update),
+            text=signal.text,
+            intents=intents,
+            needs_review=needs_review,
+        )
+        self._append(topic, span)
+        self._open_tool_span = None
+        return span.id
+
+    def add_tool_call(
+        self,
+        topic: str | None,
+        call: ToolCall,
+        item_index: int,
+        intents: list[SpanIntent],
+        aggregates: frozenset[str],
+        needs_review: bool,
+    ) -> str:
+        """Join a compatible preceding span, or open a new span for this call.
+
+        The merge compares `aggregates`, the level of what the user says; a joined call
+        adds its id, its text and every one of its tool-call intents.
+        """
+        last = self._open_tool_span
+        if (
+            last is not None
+            and not needs_review
+            and last.topic == topic
+            and last.aggregates == aggregates
+            and self._adjacent(last.item_index, item_index)
+        ):
+            spans = list(self.stores[topic].spans)
+            joined = spans[last.position]
+            assert joined.source.tool_use_ids is not None
+            source = joined.source.model_copy(
+                update={"tool_use_ids": [*joined.source.tool_use_ids, call.tool_use_id]}
+            )
+            spans[last.position] = joined.model_copy(
+                update={
+                    "source": source,
+                    "text": f"{joined.text}\n\n{call.text}",
+                    "intents": [*joined.intents, *intents],
+                }
+            )
+            self.stores[topic] = self.stores[topic].model_copy(update={"spans": spans})
+            self._open_tool_span = attrs.evolve(last, item_index=item_index)
+            self._calls[call.tool_use_id] = _Call(text=call.text, aggregates=aggregates)
+            return joined.id
+        source = self._source(call.source.session, call.source.timestamp.isoformat())
+        span = self._span(
+            kind="tool_calls",
+            source=source.model_copy(update={"tool_use_ids": [call.tool_use_id]}),
+            text=call.text,
+            intents=intents,
+            needs_review=needs_review,
+        )
+        position = self._append(topic, span)
+        self._open_tool_span = (
+            None
+            if needs_review
+            else _OpenToolSpan(
+                topic=topic, position=position, aggregates=aggregates, item_index=item_index
+            )
+        )
+        self._calls[call.tool_use_id] = _Call(text=call.text, aggregates=aggregates)
+        return span.id
+
+    def check_coverage(self, message: Speech) -> None:
+        """Raise when the message's spans across all stores do not tile its body exactly."""
+        chars = sorted(
+            span.chars
+            for store in self.stores.values()
+            for span in store.spans
+            if span.kind in ("user_text", "ai_text")
+            and span.source.uuid == message.source.uuid
+            and span.chars is not None
+        )
+        ends = [0, *(end for _, end in chars)]
+        starts = [start for start, _ in chars]
+        if starts != ends[:-1] or ends[-1] != len(message.body):
+            raise AssertionError(
+                f"The spans of message {message.source.uuid} cover {chars}, not [0, "
+                f"{len(message.body)}) end to end; this is a bug in the span step."
+            )
+
+    def _adjacent(self, before: int, after: int) -> bool:
+        """No speech or user signal lies between the two timeline items."""
+        return not any(
+            isinstance(item, Speech | UserSignal) for item in self.items[before + 1 : after]
+        )
+
+    def _source(self, session: str, timestamp: str) -> SpanSource:
+        return SpanSource(merged_file=self.merged_file, session=session, timestamp=timestamp)
+
+    def _span(self, *, needs_review: bool, **fields: object) -> Span:
+        self.spans += 1
+        return Span.model_validate(
+            {"id": f"S{self.spans:03d}", "needs_review": True if needs_review else None, **fields}
+        )
+
+    def _append(self, topic: str | None, span: Span) -> int:
+        store = self._store(topic)
+        self.stores[topic] = store.model_copy(update={"spans": [*store.spans, span]})
+        return len(store.spans)
+
+
+def write_evidence(path: Path, stores: Stores) -> None:
+    """Write the evidence table, one EvidenceEntry per line in id order."""
+    lines = [
+        EvidenceEntry(id=evidence_id, evidence=address).model_dump_json()
+        for address, evidence_id in stores.evidence_ids.items()
+    ]
+    path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+
+
+def write_stores(topics_dir: Path, stores: Stores, files: dict[str, Path]) -> None:
+    """Write every store: a topic's to its file, the unassigned one to unassigned.yaml."""
+    topics_dir.mkdir(parents=True, exist_ok=True)
+    for topic, store in stores.stores.items():
+        path = files[topic] if topic is not None else topics_dir / UNASSIGNED_FILE
+        path.write_text(dump_store(store), encoding="utf-8")

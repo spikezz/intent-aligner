@@ -1,0 +1,1931 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Run Replay</title>
+<style>
+:root {
+  --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #d9d9d4;
+  --l1: #3b7dd8; --l2: #7a5cc7; --seg: #d08a1e; --loop: #2f9e6a;
+  --ok: #2f9e6a; --bad: #d1453b; --review: #b5179e; --warn: #d08a1e; --pending: #c9c9c3; --active: #111111;
+  --feedback: #cfe2ff; --var: #fbe3c0; --var-ink: #8a5300; --code: #f1f1ee; --signal: #0b6e8a;
+  --I: #4656b8; --A: #0f7d6b; --G: #a86a00; --O: #b3322a;
+  --tk-prompt: #b9b8b2; --tk-think: #7a5cc7; --tk-answer: #c03f8f;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f98; --line: #3a3a36;
+    --pending: #4a4a45; --active: #ffffff; --feedback: #1d3f70; --var: #4a3512; --var-ink: #f0c070;
+    --code: #262624; --signal: #4dbcd8; --I: #99a6f2; --A: #5fd0b5; --G: #e6ac4b; --O: #ef7f75;
+    --tk-prompt: #5f5e59; --tk-think: #a58bea; --tk-answer: #e07bb8;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f98; --line: #3a3a36;
+  --pending: #4a4a45; --active: #ffffff; --feedback: #1d3f70; --var: #4a3512; --var-ink: #f0c070;
+  --code: #262624; --signal: #4dbcd8; --I: #99a6f2; --A: #5fd0b5; --G: #e6ac4b; --O: #ef7f75;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 system-ui, "Noto Sans CJK SC", sans-serif; }
+header { padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 17px; margin: 0 0 4px; }
+.meta { color: var(--muted); font-size: 12px; word-break: break-all; }
+.summary { margin-top: 8px; border-collapse: collapse; font-size: 12px; }
+.summary td, .summary th { border: 1px solid var(--line); padding: 2px 8px; text-align: right; }
+.summary th:first-child, .summary td:first-child { text-align: left; }
+.controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 16px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 3; }
+.controls button { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 4px; padding: 3px 9px; cursor: pointer; font: inherit; }
+.controls button.on { background: var(--ink); color: var(--panel); }
+.controls input[type=range] { flex: 1; min-width: 160px; }
+#counter { font-variant-numeric: tabular-nums; min-width: 110px; }
+.rail { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding: 6px 16px; background: var(--panel); border-bottom: 1px solid var(--line); font-size: 12px; }
+.rail .stop { padding: 1px 8px; border: 1px solid var(--line); border-radius: 3px; color: var(--muted); }
+.rail .stop.on { background: var(--signal); border-color: var(--signal); color: var(--panel); }
+.rail .stop.unsent { border-color: var(--bad); color: var(--bad); }
+.rail .arrow { color: var(--muted); }
+.rail .stop { cursor: pointer; }
+.rail .stop.none { cursor: default; opacity: .45; }
+a.jump, a.nid, .summary td.pick { color: var(--signal); cursor: pointer; text-decoration: underline; }
+#strip { display: block; width: 100%; height: 34px; background: var(--panel); border-bottom: 1px solid var(--line); cursor: pointer; }
+.wrap { padding: 10px 16px; display: grid; gap: 10px; }
+.box { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 10px 12px; min-width: 0; }
+.box > summary { font-weight: 600; cursor: pointer; }
+.note { color: var(--muted); font-size: 12px; margin: 6px 0; max-width: 120ch; }
+#dag { overflow: auto; resize: vertical; margin-top: 6px; }
+#dag text { font-size: 10px; fill: var(--muted); }
+#dag .band { font-size: 12px; font-weight: 600; }
+#dag .node { cursor: pointer; }
+#dag .barrier { stroke: var(--warn); stroke-dasharray: 6 4; stroke-width: 1.2; }
+#dag .bartext { fill: var(--warn); font-size: 11px; }
+#dag .window { fill: none; stroke: var(--muted); stroke-width: 0.8; opacity: 0.35; }
+#dag .chain { fill: none; stroke: var(--muted); stroke-width: 1; }
+#dag .unitText { font-size: 11px; fill: var(--ink); }
+#dag .unitText .unsent { fill: var(--bad); font-weight: 700; }
+#dag tspan.cur { fill: var(--signal); font-weight: 700; }
+#dag .bar { cursor: pointer; }
+#dag .running, .verdict-running { animation: waiting 1.2s ease-in-out infinite alternate; }
+@keyframes waiting { to { opacity: .35; } }
+.verdict-running { background:var(--signal); } .verdict-interrupted, .verdict-unavailable { background:var(--bad); }
+#dag .retries { stroke: var(--ink); stroke-width: 1.5; }
+.legend { font-size: 12px; color: var(--muted); margin: 6px 0; }
+.legend .unsentKey { color: var(--bad); font-weight: 700; }
+.legend .unsentKey:first-child, .legend .sw + .unsentKey { margin-left: 10px; }
+.legend span.sw { display: inline-block; width: 10px; height: 10px; margin: 0 4px 0 10px; vertical-align: -1px; border-radius: 2px; }
+.head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.relayout { margin-left: auto; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 4px; padding: 2px 9px; cursor: pointer; font: inherit; font-size: 12px; }
+.badge { display: inline-block; padding: 0 6px; border-radius: 3px; font-size: 12px; color: #fff; }
+.verdict-accepted { background: var(--ok); } .verdict-rejected { background: var(--warn); } .verdict-failed { background: var(--bad); } .verdict-skip { background: var(--muted); }
+.ftitle { font-size: 15px; font-weight: 600; }
+.kv { font-size: 12px; color: var(--muted); }
+.unit { font-size: 13px; }
+.unit pre { overflow: auto; resize: vertical; }
+.reason.review { background: var(--review); color: #fff; font-weight: 600; }
+.reason { background: var(--feedback); padding: 6px 8px; border-radius: 4px; white-space: pre-wrap; font-size: 12px; margin: 6px 0; }
+.stage { display: grid; grid-template-columns: minmax(0, 1.5fr) 96px minmax(0, 1.1fr) minmax(0, 1fr); align-items: stretch; }
+@media (max-width: 1000px) { .stage { grid-template-columns: minmax(0, 1fr); gap: 8px; } .wire { height: 90px; } .wire::before, .pkt { display: none; } }
+.col { overflow: auto; resize: vertical; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 10px 12px; min-width: 0; transition: border-color .25s; }
+.col.live { border-color: var(--signal); box-shadow: 0 0 0 1px var(--signal); }
+.col h2 { font-size: 12px; color: var(--muted); margin: 0 0 8px; font-weight: 500; }
+.col h3 { font-size: 12px; margin: 10px 0 4px; color: var(--signal); }
+.wire { display: flex; align-items: center; justify-content: center; position: relative; }
+.wire::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 2px; background: var(--line); }
+.wire .end { width: 80px; height: 80px; border: 2px solid var(--line); border-radius: 50%; display: grid; place-items: center; text-align: center; font-size: 11px; line-height: 1.3; background: var(--panel); z-index: 1; overflow-wrap: anywhere; padding: 4px; }
+.wire.busy .end { border-color: var(--signal); animation: pulse 1s infinite; }
+@keyframes pulse { 50% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--signal) 22%, transparent); } }
+.pkt { position: absolute; top: calc(50% - 6px); left: 0; width: 12px; height: 12px; border-radius: 50%; background: var(--signal); opacity: 0; z-index: 2; }
+.pkt.go { animation: go var(--beat) linear forwards; }
+.pkt.back { animation: back var(--beat) linear forwards; }
+@keyframes go { 0% { left: 0; opacity: 1; } 100% { left: calc(50% - 6px); opacity: 1; } }
+@keyframes back { 0% { left: calc(50% - 6px); opacity: 1; } 100% { left: calc(100% - 12px); opacity: 1; } }
+.dim { opacity: .2; transition: opacity .25s; } .dim.lit { opacity: 1; }
+pre { background: var(--code); padding: 8px; border-radius: 4px; white-space: pre-wrap; word-break: break-word; font: 12px/1.45 ui-monospace, "Noto Sans Mono CJK SC", monospace; margin: 0; }
+pre .v { background: var(--var); color: var(--var-ink); }
+pre mark { background: var(--feedback); color: inherit; outline: 1px solid var(--signal); }
+.check { font-size: 12px; padding: 2px 0 2px 20px; position: relative; }
+.check::before { content: "○"; position: absolute; left: 2px; color: var(--muted); }
+.check.ok::before { content: "✓"; color: var(--ok); }
+.check.no::before { content: "✗"; color: var(--bad); }
+.check .where { color: var(--muted); font-size: 11px; }
+.write { font-size: 12px; overflow-wrap: anywhere; }
+.write.bad { color: var(--bad); }
+details.more { margin-top: 8px; font-size: 12px; }
+details.more summary { cursor: pointer; color: var(--muted); }
+#bench { height: 75vh; min-height: 200px; margin-top: 6px; border: 1px solid var(--line); border-radius: 4px; resize: vertical; overflow: hidden; }
+#fullscreen { margin-left: 0; }
+/* The whole page goes full screen, not the graph box: a live update replaces the box, which would end full screen. */
+html:fullscreen .controls { position: fixed; left: 0; right: 0; z-index: 1001; }
+html:fullscreen #gbox { position: fixed; inset: var(--controls-height, 0) 0 var(--callbox-height, 0) 0; z-index: 1000; margin: 0; border-radius: 0; display: flex; flex-direction: column; overflow: auto; background: var(--panel); }
+/* Full screen keeps the current call under the graph, as tall as its content up to 40% of the screen; the graph takes the rest. */
+html:fullscreen #callbox { position: fixed; left: 0; right: 0; bottom: 0; max-height: 40vh; z-index: 1001; margin: 0; border-radius: 0; overflow: auto; box-sizing: border-box; }
+html:fullscreen #benchwrap { flex: 1; display: flex; flex-direction: column; }
+html:fullscreen #bench { flex: 1; height: auto !important; resize: none; }
+#benchwrap { position: relative; }
+#cammode { position: absolute; top: 14px; left: 8px; z-index: 5; font-size: 12px; padding: 2px 8px; border-radius: 4px; background: var(--panel); border: 1px solid var(--line); color: var(--ink); pointer-events: none; }
+#minimap { position: absolute; left: 8px; bottom: 8px; z-index: 5; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); cursor: pointer; }
+#gnote { font-size: 12px; color: var(--muted); margin-top: 6px; overflow-wrap: anywhere; }
+.skip { color: var(--warn); }
+#tokens svg { display: block; width: 100%; height: auto; margin-top: 6px; }
+#tokens svg text { fill: var(--muted); font-size: 11px; }
+#tokens .mark { cursor: pointer; }
+#tokens .tabs { display: flex; gap: 4px; margin: 8px 0 4px; }
+#tokens .tabs button { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 4px; padding: 3px 12px; cursor: pointer; font: inherit; font-size: 13px; }
+#tokens .tabs button.on { background: var(--ink); color: var(--panel); border-color: var(--ink); }
+#tokens .mark.on { stroke: var(--active); stroke-width: 2; }
+#tokens .zoombar { display: flex; gap: 4px; align-items: center; margin-top: 6px; font-size: 12px; color: var(--muted); }
+#tokens .zoombar button { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 4px; padding: 1px 10px; cursor: pointer; font: inherit; }
+#tokBars { cursor: grab; }
+#tokBars.dragging { cursor: grabbing; }
+#tokens select { font: inherit; font-size: 12px; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 4px; }
+#tokens table { border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+#tokens td, #tokens th { border: 1px solid var(--line); padding: 2px 8px; text-align: right; }
+#toktip { position: fixed; pointer-events: none; display: none; z-index: 5; max-width: 340px; padding: 6px 8px; font-size: 12px;
+  background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 4px; box-shadow: 0 2px 8px rgb(0 0 0 / .15); }
+@media (prefers-reduced-motion: reduce) { .pkt { display: none; } .wire.busy .end { animation: none; } * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div id="replay-app">
+<header>
+  <h1>流水线回放</h1>
+  <div class="meta" id="meta"></div>
+  <table class="summary" id="summary"></table>
+</header>
+<div class="controls">
+  <button id="prev">◀</button><button id="play">播放</button><button id="next">▶</button>
+  <input type="range" id="slider" min="0" value="0" aria-label="帧">
+  <span id="counter"></span>
+  <span id="jumps"></span><label id="follow-label" hidden><input type="checkbox" id="follow">跟随最新</label>
+  <button id="speed">1×</button>
+</div>
+<nav class="rail" id="rail" aria-label="流程阶段"></nav>
+<svg id="strip"></svg>
+<div class="wrap">
+  <details class="box" open>
+    <summary>依赖图：哪些任务并行，哪些必须等前面的结果</summary>
+    <p class="note" id="dagnote"></p>
+    <div class="legend">
+      <span class="sw" style="background:var(--pending)"></span>还没有调用
+      <span class="sw" style="background:var(--ok)"></span>已接受（按阶段着色）
+      <span class="sw" style="background:var(--warn)"></span>被驳回或重问
+      <span class="sw" style="background:var(--bad)"></span>失败
+      <span class="sw" style="background:var(--review)"></span>needs_review：任务失败，没有提取出意图
+      <span class="sw" style="background:var(--review);border:2px dashed var(--ink)"></span>needs_review：用了思考顶满的回答，等待复核
+      <span class="unsentKey">红色字母</span>是这个单元没有发给模型的步骤。<span class="unsentKey">G✗</span>：这一步在路线上一定要走，但是没有发出去。<span class="unsentKey">L?</span>：这一步要不要走还不确定，因为决定它的那次模型回答没有拿到
+      <span class="sw" style="background:none;border:2px solid var(--active)"></span>当前
+      <span class="sw" style="background:none;border:1px dashed var(--muted)"></span>没有调用模型
+      · L1 每个工具一对：方块压调用，圆点压结果；结果分几段压时圆点加粗并标段数
+    </div>
+    <div id="dag"></div>
+  </details>
+  <section class="box" id="gbox">
+    <div class="head"><span class="ftitle" id="gtitle"></span><button id="relayout" class="relayout">重新自动排版</button><button id="fullscreen" class="relayout"></button></div>
+    <div class="legend"><span>实线框和实线边：已经写入存储</span> · <span>本单元的改动在提交的那一帧才画出</span> · <span>粗框：这次调用 header 里的候选</span> · <span>虚线大框：一个 topic，框内左边是一条边都没有的节点</span> · <span>“当前单元的意图”和“候选观测”框：header 里还没有登记进图谱的内容</span> · <span style="color:#168254">绿色虚线：这次调用的回答</span> · <span style="color:var(--warn)">橙色边：这次调用展开了依据</span> · <span style="color:var(--I)">I 用户的意图</span> · <span style="color:var(--A)">I AI 的意图</span> · <span style="color:var(--G)">G 工具调用的聚合</span> · <span style="color:var(--O)">O 观测</span> · <span style="color:var(--O)">红色点线 validates：聚合的观测检验这个聚合的意图所带的预期</span></div>
+    <div id="benchwrap"><div id="bench"></div><canvas id="minimap" hidden></canvas><div id="cammode" hidden>自由镜头 · 按 F 跟随</div></div>
+    <p id="gnote"></p>
+  </section>
+  <section class="box" id="callbox">
+    <div class="head"><span class="badge" id="badge"></span><span class="ftitle" id="ftitle"></span><span id="verdict"></span></div>
+    <div class="kv" id="fmeta"></div>
+    <div id="freason"></div>
+    <div class="unit" id="unit"></div>
+  </section>
+  <section class="stage">
+    <div class="col" id="c1"><h2>代码发给端点的请求：普通底色是源码里写死的文字，<span style="background:var(--var);color:var(--var-ink)">橙底</span>是随任务变化的部分，<mark style="background:var(--feedback);color:inherit">蓝框</mark>是重问时追加的反馈</h2><div id="request"></div></div>
+    <div class="wire" id="wire"><div class="pkt" id="pkt"></div><div class="end" id="endpoint"></div></div>
+    <div class="col" id="c2"><h2>模型的回答</h2><div id="reply"></div></div>
+    <div class="col" id="c3"><h2>代码校验与写入</h2><div id="checks"></div></div>
+  </section>
+  <details class="box" id="tokens" open>
+    <summary>token 统计：每次调用用了多少 token，和 header 里图谱的大小</summary>
+    <div class="tabs" id="tokTabs" role="tablist"><button role="tab" data-tab="thinking">思考 token</button><button role="tab" data-tab="context">完整上下文 token</button><button role="tab" data-tab="prompt">提示词 token</button></div>
+    <p class="note" id="tokNote"></p>
+    <div class="legend"><label>调用：<select id="tokAsk"></select></label> <span id="tokCount"></span>
+      <span class="sw" style="background:var(--l1)"></span>第一层压缩<span class="sw" style="background:var(--seg)"></span>切分<span class="sw" style="background:var(--loop)"></span>逐单元抽取
+      · 点一个点或一根柱子跳到那次调用，黑框是当前帧的调用</div>
+    <svg id="tokScatter" viewBox="0 0 1060 400" role="img" aria-label="token 和图谱大小的散点图"></svg>
+    <p class="note legend" id="tokBarsNote"></p>
+    <div class="zoombar" id="tokZoomBar"><button data-zoom="in">+</button><button data-zoom="out">−</button><button data-zoom="home">Home</button><span id="tokBarsRange"></span></div>
+    <svg id="tokBars" viewBox="0 0 1060 360" role="img" aria-label="所有调用的 token 从小到大排列"></svg>
+    <table id="tokTable"></table>
+  </details>
+</div>
+<div id="toktip"></div>
+</div>
+<script>/*GRAPH_LIBRARIES*/</script>
+<script>
+const PAGE = /*PAGE_DATA*/null;
+const REFRESH_SECONDS = /*REFRESH_SECONDS*/null;
+const app = document.getElementById("replay-app");
+const initialMarkup = app.innerHTML;
+const live = document.documentElement.hasAttribute("data-replay-live");
+let following = live && !location.hash;
+const undoSteps = {back: [], forward: []};
+function mountReplay(PAGE, previous) {
+const events = new AbortController();
+let observer;
+const listen = (target,type,handler,options={}) => target.addEventListener(type,handler,{...options,signal:events.signal});
+const STAGES = ["L1", "SEG", "LOOP"];
+const STAGE_NAMES = {L1: "第一层压缩（工具调用和结果）", SEG: "切分发言", LOOP: "逐单元抽取"};
+const STAGE_COLORS = {L1: "var(--l1)", SEG: "var(--seg)", LOOP: "var(--loop)"};
+const ASK_NAMES = {call: "压缩工具调用", result: "压缩工具结果", round: "概括最旧的工具记录", segment: "切分", topic: "T 归入 topic",
+  signal: "A 信号意图", registry: "B 登记意图", aggregate: "G 归入聚合", tool_intent: "L 底层意图", relation: "C 连边", step_relation: "C 连边（聚合的又一步）",
+  outcome: "D 观察结果", outcome_summary: "D 观察结果（摘要）", outcome_update: "D 更新聚合的观测",
+  ...Object.fromEntries(["SEG", "T", "A", "B", "G", "L", "C", "D"].map(c => [`expand_${c}`, `${c === "SEG" ? "切分" : c} 第一阶段：展开证据`]))};
+const LETTER = {topic: "T", signal: "A", registry: "B", aggregate: "G", tool_intent: "L", relation: "C", step_relation: "C", outcome: "D", outcome_summary: "D", outcome_update: "D", round: "压",
+  ...Object.fromEntries(["T", "A", "B", "G", "L", "C", "D"].map(c => [`expand_${c}`, c]))};
+const STOPS = [["L1", "第一层压缩"], ["SEG", "切分"], ["T", "T 归 topic"], ["A", "A 信号意图"], ["B", "B 登记意图"],
+  ["G", "G 归聚合"], ["L", "L 底层意图"], ["C", "C 连边"], ["D", "D 观察结果"]];
+const STOP_NAMES = Object.fromEntries(STOPS);
+const VERDICT_NAMES = {accepted: "已接受", rejected: "被驳回", failed: "失败", running: "正在运行", interrupted: "已中断", unavailable: "回答记录缺失"};
+const calls = PAGE.calls, jobs = PAGE.jobs;
+const jobById = Object.fromEntries(jobs.map(j => [j.id, j]));
+const unitJobs = jobs.filter(j => j.stage === "LOOP");
+let current = 0, beat = 3, timer = null, dueAt = 0, speed = 1;
+
+function esc(s) { return String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c])); }
+function pretty(text) { try { return JSON.stringify(JSON.parse(text), null, 2); } catch { return text ?? ""; } }
+function time(iso) { return iso ? new Date(iso).toLocaleTimeString("zh-CN", {hour12: false}) : "—"; }
+function limitOf(c) { if (c.ask.startsWith("expand_")) return PAGE.attempts.expand; if (c.ask === "round") return PAGE.attempts.L1; return c.ask === "topic" ? PAGE.attempts.topic : PAGE.attempts[c.stage]; }
+function unitOf(id) { return id.startsWith("unit:") ? +id.split(":")[1] : -1; }
+function reviewOf(job) {
+  if (job?.record?.assignment?.review_reason) return job.record.assignment.review_reason;
+  return job?.record?.needs_review ? "切分没有定位到段落结尾，剩下的文本成为一段，意图为空。" : null;
+}
+/* A unit built from a capped answer finished and is marked needs_review too, but it has no
+   review_reason; it is kept apart from failed units, which stopped without intents. */
+function cappedOf(job) {
+  return !reviewOf(job) && job?.record?.assignment?.needs_review ? job.record.assignment.capped_reviews : null;
+}
+function colorOf(c) { return c.verdict === "accepted" ? STAGE_COLORS[c.stage] : c.verdict === "running" ? "var(--signal)" : ["interrupted","failed"].includes(c.verdict) ? "var(--bad)" : "var(--warn)"; }
+/* Python's span offsets are Unicode code points, including for characters outside the BMP. */
+const byCodePoint = (text, start, end) => Array.from(text).slice(start, end).join("");
+const headers = new WeakMap();
+function headerOf(call) {
+  if (!call.header_range) return null;
+  if (!headers.has(call)) headers.set(call, JSON.parse(byCodePoint(call.wire_prompt, ...call.header_range)));
+  return headers.get(call);
+}
+/* A first-stage call's round and the ids its reply asked for (null when the reply is not valid); null for other calls. */
+function expansionOf(c) {
+  if (!c.ask.startsWith("expand_")) return null;
+  const base = c.feedback_at === null ? c.prompt : byCodePoint(c.prompt, 0, c.feedback_at);
+  const round = [...base.matchAll(/^这是第 (\d+) 轮。上一轮展开的编号：/gm)].at(-1);
+  let need = null;
+  try { need = JSON.parse(c.reply).need; } catch { /* an invalid reply asks for nothing */ }
+  return {round: round ? +round[1] : null, need: Array.isArray(need) ? need : null};
+}
+/* The edges a header shows with their evidence expanded, each carrying the round that asked for it. */
+function expandedEdges(header) {
+  const graphs = [...Object.values(header?.graphs ?? {}), ...Object.values(header?.other_graphs ?? {}), ...(header?.graph ? [header.graph] : [])];
+  return graphs.flatMap(g => (g.edges ?? []).filter(e => e.expanded_round !== undefined));
+}
+function expandedLine(c) {
+  const header = headerOf(c);
+  if (!header?.graph && !header?.graphs) return "";
+  const shown = expandedEdges(header);
+  if (!shown.length) return `<div class="kv">这次调用的图谱里没有展开任何边的依据。</div>`;
+  const items = shown.map(e => `${e.from} -${e.relation}-> ${e.to}（第 ${e.expanded_round} 轮要的）`);
+  return `<div class="kv">这次调用的图谱里展开了 ${shown.length} 条边的依据（图谱里画成橙色）：${esc(items.join("；"))}</div>`;
+}
+
+const callsOf = {};
+calls.forEach((c, i) => (callsOf[c.subject] ??= []).push(i));
+/* A call's name with its round or attempt, as a progress-bar cell's tooltip shows it; `before` is the attempt it repeats. */
+function callLabel(c, before) {
+  const ex = expansionOf(c);
+  const retry = before ? ` · 第 ${c.attempt} 次尝试（第 ${before.attempt} 次${before.verdict === "rejected" ? "被驳回" : "没有得到有效回答"}）` : "";
+  if (ex) return `${ASK_NAMES[c.ask]} · 第 ${ex.round ?? "?"} 轮${retry} · ${c.verdict === "running" ? "等待回答" : c.verdict === "unavailable" ? "回答记录缺失" : c.verdict === "interrupted" ? "未收到回答" : ex.need === null ? "回答无效" : ex.need.length ? "要 " + ex.need.join("、") : "不再要新的编号"}`;
+  return ASK_NAMES[c.ask] + retry;
+}
+/* Whether call `c` asks again the question `before` asked: same ask, same round, the next attempt. */
+const repeats = (c, before) => !!before && c.attempt === before.attempt + 1 && c.ask === before.ask
+  && expansionOf(c)?.round === expansionOf(before)?.round;
+/* The calls of one job grouped into logical calls: a first stage's rounds, then the second
+   stage and its retries. A group starts at a first round, where the letter changes, or at a second stage's first
+   attempt that no first round leads to, as when the graph has no edge whose evidence a first stage could ask for.
+   Compression has no first stage, and the passages of one trajectory are one group. */
+function callGroups(own) {
+  const groups = [];
+  let prev = null;
+  for (const i of own) {
+    const c = calls[i], ex = expansionOf(c), letter = LETTER[c.ask] ?? c.stage;
+    const fresh = !prev || (LETTER[prev.ask] ?? prev.stage) !== letter
+      || (ex !== null && ex.round === 1 && c.attempt === 1)
+      || (!ex && !prev.ask.startsWith("expand_") && (prev.ask !== c.ask || (c.attempt === 1 && c.ask !== "round")));
+    if (fresh) groups.push({letter, calls: []});
+    groups.at(-1).calls.push(i);
+    prev = c;
+  }
+  return groups;
+}
+const unsentOf = job => {
+  const sent = new Set((callsOf[job.id] ?? []).map(i => LETTER[calls[i].ask]));
+  return job.route.filter(step => !sent.has(step.replace("?", "")));
+};
+const unsentMark = step => step.endsWith("?") ? step : step + "✗";
+/* The step a unit marked needs_review stopped at without sending it: the first one its route
+   had to take. Null when the unit stopped on a model answer, which has a frame of its own. */
+const stoppedAt = job => reviewOf(job) ? unsentOf(job).find(step => !step.endsWith("?")) ?? null : null;
+
+/* ---------- frames: every call, plus one frame for each extract unit that called nothing,
+   and one after the last call of a unit that stopped at a step it never sent ---------- */
+const called = new Set(calls.map(c => c.subject));
+/* A unit without an assignment has not run yet, so it is waiting, not silent. */
+const silentJobs = jobs.filter(j => !called.has(j.id) && (
+  j.stage === "L1" ? j.record.call || j.record.result :
+  j.stage === "SEG" ? j.record.end != null : j.record.assignment !== null));
+const silentUnits = silentJobs.filter(j => j.stage === "LOOP");
+const frames = [];
+{
+  let next = 0;
+  const flushBefore = u => { while (next < silentUnits.length && unitOf(silentUnits[next].id) < u) frames.push({skip: silentUnits[next++]}); };
+  calls.forEach((c, i) => {
+    if (c.stage === "LOOP") flushBefore(unitOf(c.subject));
+    frames.push({call: c, i});
+    const job = jobById[c.subject];
+    if (c.stage === "LOOP" && callsOf[c.subject].at(-1) === i && stoppedAt(job)) frames.push({skip: job, unsent: stoppedAt(job)});
+  });
+  flushBefore(Infinity);
+}
+/* ---------- jumping from what a frame shows to the frames behind it ---------- */
+const frameOfCall = [], firstFrameOf = {}, lastFrameOf = {};
+frames.forEach((f, k) => {
+  if (f.call) frameOfCall[f.i] = k;
+  const id = f.call?.subject ?? f.skip.id;
+  firstFrameOf[id] ??= k; lastFrameOf[id] = k;
+});
+const jobOfFrame = f => f.call ? jobById[f.call.subject] : f.skip;
+const letterOf = f => f.call ? (f.call.stage === "LOOP" ? LETTER[f.call.ask] : f.call.stage) : null;
+/* The next frame after the current one that passes `test`, wrapping around, so repeated clicks step through all of them. */
+function nextFrame(test) {
+  for (let step = 1; step <= frames.length; step++) { const k = (current + step) % frames.length; if (test(frames[k], k)) return k; }
+  return -1;
+}
+const frameLink = (k, text) => `<a class="jump" data-frame="${k}">${esc(text)}</a>`;
+listen(document,"click", e => { const a = e.target.closest("a[data-frame]"); if (a) go(+a.dataset.frame); });
+
+function frameTime(k) {
+  for (let n = k; n >= 0; n--) { const c = frames[n].call; if (c) return new Date(c.started ?? c.ended).getTime(); }
+  return new Date(calls[0]?.ended ?? 0).getTime();
+}
+
+/* ---------- header ---------- */
+document.getElementById("meta").innerHTML =
+  `运行目录 ${esc(PAGE.directory)}<br>对话 ${esc(PAGE.merged)}<br>模型 ${esc(PAGE.backend)} / ${esc(PAGE.model)} · ` +
+  "调用来自 calls.jsonl" +
+  Object.entries(calls.reduce((m, c) => (c.origin && (m[c.origin] = (m[c.origin] ?? 0) + 1), m), {}))
+    .map(([dir, n]) => `<br>其中 ${n} 次调用由运行目录 ${esc(dir)} 发出，这次运行沿用了它写出的结果`).join("");
+
+(function summary() {
+  const picks = [];
+  const cell = (n, test, span) => {
+    const usable = n > 0 && frames.some(test);
+    if (usable) picks.push(test);
+    return `<td${span ? ` colspan="${span}"` : ""}${usable ? ` class="pick" data-pick="${picks.length - 1}" title="点击跳到下一个"` : ""}>${n}${span ? " 个" : ""}</td>`;
+  };
+  const rows = {};
+  for (const c of calls) {
+    const r = rows[c.stage + "|" + c.ask] ??= {stage: c.stage, ask: c.ask, n: 0, retry: 0, rejected: 0, failed: 0};
+    r.n++; if (c.attempt > 1) r.retry++; if (c.verdict === "rejected") r.rejected++; if (c.verdict === "failed") r.failed++;
+  }
+  const silent = {}, review = {};
+  const capped = {};
+  for (const j of jobs) if (reviewOf(j)) review[j.stage] = (review[j.stage] ?? 0) + 1;
+  for (const j of jobs) if (cappedOf(j)) capped[j.stage] = (capped[j.stage] ?? 0) + 1;
+  for (const j of silentJobs) silent[j.stage] = (silent[j.stage] ?? 0) + 1;
+  let html = "<tr><th>阶段</th><th>调用</th><th>次数</th><th>其中重试</th><th>被驳回</th><th>失败</th></tr>", total = 0;
+  for (const s of STAGES) {
+    for (const r of Object.values(rows).filter(r => r.stage === s)) {
+      total += r.n;
+      const of = f => f.call?.stage === s && f.call.ask === r.ask;
+      html += `<tr><td>${STAGE_NAMES[s]}</td><td>${ASK_NAMES[r.ask]}</td>${cell(r.n, of)}${cell(r.retry, f => of(f) && f.call.attempt > 1)}` +
+        `${cell(r.rejected, f => of(f) && f.call.verdict === "rejected")}${cell(r.failed, f => of(f) && f.call.verdict === "failed")}</tr>`;
+    }
+    if (silent[s]) html += `<tr><td>${STAGE_NAMES[s]}</td><td>没有调用模型的任务</td>${cell(silent[s], f => f.skip?.stage === s && !f.unsent, 4)}</tr>`;
+    if (review[s]) html += `<tr style="color:var(--review);font-weight:600"><td>${STAGE_NAMES[s]}</td><td>needs_review 的任务</td>` +
+      `${cell(review[s], (f, k) => { const j = jobOfFrame(f); return j?.stage === s && !!reviewOf(j) && lastFrameOf[j.id] === k; }, 4).replace("</td>", `，共 ${jobs.filter(j => j.stage === s).length} 个任务</td>`)}</tr>`;
+    if (capped[s]) html += `<tr style="color:var(--review)"><td>${STAGE_NAMES[s]}</td><td>用了思考顶满的回答、等待复核的任务</td>` +
+      `${cell(capped[s], (f, k) => { const j = jobOfFrame(f); return j?.stage === s && !!cappedOf(j) && lastFrameOf[j.id] === k; }, 4)}</tr>`;
+  }
+  html += `<tr><th>合计</th><th></th><th>${total}</th><th colspan="3"></th></tr>`;
+  document.getElementById("summary").innerHTML = html;
+  document.getElementById("summary").onclick = e => { const td = e.target.closest("td.pick"); if (!td) return; const k = nextFrame(picks[+td.dataset.pick]); if (k >= 0) go(k); };
+})();
+
+document.getElementById("rail").innerHTML = STOPS.map(([k, v], n) => (n ? '<span class="arrow">→</span>' : "") + `<span class="stop" data-k="${k}" title="点击跳到下一个">${v}</span>`).join("");
+for (const stop of document.querySelectorAll(".rail .stop"))
+  if (!frames.some(f => letterOf(f) === stop.dataset.k)) { stop.classList.add("none"); stop.title = "这次运行没有这一步的调用"; }
+document.getElementById("rail").onclick = e => { const key = e.target.dataset?.k; if (!key) return; const k = nextFrame(f => letterOf(f) === key); if (k >= 0) go(k); };
+document.getElementById("endpoint").textContent = `${PAGE.backend}\n${PAGE.model}`;
+
+/* ---------- controls ---------- */
+const slider = document.getElementById("slider");
+slider.max = Math.max(0, frames.length - 1);
+slider.oninput = () => go(+slider.value);
+document.getElementById("prev").onclick = () => go(current - 1);
+document.getElementById("next").onclick = () => go(current + 1);
+document.getElementById("play").onclick = togglePlay;
+document.getElementById("speed").onclick = e => { speed = speed >= 8 ? 1 : speed * 2; e.target.textContent = speed + "×"; };
+listen(document,"keydown", e => {
+  if (["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
+  if (e.key === "ArrowRight") go(current + 1);
+  else if (e.key === "ArrowLeft") go(current - 1);
+  else if (e.key === " ") { e.preventDefault(); togglePlay(); }
+  else if (cameraCommand(e)) e.preventDefault();
+});
+function beatMs() { return 700 / speed; }
+function stop() { clearTimeout(timer); timer = null; const b = document.getElementById("play"); b.textContent = "播放"; b.classList.remove("on"); document.dispatchEvent(new Event("replay-stopped")); }
+function tick() {
+  beat++;
+  if (beat > 3 || frames[current].skip) {
+    if (current >= frames.length - 1) { stop(); beat = 3; draw(); return; }
+    current++; beat = 0;
+  }
+  draw();
+  /* The camera set off on the frame's first beat, so the last beat waits only for what is left of its tour. */
+  schedule(beat === 3 && dwellFrame === current ? Math.max(beatMs(), cameraSince + cameraDwell / speed - Date.now()) : beatMs());
+}
+function schedule(ms) {
+  const b = document.getElementById("play"); b.textContent = "暂停"; b.classList.add("on");
+  dueAt = Date.now() + ms; timer = setTimeout(tick, ms);
+}
+function togglePlay() {
+  if (timer) return stop();
+  if (current >= frames.length - 1) current = 0;
+  beat = 0; draw();
+  schedule(beatMs());
+}
+function go(k, manual=true) { if (manual && live) { following=false; document.getElementById("follow").checked=false; } stop(); current = Math.max(0, Math.min(frames.length - 1, k)); beat = 3; draw(); }
+document.getElementById("jumps").innerHTML = STAGES.map(s => {
+  const k = frames.findIndex(f => (f.call?.stage ?? f.skip?.stage) === s);
+  return k < 0 ? "" : `<button data-k="${k}" style="border-color:${STAGE_COLORS[s]}">${s}</button>`;
+}).join(" ");
+document.getElementById("jumps").onclick = e => { if (e.target.dataset.k) go(+e.target.dataset.k); };
+
+/* ---------- time strip ---------- */
+const strip = document.getElementById("strip");
+const times = frames.map((f, k) => frameTime(k));
+const t0 = Math.min(...times), t1 = Math.max(...times.concat([t0 + 1]));
+/* A pause longer than GAP_MS (a run resumed later, or level one reused from an earlier run)
+   takes GAP_PX of strip with its length written on it, so the calls keep the width. */
+const GAP_MS = 10 * 60e3, GAP_PX = 110;
+const stamps = [...new Set(times.concat(calls.map(c => new Date(c.started ?? c.ended).getTime())))].sort((a, b) => a - b);
+const gaps = stamps.slice(1).map((b, k) => [stamps[k], b]).filter(([a, b]) => b - a > GAP_MS);
+/* Working time before t, and how many gaps t has passed (a fraction inside one). */
+function position(t) {
+  let busy = t - t0, passed = 0;
+  for (const [a, b] of gaps) {
+    if (t >= b) { busy -= b - a; passed += 1; }
+    else if (t > a) { busy -= t - a; passed += (t - a) / (b - a); }
+  }
+  return [busy, passed];
+}
+const busySpan = Math.max(1, position(t1)[0]);
+function stripX(t, w) {
+  const [busy, passed] = position(t);
+  return 8 + busy / busySpan * Math.max(0, w - 16 - gaps.length * GAP_PX) + passed * GAP_PX;
+}
+const lasting = ms => { const m = Math.round(ms / 60e3); return m >= 60 ? `${Math.floor(m / 60)} 小时 ${m % 60} 分钟` : `${m} 分钟`; };
+function drawStrip() {
+  const w = strip.clientWidth || 800;
+  let svg = "";
+  calls.forEach(c => {
+    const y = 4 + STAGES.indexOf(c.stage) * 6;
+    svg += `<rect x="${stripX(new Date(c.started ?? c.ended).getTime(), w).toFixed(1)}" y="${y}" width="2" height="5" fill="${colorOf(c)}"/>`;
+  });
+  calls.forEach((c, i) => {
+    const job = jobById[c.subject];
+    if ((reviewOf(job) || cappedOf(job)) && callsOf[c.subject].at(-1) === i)
+      svg += `<rect x="${stripX(new Date(c.started ?? c.ended).getTime(), w).toFixed(1)}" y="28" width="2" height="5" fill="var(--review)"${cappedOf(job) ? ' opacity="0.45"' : ""}/>`;
+  });
+  for (const [a, b] of gaps) {
+    const xa = stripX(a, w) + 3, xb = stripX(b, w) - 3;
+    svg += `<rect x="${xa.toFixed(1)}" y="2" width="${Math.max(0, xb - xa).toFixed(1)}" height="30" fill="none" stroke="var(--muted)" stroke-dasharray="3 2"/>` +
+      `<text x="${((xa + xb) / 2).toFixed(1)}" y="21" text-anchor="middle" style="font-size:9px;fill:var(--muted)">停了 ${lasting(b - a)}</text>`;
+  }
+  svg += `<line id="cursor" x1="0" x2="0" y1="0" y2="34" stroke="var(--active)" stroke-width="1.5"/>`;
+  strip.innerHTML = svg;
+}
+strip.onclick = e => {
+  const w = strip.clientWidth, off = k => Math.abs(stripX(times[k], w) - e.offsetX);
+  let best = 0; times.forEach((_, k) => { if (off(k) < off(best)) best = k; });
+  go(best);
+};
+listen(window,"resize", () => { drawStrip(); draw(); });
+
+/* ---------- DAG ---------- */
+const SQ = 10, PAIR = 26, PER_ROW = 4, COL_W = PER_ROW * PAIR + 18, LEFT = 44;
+const SEG_W = 38, SEG_H = 22, SEG_PER_ROW = 3, PER_CHAIN = 8, BW = 132, BH = 38, GX = 14, GY = 14;
+const layout = {};        /* job id -> {x, y, w, h}, the anchor for edges */
+const cells = [];         /* every drawn node: {id, subject, ask} where ask narrows an L1 pair's half */
+const chunksOf = j => j.record?.result?.summaries?.length ?? 0;
+const barCells = [];      /* {i, el id} for every progress-bar cell of a call */
+/* Progress-bar cells for `groups` and `unsent` steps in the box x..x+w at baseline yb:
+   a first-stage round is a short cell, a second stage a tall one, groups apart by a gap.
+   The attempts of one question touch and share an underline, so a retry reads as part of its question. */
+function bar(groups, unsent, x, yb, w, tall, jobId) {
+  const GAP = 4, n = groups.reduce((a, g) => a + g.calls.length, 0) + unsent.length;
+  const gaps = Math.max(0, groups.length + (unsent.length ? 1 : 0) - 1) * GAP;
+  const cw = Math.max(1.5, Math.min(9, (w - gaps) / Math.max(1, n) - 1.5));
+  let out = "", cx = x;
+  groups.forEach((g, k) => {
+    if (k) cx += GAP;
+    let start = null;
+    g.calls.forEach((i, n) => {
+      const c = calls[i], before = repeats(c, calls[g.calls[n - 1]]) ? calls[g.calls[n - 1]] : null;
+      const short = c.ask.startsWith("expand_"), h = short ? Math.round(tall * 0.55) : tall;
+      if (before) cx -= 1.5;
+      else start = cx;
+      out += `<rect class="bar ${c.verdict}" id="b-${i}" data-call="${i}" x="${cx.toFixed(1)}" y="${yb - h}" width="${cw.toFixed(1)}" height="${h}" rx="1"><title>${esc(callLabel(c, before))}</title></rect>`;
+      barCells.push(i);
+      cx += cw;
+      if (before && !repeats(calls[g.calls[n + 1]] ?? c, c))
+        out += `<line class="retries" x1="${start.toFixed(1)}" y1="${yb + 2}" x2="${cx.toFixed(1)}" y2="${yb + 2}"/>`;
+      cx += 1.5;
+    });
+  });
+  if (unsent.length && groups.length) cx += GAP;
+  for (const step of unsent)
+    { out += `<rect class="bar" data-id="${esc(jobId)}" x="${cx.toFixed(1)}" y="${yb - tall}" width="${cw.toFixed(1)}" height="${tall}" rx="1" fill="none" stroke="var(--bad)" stroke-dasharray="2 1.5"><title>${esc(unsentMark(step) + "：没有发给模型")}</title></rect>`; cx += cw + 1.5; }
+  return out;
+}
+(function buildDag() {
+  const first = Math.min(...jobs.map(j => j.column));
+  const col = j => j.column - first;
+  const columns = Math.max(0, ...jobs.filter(j => j.stage !== "LOOP").map(col)) + 1;
+  const by = (s) => { const m = {}; for (const j of jobs.filter(j => j.stage === s)) (m[col(j)] ??= []).push(j); return m; };
+  const tools = by("L1"), segs = by("SEG");
+  const rowsOf = (m, per) => Math.max(1, ...Object.values(m).map(l => Math.ceil(l.length / per)));
+  const out = [], bars = [];
+  let y = 26;
+  const bandLabel = (s, yy) => out.push(`<text class="band" x="4" y="${yy + 10}" style="fill:${STAGE_COLORS[s]}">${s}</text>`);
+  const barrier = (yy, text) => bars.push([yy, text]);
+
+  bandLabel("L1", y);
+  for (const [c, list] of Object.entries(tools)) list.forEach((j, k) => {
+    const x = LEFT + c * COL_W + (k % PER_ROW) * PAIR, yy = y + Math.floor(k / PER_ROW) * 16, n = chunksOf(j);
+    const hasResultCall = (callsOf[j.id] ?? []).some(i => calls[i].ask === "result");
+    layout[j.id] = {x, y: yy, w: 2 * SQ + 2, h: SQ};
+    out.push(`<g><title>${esc(j.id + " " + j.label + "\n方块：压缩调用；圆点：压缩结果" + (n > 1 ? `（分 ${n} 段逐段压缩）` : n || hasResultCall ? "" : "（没有结果概括）") + (callsOf[j.id] ? "" : n ? "\n这次运行没有为它调用模型，沿用的是运行开始前就写好的压缩结果" : "\n还没有这个工具的调用记录"))}</title>`);
+    out.push(`<rect class="node" id="n-${cells.length}" data-id="${esc(j.id)}" data-ask="call" x="${x}" y="${yy}" width="${SQ}" height="${SQ}" rx="1"/>`);
+    cells.push({id: j.id, ask: "call"});
+    if (n || hasResultCall) {
+      out.push(`<rect class="node" id="n-${cells.length}" data-id="${esc(j.id)}" data-ask="result" x="${x + SQ + 2}" y="${yy}" width="${SQ}" height="${SQ}" rx="${SQ / 2}" data-thick="${n > 1 ? 1 : 0}"/>`);
+      cells.push({id: j.id, ask: "result"});
+      if (n > 1) out.push(`<text x="${x + 2 * SQ + 3}" y="${yy + 8}" style="font-size:8px">${n}</text>`);
+    }
+    out.push("</g>");
+  });
+  y += rowsOf(tools, PER_ROW) * 16 + 26;
+  barrier(y - 12, "compress 命令结束后才运行 extract；切分和单元都在主循环里严格一个接一个，每一步读前面写好的图谱");
+
+  bandLabel("SEG", y);
+  for (const [c, list] of Object.entries(segs)) list.forEach((j, k) => {
+    const x = LEFT + c * COL_W + (k % SEG_PER_ROW) * SEG_W, yy = y + Math.floor(k / SEG_PER_ROW) * (SEG_H + 6);
+    layout[j.id] = {x, y: yy, w: SEG_W - 6, h: SEG_H};
+    if (k % SEG_PER_ROW) out.push(`<line class="chain" x1="${x - 6}" y1="${yy + SEG_H / 2}" x2="${x}" y2="${yy + SEG_H / 2}"/>`);
+    out.push(`<rect class="node" id="n-${cells.length}" data-id="${esc(j.id)}" x="${x}" y="${yy}" width="${SEG_W - 6}" height="${SEG_H}" rx="3" fill-opacity="0.25"><title>${esc(j.id + "\n字符 " + j.label)}</title></rect>`);
+    cells.push({id: j.id});
+    out.push(bar(callGroups(callsOf[j.id] ?? []), [], x + 3, yy + SEG_H - 3, SEG_W - 12, SEG_H - 6, j.id));
+  });
+  y += rowsOf(segs, SEG_PER_ROW) * (SEG_H + 6) + 30;
+
+  bandLabel("LOOP", y);
+  unitJobs.forEach((j, k) => {
+    const x = LEFT + (k % PER_CHAIN) * (BW + GX), yy = y + Math.floor(k / PER_CHAIN) * (BH + GY);
+    if (k % PER_CHAIN) out.push(`<line class="chain" x1="${x - GX}" y1="${yy + BH / 2}" x2="${x}" y2="${yy + BH / 2}"/>`);
+    else if (k) out.push(`<path class="chain" d="M${LEFT + (PER_CHAIN - 1) * (BW + GX) + BW / 2},${yy - GY} V${yy - GY / 2} H${x + BW / 2} V${yy}"/>`);
+    layout[j.id] = {x, y: yy, w: BW, h: BH};
+    const own = callsOf[j.id] ?? [];
+    const groups = callGroups(own), unsent = unsentOf(j);
+    const missing = unsent.map((s, n) => `<tspan class="unsent">${(groups.length || n ? "→" : "") + unsentMark(s)}</tspan>`).join("");
+    const sentLetters = groups.map((g, n) => `<tspan data-calls="${g.calls.join(" ")}">${(n ? "→" : "") + g.letter}</tspan>`).join("");
+    const letters = groups.length || missing ? sentLetters + missing : `<tspan>代码直接处理</tspan>`;
+    out.push(`<rect class="node" id="n-${cells.length}" data-id="${esc(j.id)}" x="${x}" y="${yy}" width="${BW}" height="${BH}" rx="3" fill-opacity="0.25"><title>${esc(j.id + " 第 " + (col(j) + first) + " 轮\n" + j.label)}</title></rect>`);
+    out.push(`<text class="unitText" x="${x + 5}" y="${yy + 13}" pointer-events="none">${unitOf(j.id)}·${letters}</text>`);
+    cells.push({id: j.id});
+    if (groups.length || unsent.length) out.push(bar(groups, unsent, x + 5, yy + BH - 5, BW - 10, 14, j.id));
+  });
+  y += Math.ceil(Math.max(1, unitJobs.length) / PER_CHAIN) * (BH + GY) + 6;
+
+  const width = Math.max(LEFT + columns * COL_W, LEFT + PER_CHAIN * (BW + GX)) + 10;
+  let head = "";
+  for (let c = 0; c < columns; c++) head += `<text x="${LEFT + c * COL_W}" y="12">${c + first === 0 ? "首次发言前" : "第 " + (c + first) + " 轮"}</text>`;
+  for (const [yy, text] of bars) head += `<line class="barrier" x1="4" x2="${width}" y1="${yy}" y2="${yy}"/><text class="bartext" x="${LEFT}" y="${yy - 3}">${esc(text)}</text>`;
+  const svg = `<svg width="${width}" height="${y}" role="img" aria-label="任务依赖图">${head}<g id="edges"></g>${out.join("")}</svg>`;
+  document.getElementById("dag").innerHTML = svg;
+  document.getElementById("dag").onclick = e => {
+    if (e.target.dataset?.call !== undefined) return go(frameOfCall[+e.target.dataset.call]);
+    const id = e.target.dataset?.id; if (!id) return;
+    const ask = e.target.dataset.ask;
+    const k = frames.findIndex(f => f.call ? f.call.subject === id && (!ask || f.call.ask === ask) : f.skip.id === id);
+    if (k >= 0) go(k);
+  };
+
+  const toolJobs = jobs.filter(j => j.stage === "L1"), multi = toolJobs.filter(j => chunksOf(j) > 1).length;
+  const l1 = calls.filter(c => c.stage === "L1").length, messages = Object.keys(segs).length;
+  const patterns = {};
+  for (const j of unitJobs) { const p = [...callGroups(callsOf[j.id] ?? []).map(g => g.letter), ...unsentOf(j).map(unsentMark)].join("→") || "不调用"; patterns[p] = (patterns[p] ?? 0) + 1; }
+  const top = Object.entries(patterns).sort((a, b) => b[1] - a[1]).map(([p, n]) => `${p} ${n} 个`).join("，");
+  document.getElementById("dagnote").textContent =
+    (toolJobs.length && !l1 ? `第一层压缩：还没有 L1 模型调用的记录。compress 已经结束时，这说明 ${toolJobs.length} 个工具调用的压缩结果在运行开始前就已经写好，compress 续跑时发现没有缺的，直接结束，所以 L1 一开始就全部标成已完成。` :
+    `第一层压缩：${toolJobs.length} 个工具调用各是一个任务，一共调用模型 ${l1} 次。`) + `任务内部是串行的：先压调用，再压结果，因为压结果的提示词要带上调用的意图；` +
+    `其中 ${multi} 个结果太长，被分成几段逐段压缩（加粗的圆点，旁边的数字是段数）。任务之间互不依赖，可以并行。` +
+    `压缩结束后进入主循环：${messages} 次发言一段一段切，一共切出 ${jobs.filter(j => j.stage === "SEG").length} 段，每切出一段就处理一段。` +
+    `主循环里的 ${unitJobs.length} 个单元严格串行，单元内部的调用也串行。各单元的调用序列：${top}。“压”是提示词放不下时把最旧的工具记录概括成一段。红色的字母是这个单元没有发给模型的步骤：带 ✗ 的是路线上一定要走、但没有发出去的步骤；带 ? 的是要不要走取决于没有拿到的模型回答。单元框和切分方块下面的进度条里，每个格子是一次模型调用：矮格子是第一阶段的一轮（问模型要展开哪些证据），高格子是第二阶段（完成任务）；同一个问题被驳回后重问的几次尝试紧贴在一起，下面画一条横线连起来；格子之间的空隙分开不同的逻辑调用，红色虚线格子是没有发出去的步骤。颜色和图例一样，当前帧的调用加黑框。点格子跳到那次调用，点方块的其他地方跳到这个任务的第一次调用。`;
+})();
+
+function paintDag(f) {
+  const c = f.call, now = c ? c.subject : f.skip.id;
+  const latest = {};
+  const upTo = c ? f.i : (frames.slice(0, current).reverse().find(x => x.call)?.i ?? -1);
+  for (let i = 0; i <= upTo; i++) { latest[calls[i].subject] = calls[i]; latest[calls[i].subject + "|" + calls[i].ask] = calls[i]; }
+  const inFlight = new Set();
+  if (c?.started) {
+    const t = new Date(c.started).getTime();
+    for (const x of calls) if (x.started && new Date(x.started).getTime() <= t && new Date(x.ended).getTime() > t) inFlight.add(x.subject);
+  }
+  const reachedUnit = unitOf(now);
+  cells.forEach((cell, n) => {
+    const el = document.getElementById("n-" + n), j = jobById[cell.id];
+    const last = latest[cell.ask ? cell.id + "|" + cell.ask : cell.id];
+    let fill = "var(--pending)", stroke = "none", dash = "", width = +el.dataset.thick ? 2 : 1;
+    el.classList.toggle("running", last?.verdict === "running");
+    if (last) fill = colorOf(last);
+    const passed = j.stage === "LOOP" ? unitOf(cell.id) <= reachedUnit : STAGES.indexOf(j.stage) < STAGES.indexOf(c?.stage ?? "LOOP");
+    if (!callsOf[cell.id] && j.stage === "L1" && j.record?.[cell.ask]) fill = STAGE_COLORS.L1;
+    else if (!callsOf[cell.id]) {
+      fill = "none"; stroke = passed ? "var(--muted)" : "var(--pending)"; dash = "3 2";
+    }
+    if (reviewOf(j) && (lastFrameOf[cell.id] !== undefined ? current >= lastFrameOf[cell.id] : passed)) { fill = "var(--review)"; dash = ""; }
+    else if (cappedOf(j) && lastFrameOf[cell.id] !== undefined && current >= lastFrameOf[cell.id]) { fill = "var(--review)"; stroke = "var(--ink)"; dash = "3 2"; width = 2; }
+    if (+el.dataset.thick && stroke === "none") stroke = "var(--ink)";
+    if (inFlight.has(cell.id)) { stroke = "var(--active)"; dash = "2 1"; }
+    if (cell.id === now && (!cell.ask || cell.ask === c?.ask)) { stroke = "var(--active)"; dash = ""; width = 2.5; }
+    el.setAttribute("fill", fill); el.setAttribute("stroke", stroke); el.setAttribute("stroke-width", width); el.setAttribute("stroke-dasharray", dash);
+  });
+  for (const i of barCells) {
+    const el = document.getElementById("b-" + i);
+    el.setAttribute("fill", i <= upTo ? colorOf(calls[i]) : "var(--pending)");
+    /* An accepted capped answer is what put its unit up for review. */
+    const reviewed = i <= upTo && calls[i].thinking_capped && calls[i].verdict === "accepted";
+    el.setAttribute("stroke", c && i === f.i ? "var(--active)" : reviewed ? "var(--review)" : "none");
+    el.setAttribute("stroke-width", c && i === f.i ? 2 : reviewed ? 1.5 : 0);
+  }
+  document.querySelectorAll("#dag tspan.cur").forEach(t => t.classList.remove("cur"));
+  if (c) for (const t of document.querySelectorAll("#dag tspan[data-calls]")) if (t.dataset.calls.split(" ").includes(String(f.i))) t.classList.add("cur");
+  const job = jobById[now];
+  let edges = "";
+  for (const from of job?.after ?? []) {
+    const a = layout[from], b = layout[now]; if (!a || !b) continue;
+    const vertical = a.y + a.h < b.y;
+    edges += vertical
+      ? `<path d="M${a.x + a.w / 2},${a.y + a.h} C${a.x + a.w / 2},${(a.y + a.h + b.y) / 2} ${b.x + b.w / 2},${(a.y + a.h + b.y) / 2} ${b.x + b.w / 2},${b.y}" fill="none" stroke="var(--active)" stroke-width="1.4"/>`
+      : `<path d="M${a.x + a.w},${a.y + a.h / 2} L${b.x},${b.y + b.h / 2}" fill="none" stroke="var(--active)" stroke-width="2"/>`;
+  }
+  document.getElementById("edges").innerHTML = edges;
+  const p = layout[now], pane = document.getElementById("dag");
+  if (p && (p.y < pane.scrollTop || p.y > pane.scrollTop + pane.clientHeight - 40)) pane.scrollTop = p.y - pane.clientHeight / 2;
+  if (p && (p.x < pane.scrollLeft || p.x > pane.scrollLeft + pane.clientWidth - 60)) pane.scrollLeft = p.x - pane.clientWidth / 2;
+}
+
+/* ---------- one frame ---------- */
+const $ = id => document.getElementById(id);
+function draw() {
+  if (!frames.length) { $("counter").textContent="等待第一次调用"; return; }
+  const f = frames[current], c = f.call, job = c ? jobById[c.subject] : f.skip;
+  slider.value = current;
+  $("counter").textContent = `第 ${current + 1} / ${frames.length} 帧`;
+  markTokens();
+  history.replaceState(null, "", `#frame=${current + 1}`);
+  const cur = $("cursor");
+  if (cur) { const x = stripX(times[current], strip.clientWidth || 800); cur.setAttribute("x1", x); cur.setAttribute("x2", x); }
+  const letter = c?.stage === "LOOP" ? LETTER[c.ask] : (c?.stage ?? null);
+  const unsent = job ? unsentOf(job).map(step => step.replace("?", "")) : [];
+  document.querySelectorAll(".rail .stop").forEach(s => {
+    s.classList.toggle("on", s.dataset.k === letter);
+    s.classList.toggle("unsent", unsent.includes(s.dataset.k));
+  });
+  paintDag(f);
+  drawHead(f, job);
+  if (c) drawCall(c, job); else if (f.unsent) drawUnsent(f.unsent, job); else drawSkip(job);
+  drawBench(f, job);
+  linkNodeIds();
+  applyOpened();
+  animate(!!c);
+}
+
+/* A retry repeats its question's first prompt and appends feedback, so the attempts of one question share that prefix. */
+function triesOf(i) {
+  const c = calls[i], same = x => x.ask === c.ask && x.subject === c.subject;
+  let previous = -1, next = -1;
+  if (c.attempt > 1) {
+    const base = c.feedback_at === null ? c.prompt : byCodePoint(c.prompt, 0, c.feedback_at);
+    for (let n = i - 1; n >= 0; n--) if (same(calls[n]) && calls[n].attempt === c.attempt - 1 && calls[n].prompt.startsWith(base)) { previous = n; break; }
+  }
+  if (c.verdict === "rejected" || c.verdict === "failed")
+    next = calls.findIndex((x, n) => n > i && same(x) && x.attempt === c.attempt + 1 && c.prompt.startsWith(x.feedback_at === null ? x.prompt : byCodePoint(x.prompt, 0, x.feedback_at)));
+  return {previous, next};
+}
+/* A window round is named by its opening speech; it jumps to the first unit the main loop took from that round. */
+const roundColumn = {};
+for (const j of jobs) if (j.id.startsWith("message:")) roundColumn[j.id.split(":")[1]] ??= j.column;
+function roundLink(uuid) {
+  const column = roundColumn[uuid];
+  if (column === undefined) return esc(uuid.slice(0, 8));
+  let k = frames.findIndex(f => jobOfFrame(f)?.stage === "LOOP" && jobOfFrame(f).column === column);
+  if (k < 0) k = frames.findIndex(f => jobOfFrame(f)?.column === column);
+  return k < 0 ? esc(`第 ${column} 轮`) : frameLink(k, `第 ${column} 轮`);
+}
+
+/* The window's need and what was left, from window.window_text's WindowError. */
+function windowShortfall(reason) {
+  const m = reason?.match(/needs ([\d,]+) tokens but only (-?[\d,]+) are left/);
+  return m ? {need: +m[1].replaceAll(",", ""), room: +m[2].replaceAll(",", "")} : null;
+}
+function reviewBanner(job, k) {
+  const reason = reviewOf(job);
+  const capped = cappedOf(job);
+  if (capped && lastFrameOf[job.id] === k)
+    return `<div class="reason review">这个单元已经提取出结果，但用了思考顶满的回答，所以标成 needs_review，等待复核：\n${capped.map(esc).join("\n")}</div>`;
+  if (!reason || lastFrameOf[job.id] !== k) return "";
+  const short = windowShortfall(reason);
+  const why = short ? `窗口缩到 1 轮后，此前的对话仍然需要 ${short.need.toLocaleString()} token，只剩 ${short.room.toLocaleString()} token，所以这次调用没有发给模型，代码直接做了标记。\n` : "";
+  const unsent = unsentOf(job).map(unsentMark).join("、");
+  const steps = unsent ? `这个单元没有发给模型的步骤：${unsent}（带 ? 的步骤要不要走，取决于没有拿到的模型回答）。\n` : "";
+  return `<div class="reason review">这个任务最终被标成 needs_review，没有提取出意图。\n${why}${steps}${esc(reason)}</div>`;
+}
+
+function drawHead(f, job) {
+  const c = f.call;
+  const stage = c?.stage ?? job.stage;
+  $("badge").textContent = stage; $("badge").style.background = STAGE_COLORS[stage];
+  const ex = c ? expansionOf(c) : null;
+  const round = ex ? ` · 第 ${ex.round ?? "?"} 轮 · ${c.verdict === "running" ? "等待回答" : c.verdict === "unavailable" ? "回答记录缺失" : c.verdict === "interrupted" ? "未收到回答" : ex.need === null ? "回答无效" : ex.need.length ? "要 " + ex.need.join("、") : "不再要新的编号"}` : "";
+  $("ftitle").textContent = c ? `${ASK_NAMES[c.ask]}${round} · ${c.subject}` : f.unsent ? `${STOP_NAMES[f.unsent]} · ${job.id} · 没有发给模型` : `${job.id} · 代码直接处理`;
+  $("verdict").innerHTML = c ? (beat >= 3 ? `<span class="badge verdict-${c.verdict}">${VERDICT_NAMES[c.verdict]}</span>` : "") : `<span class="badge verdict-skip">没有调用模型</span>`;
+  if (c) {
+    const mine = callsOf[c.subject], tries = triesOf(f.i);
+    $("fmeta").innerHTML = esc(`第 ${c.attempt} 次（常规尝试上限 ${limitOf(c)}，思考顶满另计）`) +
+      (tries.previous >= 0 ? " " + frameLink(frameOfCall[tries.previous], "← 上一次尝试") : "") +
+      (tries.next >= 0 ? " " + frameLink(frameOfCall[tries.next], "重问的下一次尝试 →") : "") +
+      esc(` · ${c.started ? "开始 " + time(c.started) + " · " : ""}${["running","interrupted"].includes(c.verdict) ? VERDICT_NAMES[c.verdict] : "结束 " + time(c.ended)} · 这个任务的第 ${mine.indexOf(f.i) + 1} 次调用，共 ${mine.length} 次`) +
+      (c.window_seen ? esc(` · 窗口实际放进前 ${c.window_seen.length} 轮（这里最多能放 ${c.window_limit} 轮）`) +
+        (c.window_seen.length ? "：" + c.window_seen.map(roundLink).join(" ") : "") : "") +
+      (c.origin ? esc(` · 由运行目录 ${c.origin} 发出`) : "") + expandedLine(c) +
+      (c.window_seen ? `<details class="more"><summary>上下文窗口的规则（页面从源码常量和 docstring 生成的说明，不发给模型）</summary><pre>${esc(PAGE.window.join("\n\n"))}</pre></details>` : "");
+    $("freason").innerHTML = c.reason && beat >= 3
+      ? `<div class="reason">${c.verdict === "rejected" && tries.next >= 0 ? "管线把下面这段反馈附在提示词后面，又问了一次：\n" : ""}${esc(c.reason)}</div>` : "";
+  } else if (f.unsent) {
+    $("fmeta").textContent = `这个单元前面的调用发出去了，但是调用 ${f.unsent} 的提示词放不下，所以没有发给模型。`;
+    $("freason").innerHTML = "";
+  } else {
+    const a = job.record?.assignment;
+    $("fmeta").textContent = "这个单元没有调用模型，记录直接由代码写出。";
+    $("freason").innerHTML = `<div class="reason skip">${esc(a?.review_reason ? "代码把它标成 needs_review：" + a.review_reason
+      : a?.placeholder ? "整次发言没有意图，代码写下一个占位记录。"
+      : a?.topic ? `它的 topic ${a.topic} 由代码直接确定，没有需要模型判断的内容。` : "它不属于任何 topic，代码直接写下空记录。")}</div>`;
+  }
+  $("freason").insertAdjacentHTML("afterbegin", reviewBanner(job, current));
+  $("unit").innerHTML = unitHtml(c, job);
+}
+
+function unitHtml(c, job) {
+  if (!job) return "";
+  if (job.stage === "LOOP") {
+    const topic = job.record?.assignment?.topic;
+    return `<div class="kv">当前单元 ${esc(job.id)} · topic ${topic ? esc(topic + "：" + (PAGE.topics[topic] ?? "")) : "无"}</div><pre>${esc(job.text)}</pre>`;
+  }
+  if (job.stage === "SEG" && job.record?.end != null) {
+    const [a, b] = [job.record.start, job.record.end];
+    return `<div class="kv">${esc(job.speaker)}的发言，这一段是字符 ${a}–${b}（蓝框）</div><pre>${esc(byCodePoint(job.text, 0, a))}<mark>${esc(byCodePoint(job.text, a, b))}</mark>${esc(byCodePoint(job.text, b))}</pre>`;
+  }
+  return `<div class="kv">${esc(job.stage === "L1" ? "工具 " + job.label + " · " + job.id : (job.speaker ? `这一轮从${job.speaker}的发言开始：` : "") + job.label)}</div>`;
+}
+
+function promptHtml(c) {
+  const p = Array.from(c.prompt), marks = new Set([0, p.length]);
+  for (const [a, b] of c.fixed) { marks.add(a); marks.add(b); }
+  if (c.feedback_at) marks.add(c.feedback_at);
+  const cuts = [...marks].sort((a, b) => a - b), fixed = c.fixed;
+  let html = "", k = 0;
+  for (let n = 0; n + 1 < cuts.length; n++) {
+    const a = cuts[n], b = cuts[n + 1];
+    while (k < fixed.length && fixed[k][1] <= a) k++;
+    const literal = k < fixed.length && fixed[k][0] <= a;
+    let piece = esc(p.slice(a, b).join(""));
+    if (!literal) piece = `<span class="v">${piece}</span>`;
+    if (c.feedback_at && a >= c.feedback_at) piece = `<mark>${piece}</mark>`;
+    html += piece;
+  }
+  return html;
+}
+
+function drawCall(c, job) {
+  $("request").innerHTML =
+    `<h3>HTTP 请求的设置（来自调用记录的请求行）</h3><pre>${esc(JSON.stringify(c.request, null, 2))}</pre>` +
+    `<h3>提示词</h3>${c.header_range ? `<div class="kv">header 已按缩进排版，端点收到的格式可在下方查看。</div>` : ""}<pre>${promptHtml(c)}</pre>` +
+    (c.wire_prompt ? `<details><summary>端点收到的原始提示词</summary><pre>${esc(c.wire_prompt)}</pre></details>` : "") +
+    `<details class="more" open><summary>system 全文</summary><pre>${esc(c.request_overrides.system ?? PAGE.systems[c.ask])}</pre></details>`;
+  $("reply").innerHTML =
+    `<div class="dim ${beat >= 2 ? "lit" : ""}"><pre>${esc(pretty(c.reply ?? "（没有回答）"))}</pre>` +
+    (c.reasoning ? `<details class="more" open><summary>推理</summary><pre>${esc(c.reasoning)}</pre></details>` : "") +
+    `<details class="more" open><summary>用量和调用记录</summary><pre>${esc(JSON.stringify(c.usage, null, 2))}\nfinish: ${esc(c.finish)}\ntranscript: ${esc(c.transcript)}</pre></details></div>` +
+    `<details class="more" open><summary>response_format 的 JSON schema</summary><pre>${esc(JSON.stringify(Object.hasOwn(c.request_overrides, "schema") ? c.request_overrides.schema : PAGE.schemas[c.ask], null, 2))}</pre></details>`;
+  $("checks").innerHTML = checksHtml(c, job);
+}
+
+function checksHtml(c, job) {
+  if (["running","interrupted","unavailable"].includes(c.verdict)) return `<div>${esc(c.reason)}</div>`;
+  const done = beat >= 3, rules = PAGE.rules[c.ask] ?? [];
+  const state = done && c.answer_conforms !== null ? (c.answer_conforms ? "ok" : "no") : "";
+  let html = `<div class="check ${state}">回答必须是合法 JSON，并且符合 schema</div>`;
+  html += rules.filter(r => r.kind === "check").map(r => `<div class="check ${done && c.verdict === "accepted" ? "ok" : ""}">${esc(r.text)} <span class="where">${esc(r.where)}</span></div>`).join("");
+  if (done && c.verdict !== "accepted") html += `<div class="check no">${esc(c.reason || "没有通过")}</div>`;
+  html += `<h3>重问时追加到提示词末尾的反馈（常规尝试上限 ${limitOf(c)}）</h3>` +
+    rules.filter(r => r.kind === "feedback").map(r => `<div class="check">${esc(r.text)} <span class="where">${esc(r.where)}</span></div>`).join("");
+  html += `<h3>写入</h3><div class="dim ${done ? "lit" : ""}">${writesHtml(c, job)}</div>`;
+  return html;
+}
+
+function writesHtml(c, job) {
+  if (c.verdict === "running" || c.verdict === "interrupted") return `<div class="write">${esc(c.reason)}</div>`;
+  if (!job) return `<div class="write">这个调用对应的任务不在当前的记录里。</div>`;
+  const inline = c.ask === "round";
+  const file = inline ? PAGE.files.inline : PAGE.files[c.stage];
+  if (inline && c.stage === "SEG") return `<div class="write">切分窗口的工具概括写入 ${esc(file)}。</div>`;
+  const last = callsOf[c.subject].at(-1) === calls.indexOf(c);
+  let record = job.record;
+  if (c.stage === "L1") record = job.record[c.ask];
+  else if (c.stage === "LOOP") record = inline ? job.record.compressions : job.record.assignment;
+  const a = job.record?.assignment;
+  let html = `<div class="write">文件：${esc(file)}</div>`;
+  if (c.stage === "LOOP" && !inline) {
+    html += `<div class="write">${!a ? "尚未看到本单元的写入记录。" : last ? "本单元已写入文件并提交到图谱。" : "本单元后面还有调用，记录要等最后一次调用之后才写入。"}</div>`;
+    if (a?.review_reason) html += `<div class="write bad">needs_review：${esc(a.review_reason)}</div>`;
+    for (const review of cappedOf(job) ?? []) html += `<div class="write bad">needs_review（用了思考顶满的回答）：${esc(review)}</div>`;
+    for (const line of job.log) html += `<div class="write">run.log：${esc(line)}</div>`;
+  }
+  if (!record || (c.stage === "SEG" && record.end === null)) return html;
+  return html + `<details class="more" open><summary>任务最终写下的记录</summary><pre>${esc(JSON.stringify(record, null, 2))}</pre></details>`;
+}
+
+function drawSkip(job) {
+  $("request").innerHTML = reviewOf(job) ? `<p>代码没有调用模型，直接把这个单元标成 needs_review。</p>` : `<p>这个单元不需要模型判断，代码直接处理。</p>`;
+  $("reply").innerHTML = "";
+  drawSkipChecks(job);
+}
+
+function drawSkipChecks(job) {
+  const a = job.record?.assignment;
+  $("checks").innerHTML = `<h3>写入</h3><div class="write">文件：${esc(PAGE.files.LOOP)}</div>` +
+    (a?.review_reason ? `<div class="write bad">needs_review：${esc(a.review_reason)}</div>` : "") +
+    job.log.map(l => `<div class="write">run.log：${esc(l)}</div>`).join("") +
+    `<details class="more" open><summary>写下的记录</summary><pre>${esc(JSON.stringify(job.record, null, 2))}</pre></details>`;
+}
+
+/* What the call that was never sent would have held; only the window's share is known from the
+   error, so the rest is the extract prompt budget minus what the window had left. */
+function drawUnsent(letter, job) {
+  const short = windowShortfall(reviewOf(job));
+  const rows = short ? [
+    ["提示词预算（window.PROMPT_BUDGET 减重问反馈的预留）", PAGE.prompt_room],
+    ["system prompt + header（整张图谱）+ 当前单元", PAGE.prompt_room - short.room],
+    ["剩给此前的对话", short.room],
+    ["此前的对话至少需要（已压缩、只留 1 轮）", short.need],
+  ] : [];
+  $("request").innerHTML = `<p>调用 ${esc(letter)} 没有发给模型：它的提示词放不下。</p>` + (rows.length
+    ? `<table>${rows.map(([name, n]) => `<tr><td>${esc(name)}</td><td style="text-align:right">${n.toLocaleString()} token</td></tr>`).join("")}</table>` +
+      `<p class="kv">预算按现行源码常量算；上面的图谱就是这次调用 header 里的那一张。</p>`
+    : "");
+  $("reply").innerHTML = "";
+  drawSkipChecks(job);
+}
+
+function animate(isCall) {
+  $("c1").classList.toggle("live", isCall && beat === 0);
+  $("c2").classList.toggle("live", isCall && beat === 2);
+  $("c3").classList.toggle("live", isCall && beat === 3 && !!timer);
+  $("wire").classList.toggle("busy", isCall && beat === 1);
+  document.documentElement.style.setProperty("--beat", beatMs() + "ms");
+  /* Restarting the packet's animation forces a layout of the whole page, so it happens only on the beats that send it. */
+  const p = $("pkt"), send = isCall && beat === 1 ? "go" : isCall && beat === 2 ? "back" : "";
+  p.className = "pkt";
+  if (send) { void p.offsetWidth; p.classList.add(send); }
+}
+
+/* ---------- the topic graph each unit builds on ---------- */
+const keyOf = e => JSON.stringify([e.from, e.to, e.relation]);
+/* unitsDoneAt[n]: how many units were committed when frame n ran. Units run one at a time, so a frame
+   that belongs to no unit (compression, segmentation) comes after every unit framed before it. */
+const unitsDoneAt = [];
+{
+  let last = -1;
+  for (const f of frames) {
+    const k = unitOf(f.call?.subject ?? f.skip.id);
+    unitsDoneAt.push(k >= 0 ? k : last + 1);
+    last = Math.max(last, k);
+  }
+}
+function graphAfter(units, topic) {
+  const s = {nodes: {}, edges: []};
+  for (const g of PAGE.graphs.slice(0, units)) {
+    if (g?.topic !== topic) continue;
+    for (const id of g.removed) delete s.nodes[id];
+    Object.assign(s.nodes, g.nodes);
+    const gone = new Set(g.removed_edges.map(keyOf));
+    s.edges = s.edges.filter(e => !gone.has(keyOf(e))).concat(g.edges);
+  }
+  return s;
+}
+function lastTopic(units) {
+  for (let k = Math.min(units, PAGE.graphs.length) - 1; k >= 0; k--) if (PAGE.graphs[k]?.topic) return PAGE.graphs[k].topic;
+  return null;
+}
+/* Graph drawing: Cytoscape with the dagre layered layout, or rings around a node the viewer double-clicked.
+   Positions the viewer drags and the node in focus are kept per run and topic in localStorage, because a
+   live view receives a new snapshot. */
+const DRAGGED_KEY = "intent-aligner-dragged:" + PAGE.directory, FOCUS_KEY = "intent-aligner-focus:" + PAGE.directory;
+let cy = null, shownGraph = "", shownTopic = "", shownIds = new Set(), shownLooks = new Map(), cameraKey = "", cameraDwell = 0, cameraSince = 0, dwellFrame = -1;
+const loadStored = key => { try { return JSON.parse(localStorage.getItem(key) ?? "{}"); } catch { return {}; } };
+let dragged = loadStored(DRAGGED_KEY), focus = loadStored(FOCUS_KEY);
+function saveDragged() { try { localStorage.setItem(DRAGGED_KEY, JSON.stringify(dragged)); } catch { /* the page works without it */ } }
+function saveFocus() { try { localStorage.setItem(FOCUS_KEY, JSON.stringify(focus)); } catch { /* the page works without it */ } }
+/* The viewer's changes to the graph are the dragged positions, the focus nodes and the nodes opened or closed. */
+const record = undoHistory(
+  () => ({dragged, focus, open: [...openNodes], closed: [...closedNodes]}),
+  state => {
+    dragged = state.dragged; focus = state.focus; saveDragged(); saveFocus();
+    openNodes.clear(); state.open.forEach(id => openNodes.add(id));
+    closedNodes.clear(); state.closed.forEach(id => closedNodes.add(id));
+    shownGraph = ""; draw();
+  },
+  {history: undoSteps, signal: events.signal});
+const cssVar = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const measure = document.createElement("canvas").getContext("2d");
+/* Long labels are cut to NODE_LINES lines so the whole graph fits at a readable zoom; the arrow in the bottom-right
+   corner opens the whole text in place, and a click shows it below the graph. */
+const NODE_FONT = '11px system-ui, "Noto Sans CJK SC", sans-serif', NODE_LINES = 3;
+const NODE_FONT_PX = 11, NODE_LINE_PX = 16, NODE_PAD = 6, ARROW_W = 20, ARROW_H = 14;
+/* Nodes the viewer opened, and focus nodes the viewer closed, which would otherwise open again on the next draw. */
+const openNodes = new Set(), closedNodes = new Set();
+/* The bold title line is part of the face image, so the label holds the body lines only. */
+const nodeHeight = (lines, more) => 2 * NODE_PAD + NODE_LINE_PX * (lines + 1) + (more ? ARROW_H : 0);
+
+/* Wraps CJK between characters and Latin between words; a word wider than the line (a path) is cut. */
+function wrapLines(text) {
+  measure.font = NODE_FONT;
+  const lines = []; let line = "";
+  for (const token of String(text).match(/[⺀-鿿＀-￯]|[^\s⺀-鿿＀-￯]+|\s+/g) ?? []) {
+    if (measure.measureText(line + token).width <= NODE_TEXT_W) { line += token; continue; }
+    if (line.trim()) lines.push(line.trimEnd());
+    line = token.trimStart();
+    while (measure.measureText(line).width > NODE_TEXT_W) {
+      let cut = line.length; while (cut > 1 && measure.measureText(line.slice(0, cut)).width > NODE_TEXT_W) cut--;
+      lines.push(line.slice(0, cut)); line = line.slice(cut);
+    }
+  }
+  if (line.trim()) lines.push(line.trimEnd());
+  return lines;
+}
+
+/* A cytoscape label is one plain string in one weight, so the bold title, the 已完成 badge and the expand arrow
+   are drawn as one image over the node: its face. */
+const svgText = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+function faceOf(d, open) {
+  const h = nodeHeight((open ? d.long : d.short).split("\n").length, d.more), ink = d.done ? "#fff" : cssVar("--ink");
+  const badge = d.done ? `<g transform="translate(${NODE_W - 52},0)"><rect x="4" y="4" width="44" height="14" rx="3" fill="#16a34a" stroke="#4ade80"/>` +
+    `<text x="26" y="14.5" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">已完成</text></g>` : "";
+  const arrow = d.more ? `<g transform="translate(${NODE_W - ARROW_W - 2},${h - ARROW_H - 2})"><rect x="2" y="1" width="16" height="11" rx="2" fill="#fff" fill-opacity="0.85" stroke="#888"/>` +
+    `<path d="${open ? "M6 9 L10 4 L14 9" : "M6 4 L10 9 L14 4"}" fill="none" stroke="#333" stroke-width="1.6"/></g>` : "";
+  return {h, face: "data:image/svg+xml;utf8," + encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${NODE_W}" height="${h}" font-family="system-ui, Noto Sans CJK SC, sans-serif">` +
+    `<text x="8" y="${NODE_PAD + 12}" font-size="${NODE_FONT_PX}" font-weight="700" fill="${ink}">${svgText(d.name)}</text>${badge}${arrow}</svg>`)};
+}
+
+function graphStyle() {
+  const ink = cssVar("--ink"), muted = cssVar("--muted"), panel = cssVar("--panel");
+  return [
+    /* wrapLines already broke the label and the node's height counts its lines; cytoscape measures text a little wider
+       and would break a line again at a space, pushing the body up over the title, so its own limit never applies. */
+    {selector: "node", style: {shape: "round-rectangle", "background-color": panel, "border-width": 1.3, label: "data(label)", "text-wrap": "wrap", "text-max-width": 2000, "text-valign": "center",
+      "text-halign": "center", "text-justification": "left", "font-size": NODE_FONT_PX, "line-height": NODE_LINE_PX / NODE_FONT_PX, "font-family": 'system-ui, "Noto Sans CJK SC", sans-serif', color: ink, "transition-property": "opacity", "transition-duration": motionMs(FADE_MS)}},
+    {selector: "node[w]", style: {width: "data(w)", height: "data(h)", "border-color": "data(color)"}},
+    {selector: "node.hot", style: {"border-width": 3.5}},
+    {selector: "node.pending", style: {"border-style": "dashed"}},
+    {selector: "node[face]", style: {"background-image": "data(face)", "background-fit": "none", "background-clip": "none", "background-width": "data(w)",
+      "background-height": "data(h)", "background-position-x": 0, "background-position-y": 0, "text-margin-y": "data(lift)"}},
+    {selector: "node.done", style: {"background-color": "data(color)", color: "#fff"}},
+    {selector: "node.open", style: {"z-index": 10}},
+    {selector: ":parent", style: {"background-opacity": 0, "border-style": "dashed", "border-width": 1.5, "border-color": muted, "text-valign": "top",
+      "text-halign": "center", "text-margin-y": -6, "text-max-width": 2000, "font-size": 13, "font-weight": "bold", padding: 22,
+      /* An edge between two boxes crosses a box's title, so the boxes and their titles go under every edge, while the
+         nodes inside them stay above the edges. */
+      "z-compound-depth": "bottom"}},
+    {selector: "edge", style: {"curve-style": "bezier", width: 1.2, "line-color": muted, "target-arrow-shape": "triangle", "target-arrow-color": muted,
+      "source-arrow-shape": "circle", "source-arrow-color": muted, "arrow-scale": 0.9, label: "data(label)", "font-size": 10, color: muted, "text-background-color": panel, "text-background-opacity": 1,
+      "text-background-padding": 2, "transition-property": "opacity", "transition-duration": motionMs(FADE_MS),
+      "text-wrap": "wrap",
+      /* Edges between the same two nodes bow apart far enough for their labels to sit side by side. */
+      "control-point-step-size": 70}},
+    {selector: "edge[bow]", style: {"curve-style": "unbundled-bezier", "control-point-distances": "data(bow)", "control-point-weights": 0.5}},
+    {selector: "edge.expanded", style: {width: 2.6, "line-color": cssVar("--warn"), "target-arrow-color": cssVar("--warn"), "source-arrow-color": cssVar("--warn"), color: cssVar("--warn")}},
+    {selector: "edge.owner", style: {"line-style": "dotted", width: 1.6, "line-color": cssVar("--O"), "target-arrow-color": cssVar("--O"), "source-arrow-color": cssVar("--O"), color: cssVar("--O")}},
+    {selector: "node.answer", style: {"border-style":"dashed","border-width":3,"border-color":"#168254"}},
+    {selector: "edge.answer", style: {"line-style":"dashed","line-color":"#168254","target-arrow-color":"#168254","source-arrow-color":"#168254",width:2.5}},
+    {selector: "node.answer.refused", style: {"border-color": cssVar("--bad")}},
+    {selector: "edge.answer.refused", style: {"line-color": cssVar("--bad"), "target-arrow-color": cssVar("--bad"), "source-arrow-color": cssVar("--bad")}},
+    /* The camera also frames the neighbours of what the call looks at, so the looked-at elements carry a halo of their own. */
+    {selector: "node.focus", style: {"underlay-color": cssVar("--signal"), "underlay-opacity": 0.3, "underlay-padding": 9, "underlay-shape": "round-rectangle"}},
+    {selector: "edge.focus", style: {"underlay-color": cssVar("--signal"), "underlay-opacity": 0.3, "underlay-padding": 5}},
+    {selector: ".faded", style: {opacity: 0.22}},
+    {selector: ":selected", style: {"border-color": ink, "line-color": ink, "target-arrow-color": ink, "source-arrow-color": ink, "border-width": 3}},
+  ];
+}
+
+const MIN_ZOOM = 0.15;
+
+/* Each box (a topic, the current unit's intents, candidates, the answer) is laid out on its own and the
+   boxes are stacked top to bottom, so no box overlaps another. A topic is laid out around its focus, else in
+   order of appearance. In the other boxes, nodes without an edge to another node of the same box sit left of
+   the connected ones, so the layout does not scatter them between columns. Between two boxes, beyond their padding,
+   the lower box's title sits at the bottom and the labels of edges crossing from box to box in the middle. */
+const ORPHAN_GAP = 90, ORPHAN_COL_GAP = 18, ORPHAN_ROW_GAP = 14, BOX_GAP = 130;
+function layoutBox(kids, topic) {
+  if (topic) {
+    const centre = focus[topic] !== undefined ? fanLayout(cy, kids, focus[topic]) : null;
+    if (!centre) orderLayout(cy, kids);
+    return centre;
+  }
+  const inner = kids.connectedEdges().filter(e => kids.anySame(e.source()) && kids.anySame(e.target()) && e.source() !== e.target());
+  const connected = inner.connectedNodes();
+  const orphans = kids.difference(connected).sort((p, q) => p.id().localeCompare(q.id()));
+  if (connected.length) connected.union(inner).layout({name: "dagre", rankDir: "RL", nodeSep: 18, rankSep: COL_GAP, edgeSep: 12, fit: false, animate: false}).run();
+  const box = connected.length ? connected.boundingBox() : {x1: 0, y1: 0, h: 0};
+  const cellW = NODE_W, rowH = Math.max(0, ...orphans.map(n => n.data("h"))) + ORPHAN_ROW_GAP;
+  const rows = Math.max(1, Math.floor(box.h / rowH)), cols = Math.ceil(orphans.length / rows);
+  const left = box.x1 - (connected.length ? ORPHAN_GAP : 0) - cols * (cellW + ORPHAN_COL_GAP) + ORPHAN_COL_GAP;
+  orphans.forEach((n, i) => n.position({x: left + Math.floor(i / rows) * (cellW + ORPHAN_COL_GAP) + cellW / 2, y: box.y1 + (i % rows) * rowH + rowH / 2}));
+  return null;
+}
+function layoutGraph() {
+  const own = dragged[shownTopic] ?? {};
+  /* Removing data does not make Cytoscape restyle, so an edge that bowed under the last focus would keep its curve. */
+  cy.edges().removeData("bow").updateStyle();
+  let centre = null, top = 0, right = 0, callBottom = null;
+  const place = (kids, x, y) => { const b = kids.boundingBox(); kids.forEach(n => { const q = n.position(); n.position({x: q.x - b.x1 + x, y: q.y - b.y1 + y}); }); return b; };
+  const parents = cy.nodes(":parent"), topics = parents.filter(p => p.id().startsWith("topic:"));
+  for (const parent of topics) {
+    const kids = parent.children("[w]");
+    /* Every topic on screen keeps its own focus; the camera centres on the one of the topic the call works on. */
+    const fanned = layoutBox(kids, parent.id().slice(6));
+    if (fanned && (!centre || parent.id() === "topic:" + shownTopic)) centre = fanned;
+    const b = place(kids, 0, top);
+    if (parent.id() === "topic:" + shownTopic) callBottom = top + b.h;
+    right = Math.max(right, b.w);
+    top += b.h + BOX_GAP;
+  }
+  /* The boxes of this call (the unit's intents, candidates, the reply) stack beside the bottom of the topic the call
+     works on, where the camera already is, instead of below every topic. */
+  const callBoxes = parents.difference(topics).map(p => p.children("[w]"));
+  for (const kids of callBoxes) layoutBox(kids, null);
+  const stackH = callBoxes.reduce((h, kids) => h + kids.boundingBox().h + BOX_GAP, -BOX_GAP);
+  let y = callBottom === null ? 0 : callBottom - stackH;
+  for (const kids of callBoxes) y += place(kids, right + BOX_GAP, y).h + BOX_GAP;
+  cy.nodes().forEach(n => { if (own[n.id()]) n.position(own[n.id()]); });
+  /* A fixed floor on the zoom leaves a large topic too big to see whole, so the floor follows the graph: zooming out
+     goes on to half the zoom that fits it, or MIN_ZOOM for a graph small enough to fit there. */
+  const all = cy.elements().boundingBox(), fit = Math.min(cy.width() / all.w, cy.height() / all.h);
+  cy.minZoom(Math.max(Math.min(MIN_ZOOM, fit / 2), 0.005));
+  return centre;
+}
+/* Sized once per topic, so the page does not jump on every relayout and a height the viewer dragged to stays. */
+function fitBench() {
+  /* The box takes the graph's shape at full width, so the fit fills it instead of leaving bands above and below,
+     but stays tall enough for the camera to show a few rows of nodes at reading size. */
+  const all = cy.elements().boundingBox(), pad = 24, bench = $("bench");
+  const fitted = (bench.clientWidth - 2 * pad) * all.h / all.w + 2 * pad;
+  bench.style.height = Math.round(Math.min(Math.max(fitted, 480), innerHeight * 0.8)) + "px";
+  cy.resize();
+  cy.fit(undefined, pad);
+}
+/* The centre stays selected, with its text shown, as if it had just been clicked. */
+function focusOn(centre) { cy.elements().unselect(); centre.select(); noteOf(centre); }
+
+function onArrow(e) {
+  const n = e.target;
+  if (!n.isNode?.() || !n.hasClass("more")) return false;
+  const box = n.boundingBox({includeLabels: false}), at = e.position;
+  return at.x >= box.x2 - ARROW_W - 2 && at.y >= box.y2 - ARROW_H - 2;
+}
+function setOpen(n, open) {
+  if (open) { openNodes.add(n.id()); closedNodes.delete(n.id()); } else { openNodes.delete(n.id()); closedNodes.add(n.id()); }
+  n.data({label: n.data(open ? "long" : "short"), ...faceOf(n.data(), open)});
+  n.toggleClass("open", open);
+}
+function ensureGraph() {
+  if (cy) return;
+  cy = cytoscape({container: $("bench"), style: graphStyle(), minZoom: MIN_ZOOM, maxZoom: 3, wheelSensitivity: 0.2, boxSelectionEnabled: false});
+  cy.on("dragfree", "node", e => {
+    const n = e.target; if (n.isParent()) return;
+    record();
+    (dragged[shownTopic] ??= {})[n.id()] = {...n.position()}; saveDragged();
+  });
+  cy.on("tap", "node, edge", e => {
+    const el = e.target;
+    if (onArrow(e)) { toggleOpen(el); return; }
+    if (!el.isParent()) lookAt(el);
+    noteOf(el);
+  });
+  cy.on("tap", e => { if (e.target === cy) $("gnote").textContent = GRAPH_HELP; });
+  /* Dragging the background or turning the wheel hands the camera to the viewer. */
+  let grabbing = false;
+  cy.on("tapstart", e => { grabbing = e.target === cy; });
+  cy.on("tapend", () => { grabbing = false; });
+  cy.on("tapdrag", () => { if (grabbing && !freeCamera) takeCamera(); });
+  cy.on("drag", "node", () => { if (!freeCamera) takeCamera(); });
+  listen($("bench"), "wheel", () => { if (!freeCamera) takeCamera(); }, {capture: true, passive: true});
+  let minimapDue = false;
+  cy.on("viewport", () => {
+    if (minimapDue) return;
+    minimapDue = true; requestAnimationFrame(() => { minimapDue = false; drawMinimap(); });
+  });
+  listen($("minimap"), "pointerdown", e => {
+    const r = $("minimap").getBoundingClientRect(), x = (e.clientX - r.left - minimapAt.ox) / minimapAt.scale, y = (e.clientY - r.top - minimapAt.oy) / minimapAt.scale;
+    flyTo({zoom: cy.zoom(), pan: {x: cy.width() / 2 - cy.zoom() * x, y: cy.height() / 2 - cy.zoom() * y}});
+  });
+  /* Dragged positions go with the double-click: kept, they would pull nodes off their rings. */
+  cy.on("dbltap", "node", e => {
+    const n = e.target;
+    if (onArrow(e) || !n.data("parent")?.startsWith("topic:")) return;
+    if (!n.connectedEdges().length) { focusOn(n); return; }
+    record();
+    focus[n.data("parent").slice(6)] = n.id(); delete dragged[shownTopic]; saveFocus(); saveDragged();
+    layoutGraph();
+    focusOn(n); lookAt(n);
+  });
+  observer = new ResizeObserver(syncFullscreenBoxes);
+  observer.observe($("bench")); observer.observe($("callbox")); observer.observe(document.querySelector(".controls"));
+  listen(matchMedia("(prefers-color-scheme: dark)"),"change", () => {
+    cy.style(graphStyle());
+    cy.nodes("[face]").forEach(n => { n.data(faceOf(n.data(), n.hasClass("open"))); });
+  });
+  const fullscreenLabel = () => { $("fullscreen").textContent = document.fullscreenElement ? "退出全屏" : "全屏"; };
+  fullscreenLabel();
+  $("fullscreen").onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  /* The box changes size, so the camera takes its shot again. */
+  listen(document, "fullscreenchange", () => {
+    fullscreenLabel(); syncFullscreenBoxes(); cameraKey = ""; followCamera(); });
+  $("relayout").onclick = () => {
+    record();
+    delete dragged[shownTopic]; cy.nodes(":parent").forEach(p => { if (p.id().startsWith("topic:")) delete focus[p.id().slice(6)]; });
+    saveDragged(); saveFocus(); layoutGraph();
+    if (!freeCamera && cy.elements(".focus").length) { cameraKey = ""; followCamera(); } else cy.fit(undefined, 24);
+  };
+}
+/* In full screen the graph sits between the controls and the call box, whose heights it reads from these variables.
+   A frame's call box is filled before its graph is drawn, so drawing sets them first, and the camera's shot uses
+   the graph's real size instead of waiting for the resize observer. */
+function syncFullscreenBoxes() {
+  const root = document.documentElement.style;
+  root.setProperty("--callbox-height", $("callbox").offsetHeight + "px");
+  root.setProperty("--controls-height", document.querySelector(".controls").offsetHeight + "px");
+  cy?.resize();
+}
+
+function noteOf(el) {
+  const d = el.data();
+  const text = el.hasClass("owner") ? `${d.source} 检验聚合 ${d.target} 的意图所带的预期，说明到目前为止实际情况和预期相差多少。这条点线不是存储里的边，而是节点的 aggregate 字段。`
+    : el.isEdge() ? `${d.source} → ${d.target} · ${d.label}：${d.evidence || "没有证据文字"}` : `${d.id}：${d.full}`;
+  const node = el.isEdge() ? el.source() : el;
+  const topic = node.data("parent")?.startsWith("topic:") ? node.data("parent").slice(6) : null;
+  const history = topic === null || el.isParent() ? [] : el.isEdge() && !el.hasClass("owner") ? edgeHistory(topic, d.id) : nodeHistory(topic, node.id());
+  $("gnote").innerHTML = esc(text) + (history.length ? `<br>改动过它的单元（点击跳到这个单元提交记录的那一帧）：${history.join(" ")}` : "");
+}
+function unitLink(u, what) { const k = lastFrameOf["unit:" + u]; return k === undefined ? esc(`unit:${u} ${what}`) : frameLink(k, `unit:${u} ${what}`); }
+function nodeHistory(topic, id) {
+  const out = []; let exists = false;
+  PAGE.graphs.forEach((g, u) => {
+    if (g?.topic !== topic) return;
+    if (g.removed.includes(id)) { out.push(unitLink(u, "删除")); exists = false; }
+    if (id in g.nodes) { out.push(unitLink(u, exists ? "修改" : "新建")); exists = true; }
+  });
+  return out;
+}
+function edgeHistory(topic, key) {
+  const out = [];
+  PAGE.graphs.forEach((g, u) => {
+    if (g?.topic !== topic) return;
+    if (g.removed_edges.some(e => keyOf(e) === key)) out.push(unitLink(u, "删除"));
+    if (g.edges.some(e => keyOf(e) === key)) out.push(unitLink(u, "新建"));
+  });
+  return out;
+}
+/* Node ids quoted in the reply and the written record become links that select the node in the graph above. */
+function linkNodeIds() {
+  const ids = cy.nodes().filter(n => !n.isParent()).map(n => n.id());
+  if (!ids.length) return;
+  const quoted = new RegExp(`"(${ids.map(x => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})"`, "g");
+  for (const pre of document.querySelectorAll("#reply > div > pre, #checks pre")) pre.innerHTML = pre.innerHTML.replace(quoted, `"<a class="nid" data-node="$1">$1</a>"`);
+}
+listen(document,"click", e => {
+  const a = e.target.closest("a.nid"); if (!a) return;
+  const n = cy.getElementById(a.dataset.node); if (!n.length) return;
+  cy.elements().unselect(); n.select(); cy.animate({center: {eles: n}}, {duration: 300}); noteOf(n);
+  $("gbox").scrollIntoView({block: "nearest", behavior: "smooth"});
+});
+
+/* The graph a frame shows: the record topic's graph rebuilt from assignments.jsonl, the rest of this call's
+   header (other topics, the unit's intents not yet in the graph, candidate observations), and the reply. */
+function promptLines(prompt, tag) {
+  return (prompt?.match(new RegExp(`<${tag}>\\n([\\s\\S]*?)</${tag}>`))?.[1] ?? "").split("\n").filter(Boolean);
+}
+function frameGraph(record, header, reply, ask, prompt, verdict) {
+  const refused = verdict !== "accepted";
+  const elements = [], present = new Set(), groups = new Set();
+  const titles = new Map((header?.topics ?? []).map(t => [t.id, t.title]));
+  const candidates = new Set((header?.candidates ?? []).map(n => typeof n === "string" ? n : n.id));
+  const sent = new Map(), graphs = {...header?.graphs, ...header?.other_graphs};
+  if (header?.graph) graphs[header.current_topic] = header.graph;
+  for (const g of Object.values(graphs)) for (const e of g.edges ?? []) sent.set(keyOf(e), e);
+  function group(id, label) {
+    if (groups.has(id)) return;
+    elements.push({group: "nodes", data: {id, label, full: label}}); groups.add(id);
+  }
+  /* The title is a short name, so the 已完成 badge in the top-right corner never covers it. */
+  function node(id, name, text, full, parent, classes, color, kind) {
+    if (present.has(id)) return;
+    const wrapped = wrapLines(text ?? ""), shown = wrapped.slice(0, NODE_LINES), more = wrapped.length > NODE_LINES;
+    if (more) shown[NODE_LINES - 1] = shown[NODE_LINES - 1].slice(0, -1) + "…";
+    /* A call's own output, the header's boxes and the unit's changes, which are drawn only once committed, are in focus.
+       Call C marks the whole graph as candidates, so a candidate is in focus only in the header's own boxes. */
+    const focused = /\banswer\b/.test(classes) || parent.startsWith("group:") || record.fresh.has(id);
+    const open = more && !closedNodes.has(id) && (focused || openNodes.has(id)), done = classes.split(" ").includes("done");
+    const look = {name, short: shown.join("\n"), long: wrapped.join("\n"), more, done};
+    elements.push({group: "nodes", data: {id, parent, ...look, label: open ? look.long : look.short, ...faceOf(look, open),
+      lift: (NODE_LINE_PX - (more ? ARROW_H : 0)) / 2, full, color, kind, w: NODE_W},
+      classes: [classes, more && "more", open && "open", focused && "focus"].filter(Boolean).join(" ")});
+    present.add(id);
+  }
+  function edge(e, classes = "", label = e.relation) {
+    if (!present.has(e.from) || !present.has(e.to)) return;
+    /* On the frame that commits the unit, an edge the reply gives is already in the graph; it is drawn once, as the answer. */
+    const stored = classes.includes("answer") && label === e.relation && elements.find(x => x.data.id === keyOf(e));
+    if (stored) { stored.classes += " answer focus"; return; }
+    const shown = sent.get(keyOf(e)), round = shown?.expanded_round;
+    const via = e.via ? `经由聚合里的这一步：${e.via.map((id, k) => `${id} ${e.via_text?.[k] ?? ""}`).join("；")}。证据` : null;
+    const evidence = [via, shown?.evidence !== e.quote ? shown?.evidence : null, e.quote].filter(Boolean).join("：");
+    elements.push({group: "edges", data: {id: (classes.includes("answer") ? "reply:" : "") + keyOf(e) + (label === e.relation ? "" : label),
+      source: e.from, target: e.to, evidence, label: label + (e.via ? " · 经由其中一步" : "") + (round !== undefined && !classes.includes("answer") ? ` · 第 ${round} 轮展开` : "")},
+      classes: [classes, round !== undefined && !classes.includes("answer") ? "expanded" : "",
+        classes.includes("answer") || record.freshEdges.has(keyOf(e)) ? "focus" : ""].join(" ")});
+  }
+  const kindOf = n => n.type === "intent" ? (n.actor === "ai" ? "A" : "I") : n.type === "aggregate" ? "G" : "O";
+  const colorOf = n => cssVar(n.type === "intent" ? (n.actor === "ai" ? "--A" : "--I") : n.type === "aggregate" ? "--G" : "--O");
+  function graphNodes(topic, nodes, edges, extra) {
+    const done = new Set(edges.filter(e => e.relation === "satisfies").map(e => e.to));
+    const isDone = (id, n) => n.status ? n.status === "已完成" : n.done_when_said || done.has(id);
+    const pendingMark = (id, n) => (n.type === "intent" || n.type === "aggregate") && !isDone(id, n) ? " · 待完成" : "";
+    const nameOf = (id, n) => (n.type === "intent" ? `${id} · ${n.actor === "ai" ? "AI" : "用户"}` : n.type === "aggregate_observation" ? `${id} · ${n.aggregate} 的观测` : id) + pendingMark(id, n);
+    /* An empty compound node collapses to a small box that the layout lays over its neighbours. A topic a call has
+       just opened has no nodes until its unit commits, and the topic answer already names it. */
+    if (!Object.keys(nodes).length) return;
+    group("topic:" + topic, `${topic} ${PAGE.topics[topic] ?? titles.get(topic) ?? ""}`);
+    for (const [id, n] of Object.entries(nodes))
+      node(id, nameOf(id, n), n.label, n.label ?? "", "topic:" + topic,
+        [extra(id), candidates.has(id) ? "hot" : "", isDone(id, n) ? "done" : ""].join(" "), colorOf(n), kindOf(n));
+  }
+  /* An aggregate's observation names its aggregate in a field, not through an edge; the page draws that tie
+     as the observation validating the expectation the aggregate's intent carries. */
+  function owners(nodes) {
+    for (const [id, n] of Object.entries(nodes)) if (n.type === "aggregate_observation" && present.has(n.aggregate))
+      elements.push({group: "edges", data: {id: "owner:" + id, source: id, target: n.aggregate, label: "validates", evidence: ""}, classes: "owner"});
+  }
+
+  if (record.topic) graphNodes(record.topic, record.nodes, record.edges, () => "");
+  for (const [topic, g] of Object.entries(graphs)) if (topic !== record.topic) graphNodes(topic, g.nodes ?? {}, g.edges ?? [], () => "");
+  for (const [i, n] of (header?.unit_intents ?? []).entries()) if (!present.has(n.id)) {
+    group("group:unit", "当前单元的意图（还没有登记进图谱）");
+    node(n.id ?? "unit-intent:" + i, n.id ?? `意图 ${i + 1}`, n.text, JSON.stringify(n, null, 2), "group:unit", "pending", cssVar("--signal"));
+  }
+  /* Calls B, G and L take the intents they answer, in order, from the prompt's <本单元的意图> instead of the header,
+     and call L may answer one of the tool intents listed in <已有的底层意图>. */
+  const asked = promptLines(prompt, "本单元的意图").map(line => line.match(/^(\d+)\. (.*?)(?:（依据：(.*)）)?$/)).filter(Boolean);
+  /* B and L answering NEW register the intent itself, so the answer is marked on the intent's own box. */
+  const registered = k => {
+    const n = reply && !Array.isArray(reply.need) && ask !== "aggregate" ? reply.answers?.[k - 1] : null;
+    return n && (n.match ?? n.aggregate) === "NEW";
+  };
+  for (const [, k, text, source] of asked) {
+    group("group:asked", "本单元的意图（这次调用按顺序逐条回答）");
+    node("asked:" + k, `意图 ${k}` + (registered(+k) ? (ask === "tool_intent" ? " → 新的底层意图" : " → 新的意图") : ""), text,
+      source ? `${text}\n依据：${source}` : text, "group:asked", registered(+k) ? "answer" : "", cssVar("--signal"));
+  }
+  for (const [, id, text] of promptLines(prompt, "已有的底层意图").map(line => line.match(/^([A-Z]\d+)：(.*)$/)).filter(Boolean)) {
+    group("group:known", "已有的底层意图（意图可以和其中一个相同）");
+    node(id, id, text, text, "group:known", "", cssVar("--muted"));
+  }
+  for (const n of header?.candidates ?? []) if (typeof n === "object" && n.id && !present.has(n.id)) {
+    group("group:candidates", "候选观测");
+    node(n.id, n.id, n.text, JSON.stringify(n, null, 2), "group:candidates", "hot", cssVar("--O"));
+  }
+
+  const requested = new Set(Array.isArray(reply?.need) ? reply.need : []);
+  /* A first-stage reply asks for the evidence behind edges already drawn, so the edge itself is marked, not doubled. */
+  const asking = (e, evidence) => requested.has(evidence) ? edge(e, "answer", `${e.relation}\n请求看依据原文 ${evidence}`) : edge(e);
+  for (const e of record.edges) asking(e, sent.get(keyOf(e))?.evidence);
+  owners(record.nodes);
+  for (const [topic, g] of Object.entries(graphs)) if (topic !== record.topic) {
+    for (const e of g.edges ?? []) asking(e, e.evidence);
+    owners(g.nodes ?? {});
+  }
+
+  let answers = 0;
+  function answerNode(name, text, obj) {
+    group("group:answer", `这次调用（${ASK_NAMES[ask] ?? ask}）${refused ? VERDICT_NAMES[verdict] : ""}的回答`);
+    const id = "reply-node:" + answers++;
+    node(id, name, text, JSON.stringify(obj, null, 2), "group:answer", "answer", "#168254");
+    return id;
+  }
+  if (reply && header && !Array.isArray(reply.need)) {
+    if (ask === "topic") answerNode("归入的 topic", reply.topic === "NEW" ? `新建 topic：${reply.title}`
+      : `归入已有的 ${reply.topic}：${PAGE.topics[reply.topic] ?? titles.get(reply.topic) ?? ""}`, reply);
+    const said = n => n.done_when_said === true ? "（说完时已经做成）" : n.done_when_said === false ? "（说完时还没做成，要等之后有人去做）" : "";
+    for (const n of reply.intents ?? []) answerNode("新意图" + said(n), n.text, n);
+    if (reply.segment_end !== undefined) answerNode("切分位置：这一段到下面这句为止", reply.segment_end, reply);
+    /* B, G and L answer per intent either NEW or the id of a node the intent is the same as (G: the aggregate it goes
+       under). Each answer is an edge from its intent; intents given the same new aggregate title share one new box. */
+    const created = new Map();
+    for (const [i, n] of (reply.answers ?? []).entries()) {
+      if (registered(i + 1) && present.has(`asked:${i + 1}`)) continue;
+      const target = n.match ?? n.aggregate, from = present.has(`asked:${i + 1}`) ? `asked:${i + 1}` : answerNode(`第 ${i + 1} 项`, "", n);
+      let to = target;
+      if (target === "NEW") {
+        const key = n.title || "#" + i;
+        if (!created.has(key)) created.set(key, answerNode(ask === "aggregate" ? "新建聚合" : "新建", n.title || "", n));
+        to = created.get(key);
+      } else if (!present.has(target)) to = answerNode("回答", `${ask === "aggregate" ? "归入" : "和"} ${target}${ask === "aggregate" ? "" : " 相同"}`, n);
+      edge({from, to, relation: target === "NEW" ? "新建" : ask === "aggregate" ? "归入" : "相同"}, "answer");
+    }
+    for (const e of reply.edges ?? []) edge(e, "answer");
+    if (reply.summary || reply.outcomes?.length || reply.cleared?.length) {
+      /* On the frame that commits the unit its observation is drawn already, so call D's answer starts at that node. */
+      const observed = [...record.fresh].find(id => record.nodes[id]?.type?.endsWith("observation"));
+      const id = observed && !reply.summary ? observed : answerNode("本次观测", reply.summary || header.aggregate_observation || "", reply);
+      for (const e of reply.outcomes ?? []) edge({from: id, to: e.target, relation: e.relation}, "answer");
+      for (const target of reply.cleared ?? []) edge({from: id, to: target, relation: "撤销"}, "answer");
+    }
+  }
+  if (refused) for (const x of elements) if (/\banswer\b/.test(x.classes ?? "")) x.classes += " refused";
+  return {elements, answered: elements.some(x => x.classes?.includes("answer"))};
+}
+
+function drawBench(f, job) {
+  ensureGraph();
+  const c = f.call, header = c ? headerOf(c) : null;
+  let reply = null;
+  /* A failed or rejected reply is drawn too, in red, so the replay shows what the code turned down. The graph is drawn
+     as it stands at the frame's end from the first beat on: a graph that changed with the beats was laid out again and
+     cut the camera's move short each time, while the wire already shows the reply coming back. */
+  if (["accepted", "rejected", "failed"].includes(c?.verdict) && c.reply) {
+    try { reply = JSON.parse(c.reply); } catch { /* Non-JSON replies have no graph output. */ }
+  }
+  const k = job?.stage === "LOOP" ? unitOf(job.id) : -1, g = k >= 0 ? PAGE.graphs[k] : null, unitsDone = unitsDoneAt[current];
+  /* The unit's record is drawn only on the frame that commits it: before that its topic and ids are what the calls on
+     screen are still deciding. Until then a frame shows the topic the header names, else the one the last committed
+     unit went to. */
+  const committed = !c || callsOf[c.subject].at(-1) === f.i;
+  const own = (committed ? g?.topic : null) ?? header?.current_topic;
+  const topic = own ?? lastTopic(unitsDone);
+  const base = topic ? graphAfter(unitsDone, topic) : {nodes: {}, edges: []};
+  const changes = committed && g?.topic && g.topic === topic && (Object.keys(g.nodes).length || g.edges.length || g.removed.length || g.removed_edges.length) ? g : null;
+  const nodes = {...base.nodes}, fresh = new Set(), freshEdges = new Set((changes?.edges ?? []).map(keyOf));
+  let edges = base.edges;
+  if (changes) {
+    for (const id of changes.removed) delete nodes[id];
+    for (const [id, n] of Object.entries(changes.nodes)) { nodes[id] = n; fresh.add(id); }
+    const gone = new Set(changes.removed_edges.map(keyOf));
+    edges = edges.filter(e => !gone.has(keyOf(e))).concat(changes.edges);
+  }
+  const {elements, answered} = frameGraph({topic, nodes, edges, fresh, freshEdges}, header, reply, c?.ask, c?.prompt, c?.verdict);
+  const expanded = expandedEdges(header).length;
+  const state = changes ? "本单元的改动已提交"
+    : k >= 0 && !g ? "这个单元还没有落盘，显示它开始前的图谱"
+    : k >= 0 && !committed ? "本单元的改动在提交的那一帧画出，现在显示它开始前的图谱"
+    : own ? "本单元不改动图谱" : topic ? `${topic} 到这一帧为止的图谱` : "还没有 topic";
+  $("gtitle").textContent = `图谱（${Object.keys(nodes).length} 个节点，${edges.length} 条边，${state}` +
+    `${expanded ? `，橙色的 ${expanded} 条边是这次调用展开了依据的` : ""}${!answered ? "" : c.verdict === "accepted" ? "，绿色虚线是这次调用的回答" : `，红色虚线是这次调用${VERDICT_NAMES[c.verdict]}的回答`}）`;
+  /* A node opening or closing changes its height, which needs a new layout, so the open state is part of the shape. */
+  const shape = JSON.stringify(elements.map(x => x.data.id + "@" + (x.data.parent ?? "") + (/\bopen\b/.test(x.classes ?? "") ? "@open" : "")).sort());
+  if (shape === shownGraph && topic === shownTopic) {
+    /* Every element touched is restyled, which is most of a beat's time, so only the changed ones are touched. */
+    for (const x of elements) {
+      const drawn = JSON.stringify([x.data, x.classes ?? ""]);
+      if (shownLooks.get(x.data.id) === drawn) continue;
+      shownLooks.set(x.data.id, drawn);
+      const el = cy.getElementById(x.data.id); el.data(x.data); el.classes(x.classes ?? "");
+    }
+    followCamera();
+    return;
+  }
+  /* Within a topic the camera moves on from where it was; a fresh fit would flash the overview first. */
+  const kept = topic === shownTopic && cy.elements().length ? {zoom: cy.zoom(), pan: cy.pan()} : null;
+  shownGraph = shape; shownTopic = topic;
+  shownLooks = new Map(elements.map(x => [x.data.id, JSON.stringify([x.data, x.classes ?? ""])]));
+  cy.elements().remove(); cy.add(elements);
+  if (document.fullscreenElement) syncFullscreenBoxes();
+  const centre = elements.length ? layoutGraph() : null;
+  if (kept) cy.viewport(kept); else if (elements.length) fitBench();
+  $("gnote").textContent = GRAPH_HELP;
+  if (centre) focusOn(centre);
+  /* After a topic change every element is new, so nothing is revealed one by one. */
+  const added = kept ? cy.elements().filter(x => !x.isParent() && !shownIds.has(x.id())) : cy.collection();
+  shownIds = new Set(cy.elements().map(x => x.id()));
+  followCamera();
+  reveal(added);
+}
+
+/* ---------- the camera follows what the frame changed ---------- */
+/* The nodes in focus are opened and everything outside them and their neighbours is faded. The camera eases onto them
+   at READ_ZOOM or closer, a view 1.4 times as wide as one at the text's own size, so it keeps the context around the focus;
+   focus too spread out for that is visited one group at a
+   time, left to right, with the minimap showing where the groups are. A node too tall to read whole is read from its
+   top down. Autoplay stays on the frame for the time the opened text needs to be read, up to DWELL_MAX_MS.
+   Dragging or zooming by hand hands the camera to the viewer until F gives it back. */
+const CAMERA_MS = 500, FADE_MS = 300, DRAW_MS = 700, CAMERA_PAD = 40, READ_ZOOM = 1 / 1.4, CLOSE_ZOOM = 1;
+const DWELL_BASE_MS = 800, DWELL_MAX_MS = 4000, READ_CHARS_PER_S = 9, TRAIL_MAX = 50;
+const GRAPH_HELP = "镜头自动跟随每一帧的改动。拖动空白处或滚轮缩放后变成自由镜头，按 F 恢复跟随。O 看全图，Tab / Shift+Tab 在改动之间切换，" +
+  "Enter 展开或收起选中的节点，Backspace 回到上一个镜头位置，点左下角小地图跳到那里。点击节点或边查看全文和改动过它的单元；" +
+  "双击节点以它为中心重排：直接相连的节点排在它右边一列，它们的邻居再往右一列。拖动节点会记住位置。" +
+  "Ctrl+Z 撤销对图的上一次改动（拖动、双击重排、展开收起、重新自动排版），Ctrl+Shift+Z 重做。";
+const stillMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+/* Moves are shortened by the speed button and dropped under a reduced-motion setting; reading time only by the speed button. */
+const motionMs = t => stillMotion ? 0 : t / speed, paceMs = t => t / speed;
+let freeCamera = false, cameraStops = [], currentStop = -1, cameraTrail = [], tabAt = -1, minimapAt = {scale: 1, ox: 0, oy: 0}, tourRun = 0, touring = false;
+const byPlace = (a, b) => a.position("x") - b.position("x") || a.position("y") - b.position("y");
+const elementsOf = ids => cy.collection(ids.map(id => cy.getElementById(id)).filter(x => x.length));
+
+function shot(box) {
+  const w = cy.width(), h = cy.height(), zoom = Math.min(CLOSE_ZOOM, (w - 2 * CAMERA_PAD) / box.w, (h - 2 * CAMERA_PAD) / box.h);
+  return {zoom, pan: {x: w / 2 - zoom * (box.x1 + box.w / 2), y: h / 2 - zoom * (box.y1 + box.h / 2)}};
+}
+/* What does not fit at reading size is shown from its top at reading size. */
+function viewOf(box) {
+  const fit = shot(box);
+  return fit.zoom >= READ_ZOOM ? fit : {zoom: READ_ZOOM, pan: {x: cy.width() / 2 - READ_ZOOM * (box.x1 + box.w / 2), y: CAMERA_PAD - READ_ZOOM * box.y1}};
+}
+/* Only the opened focus nodes are read; the far ends of a focus edge are there to show where it goes. */
+const readingMs = nodes => DWELL_BASE_MS + nodes.filter(".focus").reduce((sum, n) => sum + n.data("name").length + n.data("label").length, 0) * 1000 / READ_CHARS_PER_S;
+function stopsOf(nodes) {
+  const stops = [];
+  let stop = [];
+  for (const n of nodes.sort(byPlace)) {
+    const wider = [...stop, n];
+    if (stop.length && shot(cy.collection(wider).boundingBox()).zoom < READ_ZOOM) { stops.push(cy.collection(stop)); stop = [n]; }
+    else stop = wider;
+  }
+  return [...stops, cy.collection(stop)];
+}
+/* Cytoscape takes a queued camera move's starting view when the move is queued, so a queued tour would jump back to
+   where it began before each stop. Each stop therefore starts when the one before it ends. */
+function haltCamera() { tourRun++; touring = false; cy.stop(true); }
+function playTour(stops, readMs, i = 0, run = tourRun) {
+  if (run !== tourRun) return;
+  if (i >= stops.length) { touring = false; return; }
+  touring = true;
+  const next = () => playTour(stops, readMs, i + 1, run), box = stops[i].boundingBox(), first = viewOf(box);
+  cy.animate(first, {duration: motionMs(CAMERA_MS), easing: "ease-in-out-cubic", complete: () => {
+    if (run !== tourRun) return;
+    currentStop = i; drawMinimap();
+    const below = first.pan.y + READ_ZOOM * box.y2 - (cy.height() - CAMERA_PAD);
+    if (first.zoom === READ_ZOOM && below > 0 && !stillMotion)
+      cy.animate({zoom: READ_ZOOM, pan: {x: first.pan.x, y: first.pan.y - below}}, {duration: paceMs(readMs[i]), easing: "linear", complete: next});
+    else setTimeout(next, paceMs(readMs[i]));
+  }});
+}
+function followCamera() {
+  const focused = cy.elements(".focus"), nodes = focused.nodes().union(focused.edges().connectedNodes()).filter(n => !n.isParent());
+  /* Fading is set on every draw, because redrawing a frame with the same graph resets each element's classes. */
+  const lit = nodes.length ? nodes.closedNeighborhood().union(cy.nodes(":parent")) : cy.elements();
+  cy.elements().forEach(x => { if (x.hasClass("faded") === lit.has(x)) x.toggleClass("faded", !lit.has(x)); });
+  /* The key leaves out the layout, so a node opened by hand does not send the camera round again, but names each
+     node's box, since a header box joining the graph on commit moves to another place. */
+  const key = shownTopic + "|" + nodes.map(n => n.id() + "@" + n.data("parent")).sort().join(",");
+  if (key === cameraKey) { drawMinimap(); return; }
+  cameraKey = key; dwellFrame = current; cameraSince = Date.now(); tabAt = -1; currentStop = -1;
+  if (!freeCamera) haltCamera();
+  /* Nothing in focus leaves the camera where it was: the whole graph fitted is too small to read. */
+  if (!nodes.length) { cameraStops = []; cameraDwell = 0; drawMinimap(); return; }
+  /* When the changes do not fit in one view, only the changed nodes get stops; the far ends of a changed edge would be
+     stops with nothing to read. */
+  const read = nodes.filter(".focus"), stops = shot(nodes.boundingBox()).zoom >= READ_ZOOM ? [nodes] : stopsOf(read.length ? read : nodes);
+  const reading = stops.map(stop => readingMs(stop)), total = reading.reduce((a, b) => a + b, 0), moves = stops.length * CAMERA_MS;
+  const share = Math.min(1, Math.max(DWELL_MAX_MS - moves, stops.length * DWELL_BASE_MS) / total);
+  cameraStops = stops.map(stop => stop.map(n => n.id()));
+  cameraDwell = moves + total * share;
+  if (!freeCamera) playTour(stops, reading.map(ms => ms * share));
+  drawMinimap();
+}
+/* New nodes fade in and new edges are drawn from their source to their target once the camera has arrived. Dashed and
+   dotted edges fade in too, because drawing one in shows it as a solid line until the drawing ends. */
+function reveal(added) {
+  if (stillMotion || !added.length) return;
+  const drawn = added.edges().not(".answer, .owner"), faded = added.difference(drawn), wait = motionMs(CAMERA_MS);
+  faded.style("opacity", 0).delay(wait).animate({style: {opacity: 1}}, {duration: motionMs(2 * FADE_MS), complete: () => faded.removeStyle("opacity")});
+  drawn.forEach(e => {
+    const a = e.source().position(), b = e.target().position(), length = Math.hypot(b.x - a.x, b.y - a.y) * 1.5 + 60;
+    e.style({"line-style": "dashed", "line-dash-pattern": [length, length], "line-dash-offset": length});
+    e.delay(wait).animate({style: {"line-dash-offset": 0}}, {duration: motionMs(DRAW_MS), easing: "ease-out-cubic",
+      complete: () => e.removeStyle("line-style line-dash-pattern line-dash-offset")});
+  });
+}
+
+function takeCamera() {
+  cameraTrail.push({zoom: cy.zoom(), pan: {...cy.pan()}});
+  if (cameraTrail.length > TRAIL_MAX) cameraTrail.shift();
+  freeCamera = true; $("cammode").hidden = false;
+  haltCamera();
+}
+function giveCamera() {
+  freeCamera = false; $("cammode").hidden = true;
+  cameraKey = ""; followCamera();
+}
+function flyTo(view) {
+  takeCamera();
+  cy.animate(view, {duration: motionMs(CAMERA_MS), easing: "ease-in-out-cubic"});
+}
+/* A click shows the element with its neighbours when they fit at reading size, else the element itself. */
+function lookAt(el) {
+  const around = (el.isEdge() ? el.connectedNodes() : el.closedNeighborhood().nodes()).filter(n => !n.isParent());
+  const view = shot(around.boundingBox());
+  flyTo(view.zoom >= READ_ZOOM ? view : viewOf((el.isEdge() ? el.source() : el).boundingBox()));
+}
+/* Opening a node changes its height, so the frame is drawn again to lay the graph out around it. */
+function toggleOpen(n) {
+  const id = n.id();
+  record();
+  setOpen(n, !n.hasClass("open"));
+  draw();
+  const again = cy.getElementById(id);
+  cy.elements().unselect(); again.select(); noteOf(again);
+}
+function stepFocus(step) {
+  const focusNodes = cy.nodes(".focus").filter(n => !n.isParent());
+  const order = (focusNodes.length ? focusNodes : cy.nodes().filter(n => !n.isParent())).sort(byPlace);
+  if (!order.length) return;
+  tabAt = tabAt < 0 ? (step > 0 ? 0 : order.length - 1) : (tabAt + step + order.length) % order.length;
+  const n = order[tabAt];
+  cy.elements().unselect(); n.select(); noteOf(n);
+  flyTo(viewOf(n.boundingBox()));
+}
+/* Esc would end full screen in the browser before the page sees it, so the overview is on O. */
+/* The keys belong to the graph only while it is on screen; elsewhere Tab, Enter and Backspace keep their usual jobs. */
+function cameraCommand(e) {
+  if (!cy || e.ctrlKey || e.metaKey || e.altKey) return false;
+  const box = $("bench").getBoundingClientRect();
+  if (box.bottom <= 0 || box.top >= innerHeight) return false;
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (key === "f") giveCamera();
+  else if (key === "o") flyTo({fit: {eles: cy.elements(), padding: 24}});
+  else if (key === "Tab") stepFocus(e.shiftKey ? -1 : 1);
+  else if (key === "Enter") { const n = cy.nodes(":selected.more"); if (!n.length) return false; toggleOpen(n.first()); }
+  else if (key === "Backspace") {
+    const back = cameraTrail.pop();
+    if (!back) return false;
+    freeCamera = true; $("cammode").hidden = false;
+    haltCamera(); cy.animate(back, {duration: motionMs(CAMERA_MS), easing: "ease-in-out-cubic"});
+  }
+  else return false;
+  return true;
+}
+
+/* The minimap draws every node as a small box, the camera's stops for this frame as numbered dots and the view as a frame. */
+function drawMinimap() {
+  const canvas = $("minimap"), leaves = cy && !cy.destroyed() ? cy.nodes().filter(n => !n.isParent()) : null;
+  if (!canvas || !leaves?.length) { if (canvas) canvas.hidden = true; return; }
+  canvas.hidden = false;
+  const all = leaves.boundingBox(), width = 180, height = Math.round(Math.max(40, Math.min(120, width * all.h / all.w)));
+  const scale = Math.min((width - 8) / all.w, (height - 8) / all.h);
+  const ox = (width - all.w * scale) / 2 - all.x1 * scale, oy = (height - all.h * scale) / 2 - all.y1 * scale, ratio = devicePixelRatio || 1;
+  minimapAt = {scale, ox, oy};
+  canvas.width = width * ratio; canvas.height = height * ratio; canvas.style.width = width + "px"; canvas.style.height = height + "px";
+  const g = canvas.getContext("2d"), ink = cssVar("--ink");
+  g.setTransform(ratio, 0, 0, ratio, 0, 0);
+  for (const n of leaves) {
+    const b = n.boundingBox();
+    g.globalAlpha = n.hasClass("faded") ? 0.25 : 1; g.fillStyle = n.data("color") || cssVar("--muted");
+    g.fillRect(ox + b.x1 * scale, oy + b.y1 * scale, Math.max(1.5, b.w * scale), Math.max(1.5, b.h * scale));
+  }
+  g.globalAlpha = 1; g.font = "bold 9px system-ui, sans-serif"; g.textAlign = "center"; g.textBaseline = "middle";
+  if (cameraStops.length > 1) cameraStops.forEach((ids, i) => {
+    const b = elementsOf(ids).boundingBox(), x = ox + (b.x1 + b.w / 2) * scale, y = oy + (b.y1 + b.h / 2) * scale;
+    g.beginPath(); g.arc(x, y, 6, 0, 2 * Math.PI);
+    g.fillStyle = i === currentStop ? ink : cssVar("--panel"); g.fill(); g.strokeStyle = ink; g.lineWidth = 1.2; g.stroke();
+    g.fillStyle = i === currentStop ? cssVar("--panel") : ink; g.fillText(String(i + 1), x, y + 0.5);
+  });
+  const view = cy.extent();
+  g.strokeStyle = ink; g.lineWidth = 1.5;
+  g.strokeRect(ox + view.x1 * scale, oy + view.y1 * scale, view.w * scale, view.h * scale);
+}
+
+/* ---------- what the viewer set by hand survives frame changes and live updates ---------- */
+/* A section the viewer opened or closed stays that way, keyed by its summary text, because every frame rebuilds the panes. */
+const VIEW_KEY = "intent-aligner-view:" + PAGE.directory, SCROLLED = "#dag, .unit pre, .col, .col pre";
+let opened = {};
+function applyOpened() {
+  for (const d of document.querySelectorAll("details")) {
+    const name = d.querySelector("summary")?.textContent;
+    if (name in opened) d.open = opened[name];
+  }
+}
+/* A click on a summary toggles its details only after the click handlers run. */
+listen(document,"click", e => {
+  const summary = e.target.closest("summary");
+  if (summary) setTimeout(() => { opened[summary.textContent] = summary.parentElement.open; });
+});
+function saveView() {
+  const view = {opened, graphTop: $("gbox").getBoundingClientRect().top, scrolled: [...document.querySelectorAll(SCROLLED)].map(x => [x.scrollTop, x.scrollLeft, x.style.height]),
+    bench: $("bench").style.height, openNodes: [...openNodes], closedNodes: [...closedNodes], freeCamera, tokAsk: $("tokAsk").value, tokTab, barZoom, graph: cy ? {zoom: cy.zoom(), pan: cy.pan()} : null, camera: touring ? "" : cameraKey};
+  try { sessionStorage.setItem(VIEW_KEY, JSON.stringify(view)); } catch { /* the reload then starts from the defaults */ }
+}
+function restoreView() {
+  let view = null;
+  try { view = JSON.parse(sessionStorage.getItem(VIEW_KEY) ?? "null"); } catch { /* defaults */ }
+  if (!view) return;
+  opened = view.opened; applyOpened();
+  if (view.bench) $("bench").style.height = view.bench;
+  for (const id of view.openNodes ?? []) openNodes.add(id);
+  for (const id of view.closedNodes ?? []) closedNodes.add(id);
+  /* The frame was drawn before the hand-set open states were known; drawing it again lays the graph out around them. */
+  if (openNodes.size || closedNodes.size) draw();
+  if (view.tokAsk && [...$("tokAsk").options].some(o => o.value === view.tokAsk)) $("tokAsk").value = view.tokAsk;
+  if (view.tokTab in TOKEN_TABS) tokTab = view.tokTab;
+  if (view.barZoom) barZoom = view.barZoom;
+  drawTokens();
+  /* A live update remounts the page. The camera keeps the old view when it had come to rest on the same target,
+     and otherwise starts its moves again, so an update in the middle of a tour does not freeze it. */
+  if (cy) {
+    cy.resize();
+    if (view.graph && view.freeCamera) { freeCamera = true; $("cammode").hidden = false; haltCamera(); cy.viewport({zoom: view.graph.zoom, pan: view.graph.pan}); }
+    else if (view.graph && view.camera === cameraKey) { haltCamera(); cy.viewport({zoom: view.graph.zoom, pan: view.graph.pan}); }
+    else { cameraKey = ""; followCamera(); }
+  }
+  document.querySelectorAll(SCROLLED).forEach((x, i) => {
+    if (!view.scrolled[i]) return;
+    x.style.height = view.scrolled[i][2] ?? "";
+    [x.scrollTop, x.scrollLeft] = view.scrolled[i];
+  });
+  /* The page keeps the graph where the viewer had it: the dependency graph above it grows while a run is watched. */
+  scrollTo(0, $("gbox").getBoundingClientRect().top + scrollY - view.graphTop);
+}
+
+/* ---------- token use against the graph in each prompt's header ---------- */
+const SVG_NS = "http://www.w3.org/2000/svg";
+function graphSize(v) {
+  if (Array.isArray(v)) return v.reduce((n, x) => n + graphSize(x), 0);
+  if (!v || typeof v !== "object") return 0;
+  if (v.nodes && Array.isArray(v.edges)) return Object.keys(v.nodes).length + v.edges.length;
+  return Object.values(v).reduce((n, x) => n + graphSize(x), 0);
+}
+/* A superseded call is left out: its question was asked again and answered, and only that answer's size counts. */
+const tokRows = calls.flatMap((c, i) => {
+  if (c.tokens === null || c.superseded) return [];
+  const h = headerOf(c), graph = h !== null && ("graph" in h || "graphs" in h), t = c.tokens;
+  return [{c, i, graph, size: graph ? graphSize([h.graph, h.graphs, h.other_graphs]) : 0, ...t, context: t.prompt + t.thinking + t.answer}];
+});
+/* A run whose calls were sent under different caps draws only the highest; each call is still judged against its own. */
+const sentBudgets = tokRows.map(r => r.c.thinking_budget).filter(b => b !== null);
+const budgets = sentBudgets.length ? [Math.max(...sentBudgets)] : [];
+const fmtN = n => Math.round(n).toLocaleString("en-US");
+const SOURCES = "思考 token：codex 直接报告 reasoning_output_tokens；claude 报告 output_tokens_details.thinking_tokens，回答是 output_tokens 减去思考，包括全部非思考输出（含工具调用的 JSON），不只是最后的结构化答案；hive 只报告 completion_tokens，页面用 Qwen 分词器数出回答的 token，剩下的算思考，误差只来自较短的回答。";
+const AXIS_NOTE = "横轴是 header 里各 topic 的节点数加边数，没有 header 的调用（第一层压缩）算 0。";
+const PARTS = [["prompt", "提示词", "var(--tk-prompt)"], ["thinking", "思考", "var(--tk-think)"], ["answer", "回答", "var(--tk-answer)"]];
+const tokSuperseded = calls.filter(c => c.tokens !== null && c.superseded).length;
+const COUNTED = `${tokRows.length} 次调用计入统计。` + (tokSuperseded
+  ? `另有 ${tokSuperseded} 次调用不计入：它们的回答没有被采用（思考顶满、被驳回或出错），同一个问题重新问了以后得到了被接受的回答，统计只算被接受的那一次。` : "");
+const TOKEN_TABS = {
+  thinking: {label: "思考 token", value: r => r.thinking, budgets, parts: null,
+    note: () => `${COUNTED}${SOURCES}${AXIS_NOTE}` +
+      (budgets.length ? `红色虚线是请求里设的思考上限 ${budgets.map(fmtN).join("、")}。` +
+        (new Set(sentBudgets).size > 1 ? "有些调用是在更低的上限下发出的，鼠标悬浮显示每次调用自己的上限，是否顶满也按它判断。" : "") : "这个后端的请求没有设思考上限。"),
+    bars: "每根柱子是一次调用，按思考 token 从小到大排列，颜色是调用所属的阶段。橙色实线是平均数，黑色点线是中位数。"},
+  context: {label: "完整上下文 token", value: r => r.context, budgets: [], parts: PARTS,
+    note: () => `${COUNTED}完整上下文是一次调用在端点上占用的全部 token：提示词 + 思考 + 回答。` +
+      `提示词取服务端报告的 prompt_tokens（hive）或 input_tokens（codex）；claude 的提示词是 input_tokens 加上缓存写入和缓存读取的 token。${SOURCES}${AXIS_NOTE}`,
+    bars: "每根柱子是一次调用，按完整上下文 token 从小到大排列，柱子从下往上分成三段：" +
+      PARTS.map(([, name, color]) => `<span class="sw" style="background:${color}"></span>${name}`).join(" ") + "。橙色实线是平均数，黑色点线是中位数。"},
+  prompt: {label: "提示词 token", value: r => r.prompt, budgets: [], parts: null,
+    note: () => `${COUNTED}提示词是一次调用发给端点的全部输入，不含思考和回答：` +
+      `取服务端报告的 prompt_tokens（hive）或 input_tokens（codex）；claude 是 input_tokens 加上缓存写入和缓存读取的 token。${AXIS_NOTE}`,
+    bars: "每根柱子是一次调用，按提示词 token 从小到大排列，颜色是调用所属的阶段。橙色实线是平均数，黑色点线是中位数。"},
+};
+let tokTab = "thinking";
+$("tokTabs").onclick = e => { const tab = e.target.dataset?.tab; if (tab) { tokTab = tab; drawTokens(); } };
+const tokAsks = [...new Set(tokRows.map(r => r.c.ask))];
+$("tokAsk").innerHTML = `<option value="*all">所有调用</option><option value="*graph">带图谱的调用</option>` +
+  tokAsks.map(a => `<option value="${a}">${esc(ASK_NAMES[a] ?? a)}</option>`).join("");
+$("tokAsk").onchange = drawTokens;
+const tokTip = $("toktip");
+function svgEl(parent, name, attrs, text) {
+  const n = document.createElementNS(SVG_NS, name);
+  for (const k in attrs) n.setAttribute(k, attrs[k]);
+  if (text != null) n.textContent = text;
+  parent.appendChild(n); return n;
+}
+function niceStep(span, count) { const raw = span / count, p = 10 ** Math.floor(Math.log10(raw)); return [1, 2, 5, 10].map(m => m * p).find(x => x >= raw); }
+function bindMark(node, r, extra) {
+  node.classList.add("mark"); node.dataset.call = r.i;
+  node.onmousemove = e => {
+    tokTip.innerHTML = `${extra}<b>${esc(ASK_NAMES[r.c.ask] ?? r.c.ask)}</b> · ${esc(r.c.subject)}<br>图谱 ${r.size} · 提示词 ${fmtN(r.prompt)} · 思考 ${fmtN(r.thinking)}` +
+      (r.c.thinking_budget !== null ? ` / ${fmtN(r.c.thinking_budget)}` : "") + ` · 回答 ${fmtN(r.answer)} · 合计 ${fmtN(r.context)}` +
+      `<br>${time(r.c.started ?? r.c.ended)} · ${esc(VERDICT_NAMES[r.c.verdict])}` + (r.c.finish !== "stop" ? ` · ${esc(r.c.finish)}` : "");
+    tokTip.style.display = "block";
+    tokTip.style.left = Math.min(e.clientX + 12, innerWidth - tokTip.offsetWidth - 8) + "px";
+    tokTip.style.top = Math.min(e.clientY + 12, innerHeight - tokTip.offsetHeight - 8) + "px";
+  };
+  node.onmouseleave = () => { tokTip.style.display = "none"; };
+  node.onclick = () => go(frameOfCall[r.i]);
+}
+function tokAxes(svg, box, xMax, yMax, xLabel, yLabel) {
+  const [x0, x1, y0, y1] = box, sx = v => x0 + v / xMax * (x1 - x0), sy = v => y1 - v / yMax * (y1 - y0);
+  const step = niceStep(yMax, 6);
+  for (let v = 0; v <= yMax + 1e-9; v += step) {
+    svgEl(svg, "line", {x1: x0, x2: x1, y1: sy(v), y2: sy(v), stroke: "var(--line)"});
+    svgEl(svg, "text", {x: x0 - 6, y: sy(v) + 4, "text-anchor": "end"}, fmtN(v));
+  }
+  svgEl(svg, "line", {x1: x0, x2: x1, y1, y2: y1, stroke: "var(--muted)"});
+  svgEl(svg, "text", {x: (x0 + x1) / 2, y: y1 + 34, "text-anchor": "middle"}, xLabel);
+  svgEl(svg, "text", {x: 14, y: (y0 + y1) / 2, "text-anchor": "middle", transform: `rotate(-90 14 ${(y0 + y1) / 2})`}, yLabel);
+  return {sx, sy};
+}
+function refLine(svg, box, sy, v, label, color, dash, atEnd) {
+  const [x0, x1] = box;
+  svgEl(svg, "line", {x1: x0, x2: x1, y1: sy(v), y2: sy(v), stroke: color, "stroke-width": 1.5, "stroke-dasharray": dash});
+  svgEl(svg, "text", {x: atEnd ? x1 : x0 + 6, y: sy(v) - 4, "text-anchor": atEnd ? "end" : "start", style: `fill: ${color}`}, label);
+}
+/* The bar chart shows bars [lo, hi) of the sorted calls, as fractions of all of them. */
+let barZoom = [0, 1], tokRowsShown = 0;
+const BAR_BOX = [64, 1040, 12, 320], MIN_BARS = 5;
+function setBarZoom(start, span) {
+  const n = Math.max(tokRowsShown, 1);
+  span = Math.min(1, Math.max(Math.min(1, MIN_BARS / n), span));
+  start = Math.min(1 - span, Math.max(0, start));
+  barZoom = [start, start + span]; drawTokens();
+}
+function zoomBars(factor, at) {
+  const [lo, hi] = barZoom, span = (hi - lo) * factor;
+  setBarZoom(lo + at * (hi - lo) - at * span, span);
+}
+/* Where pointer event `e` sits across the bar plot, from 0 at its left edge to 1 at its right. */
+function barFraction(e) {
+  const rect = $("tokBars").getBoundingClientRect(), x = (e.clientX - rect.left) / rect.width * 1060;
+  return Math.min(1, Math.max(0, (x - BAR_BOX[0]) / (BAR_BOX[1] - BAR_BOX[0])));
+}
+$("tokZoomBar").onclick = e => {
+  const what = e.target.dataset?.zoom;
+  if (what === "home") setBarZoom(0, 1);
+  else if (what) zoomBars(what === "in" ? 0.5 : 2, 0.5);
+};
+/* The wheel pans; Ctrl+wheel zooms around the cursor. A sideways trackpad scroll arrives as deltaX. */
+$("tokBars").addEventListener("wheel", e => {
+  e.preventDefault();
+  if (e.ctrlKey) return zoomBars(e.deltaY < 0 ? 0.8 : 1.25, barFraction(e));
+  const [lo, hi] = barZoom, delta = e.deltaX || e.deltaY;
+  setBarZoom(lo + Math.sign(delta) * 0.1 * (hi - lo), hi - lo);
+}, {passive: false});
+/* A press that moves more than a few pixels pans; the click it ends in is then swallowed so it does not jump to a call. */
+$("tokBars").addEventListener("mousedown", e => {
+  if (e.button !== 0) return;
+  const svg = $("tokBars"), plotWidth = svg.getBoundingClientRect().width * (BAR_BOX[1] - BAR_BOX[0]) / 1060;
+  let lastX = e.clientX, moved = 0;
+  const move = m => {
+    moved += Math.abs(m.clientX - lastX);
+    if (moved > 3) {
+      svg.classList.add("dragging");
+      const [lo, hi] = barZoom; setBarZoom(lo - (m.clientX - lastX) / plotWidth * (hi - lo), hi - lo);
+    }
+    lastX = m.clientX;
+  };
+  const up = () => {
+    removeEventListener("mousemove", move); removeEventListener("mouseup", up); svg.classList.remove("dragging");
+    if (moved <= 3) return;
+    /* The click, if any, fires right after this mouseup; one that never comes must not eat a later click. */
+    const swallow = c => { if (svg.contains(c.target)) c.stopPropagation(); };
+    addEventListener("click", swallow, {capture: true, once: true});
+    setTimeout(() => removeEventListener("click", swallow, {capture: true}), 0);
+  };
+  listen(window,"mousemove", move); listen(window,"mouseup", up);
+  e.preventDefault();
+});
+function drawTokens() {
+  const tab = TOKEN_TABS[tokTab], value = tab.value, yLabel = tab.label;
+  document.querySelectorAll("#tokTabs button").forEach(b => { b.classList.toggle("on", b.dataset.tab === tokTab); b.setAttribute("aria-selected", b.dataset.tab === tokTab); });
+  $("tokNote").textContent = tab.note(); $("tokBarsNote").innerHTML = tab.bars;
+  const pick = $("tokAsk").value;
+  const rows = tokRows.filter(r => pick === "*all" || (pick === "*graph" ? r.graph : r.c.ask === pick));
+  $("tokCount").textContent = `${rows.length} 次调用`;
+  const yMax = Math.max(1000, ...tab.budgets, ...rows.map(value)) * 1.06;
+
+  const scatter = $("tokScatter"), sBox = [64, 1040, 12, 352]; scatter.innerHTML = "";
+  const xMax = Math.max(10, ...rows.map(r => r.size)) * 1.03;
+  const s = tokAxes(scatter, sBox, xMax, yMax, "header 里图谱的节点数 + 边数", yLabel);
+  const xStep = niceStep(xMax, 10);
+  for (let v = 0; v <= xMax; v += xStep) svgEl(scatter, "text", {x: s.sx(v), y: sBox[3] + 16, "text-anchor": "middle"}, fmtN(v));
+  for (const b of tab.budgets) refLine(scatter, sBox, s.sy, b, `思考上限 ${fmtN(b)}`, "var(--bad)", "5 4", true);
+  for (const r of rows) bindMark(svgEl(scatter, "circle", {cx: s.sx(r.size), cy: s.sy(value(r)), r: 4.5,
+    fill: STAGE_COLORS[r.c.stage], "fill-opacity": 0.7, stroke: "var(--panel)", "stroke-width": 1}), r, "");
+
+  const bars = $("tokBars"), bBox = BAR_BOX; bars.innerHTML = "";
+  const b = tokAxes(bars, bBox, 1, yMax, `每一次调用，按${yLabel}从小到大排列`, yLabel);
+  const sorted = [...rows].sort((p, q) => value(p) - value(q)), values = sorted.map(value);
+  tokRowsShown = values.length;
+  const first = Math.floor(barZoom[0] * values.length), last = Math.max(first + 1, Math.ceil(barZoom[1] * values.length));
+  const slot = (bBox[1] - bBox[0]) / (last - first), width = Math.max(slot - (slot > 4 ? 1 : 0), 0.6);
+  $("tokBarsRange").textContent = values.length ? `显示第 ${first + 1}–${Math.min(last, values.length)} 根，共 ${values.length} 根 · 滚轮或按住拖动左右平移，Ctrl+滚轮以光标处为中心缩放` : "";
+  sorted.forEach((r, n) => {
+    if (n < first || n >= last) return;
+    const x = bBox[0] + (n - first) * slot, extra = `第 ${n + 1} / ${values.length} 次 · `;
+    if (!tab.parts) {
+      const y = b.sy(value(r));
+      bindMark(svgEl(bars, "rect", {x, y, width, height: Math.max(bBox[3] - y, 0.5), fill: STAGE_COLORS[r.c.stage]}), r, extra);
+      return;
+    }
+    let below = 0;
+    for (const [key, , color] of tab.parts) {
+      const top = b.sy(below + r[key]), bottom = b.sy(below);
+      if (r[key] > 0) bindMark(svgEl(bars, "rect", {x, y: top, width, height: Math.max(bottom - top, 0.5), fill: color}), r, extra);
+      below += r[key];
+    }
+  });
+  for (const v of tab.budgets) refLine(bars, bBox, b.sy, v, `思考上限 ${fmtN(v)}`, "var(--bad)", "5 4", true);
+  if (values.length) {
+    const mean = values.reduce((p, q) => p + q, 0) / values.length;
+    const at = p => values[Math.min(values.length - 1, Math.floor(p * values.length))];
+    const median = values.length % 2 ? values[values.length >> 1] : (values[values.length / 2 - 1] + values[values.length / 2]) / 2;
+    refLine(bars, bBox, b.sy, mean, `平均数 ${fmtN(mean)}`, "var(--warn)", "", false);
+    refLine(bars, bBox, b.sy, median, `中位数 ${fmtN(median)}`, "var(--ink)", "2 3", true);
+    $("tokTable").innerHTML = `<tr><th></th><th>调用次数</th><th>平均数</th><th>中位数</th><th>p90</th><th>p99</th><th>最大</th>` +
+      (tab.budgets.length ? "<th>思考顶到自己请求的上限</th>" : "") + "</tr>" +
+      `<tr><th>${yLabel}</th><td>${values.length}</td><td>${fmtN(mean)}</td><td>${fmtN(median)}</td><td>${fmtN(at(.9))}</td><td>${fmtN(at(.99))}</td><td>${fmtN(values[values.length - 1])}</td>` +
+      (tab.budgets.length ? `<td>${sorted.filter(r => r.c.thinking_capped).length}</td>` : "") + "</tr>";
+  } else $("tokTable").innerHTML = "";
+  markTokens();
+}
+function markTokens() {
+  const own = frames[current]?.call ? String(frames[current].i) : null;
+  document.querySelectorAll("#tokens .mark").forEach(m => m.classList.toggle("on", m.dataset.call === own));
+}
+drawTokens();
+
+drawStrip();
+const frameKey = f => !f ? "" : JSON.stringify(f.call ? [f.call.subject, f.call.ask, f.call.started, f.call.attempt] : [f.skip.id,f.unsent]);
+if (previous?.speed) { speed = previous.speed; $("speed").textContent = speed + "×"; }
+const selected = previous ? frames.findIndex(f => frameKey(f) === previous.key) : -1;
+const requested = Number(new URLSearchParams(location.hash.slice(1)).get("frame") ?? 1)-1;
+go(following ? frames.length-1 : selected >= 0 ? selected : requested, false);
+restoreView();
+/* Playback that was running carries on from the same beat and the time left on it. A frame still being written
+   changes its key when its record lands, so the frame is found again by its number. */
+if (previous?.dueIn !== undefined) { beat = selected === current ? previous.beat : 3; draw(); schedule(Math.max(0, previous.dueIn)); }
+if (live) {
+  $("follow-label").hidden=false;
+  $("follow").checked=following;
+  $("follow").onchange = e => { following=e.target.checked; if (following) go(frames.length-1,false); };
+}
+return () => {
+  const state = {key:frameKey(frames[current]), speed, ...(timer ? {beat, dueIn: dueAt - Date.now()} : {})};
+  saveView(); stop(); events.abort(); observer?.disconnect();
+  if (cy) { haltCamera(); cy.destroy(); }
+  return state;
+};
+}
+let unmount = mountReplay(PAGE, null);
+// A reload would cut off a running playback, so it waits until playback stops.
+if (REFRESH_SECONDS !== null) setInterval(() => { if (!document.querySelector("#play.on")) { unmount(); location.reload(); } }, REFRESH_SECONDS * 1000);
+if (live) {
+  const stream = new EventSource("/events");
+  /* Rebuilding the page from new data stalls it for about a second, so an update that arrives during playback
+     waits until playback stops. */
+  let generation = 0, waiting = false;
+  const update = async () => {
+    if (document.querySelector("#play.on")) { waiting = true; return; }
+    waiting = false;
+    const own = ++generation;
+    try {
+      const response = await fetch("/data", {cache:"no-store"});
+      if (!response.ok) return;
+      const page = await response.json();
+      if (own !== generation) return;
+      const state = unmount();
+      app.innerHTML = initialMarkup;
+      unmount = mountReplay(page,state);
+    } catch (error) { console.error("回放更新失败",error); }
+  };
+  stream.onmessage = update;
+  document.addEventListener("replay-stopped", () => { if (waiting) update(); });
+  window.addEventListener("pagehide", () => stream.close(), {once:true});
+}
+</script>
+</body>
+</html>

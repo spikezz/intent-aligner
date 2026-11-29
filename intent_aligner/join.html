@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Join Replay</title>
+<style>
+:root {
+  --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #d9d9d4; --signal: #0b6e8a;
+  --I: #4656b8; --A: #0f7d6b; --G: #a86a00; --O: #b3322a; --earlier: #eef2fb; --later: #fbf1e6;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f98; --line: #3a3a36; --signal: #4dbcd8;
+    --I: #99a6f2; --A: #5fd0b5; --G: #e6ac4b; --O: #ef7f75; --earlier: #1d2433; --later: #33281b;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f98; --line: #3a3a36; --signal: #4dbcd8;
+  --I: #99a6f2; --A: #5fd0b5; --G: #e6ac4b; --O: #ef7f75; --earlier: #1d2433; --later: #33281b;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 system-ui, "Noto Sans CJK SC", sans-serif; }
+header { padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 17px; margin: 0 0 4px; }
+.meta { color: var(--muted); font-size: 12px; word-break: break-all; }
+.controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 16px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 3; }
+.controls button { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 4px; padding: 3px 9px; cursor: pointer; font: inherit; }
+.controls button.on { background: var(--ink); color: var(--panel); }
+.controls input[type=range] { flex: 1; min-width: 160px; }
+#counter { font-variant-numeric: tabular-nums; min-width: 90px; }
+.wrap { padding: 10px 16px; display: grid; gap: 10px; }
+.box { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 10px 12px; min-width: 0; }
+#ftitle { font-size: 15px; font-weight: 600; }
+#fnote { color: var(--muted); font-size: 13px; margin-top: 4px; max-width: 120ch; }
+#bench { height: 75vh; min-height: 320px; margin-top: 6px; border: 1px solid var(--line); border-radius: 4px; resize: vertical; overflow: hidden; }
+#gnote { font-size: 12px; color: var(--muted); margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#seam[hidden] { display: none; }
+#seam h2 { font-size: 14px; margin: 0 0 8px; }
+.entry { border: 1px solid var(--line); border-radius: 4px; padding: 6px 10px; margin-top: 6px; }
+.entry.earlier { background: var(--earlier); }
+.entry.later { background: var(--later); }
+.entry .tag { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.entry .text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; margin-top: 2px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>拼接回放</h1>
+  <div class="meta" id="blocks"></div>
+</header>
+<div class="controls">
+  <button id="prev">上一帧</button><button id="play">播放</button><button id="next">下一帧</button>
+  <input type="range" id="slider" min="1" value="1"><span id="counter"></span>
+  <button id="fit">看全图</button><button id="relayout">重新排版</button>
+</div>
+<div class="wrap">
+  <section class="box"><div id="ftitle"></div><div id="fnote"></div></section>
+  <section class="box"><div id="bench"></div><div id="gnote"></div></section>
+  <section class="box" id="seam" hidden></section>
+</div>
+<script>/*GRAPH_LIBRARIES*/</script>
+<script>
+const PAGE = /*PAGE_DATA*/null;
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const cssVar = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const BLOCKS = [["earlier", "已经拼好的地图"], ["later", "要接进来的块"]];
+const LINES = 4, LINE_PX = 15, PAD = 8, BLOCK_GAP = 220, TOPIC_GAP = 120, FADE_MS = 700, PLAY_MS = 2000;
+const GRAPH_HELP = "点一个节点或一条边，在这里看它的全文。双击一个有边的节点，它所在的 topic 会以它为中心重新排版；“重新排版”按钮恢复按出现顺序分列的默认排版。Ctrl+Z 撤销上一次拖动或重排，Ctrl+Shift+Z 重做。";
+
+$("blocks").innerHTML = BLOCKS.map(([key, name]) => {
+  const b = PAGE[key];
+  return `${name}：${esc(b.session)} 的第 ${b.first_item}–${b.last_item} 项，${esc(b.directory)}`;
+}).join("<br>");
+
+/* A node shows its id, its kind and the first LINES lines of its text; the whole text goes below the graph on a click. */
+const measure = document.createElement("canvas").getContext("2d");
+function clip(text) {
+  measure.font = '11px system-ui, "Noto Sans CJK SC", sans-serif';
+  const lines = []; let line = "";
+  for (const ch of String(text)) {
+    if (measure.measureText(line + ch).width > NODE_TEXT_W) { lines.push(line); line = ""; }
+    line += ch;
+  }
+  if (line) lines.push(line);
+  if (lines.length > LINES) { lines.length = LINES; lines[LINES - 1] = lines[LINES - 1].slice(0, -1) + "…"; }
+  return lines;
+}
+const kindOf = n => n.type === "intent" ? (n.actor === "ai" ? "A" : "I") : n.type === "aggregate" ? "G" : "O";
+const KIND_NAMES = {I: "用户意图", A: "AI 意图", G: "聚合", O: "观测"};
+
+function blockElements(key, name) {
+  const block = PAGE[key], at = id => `${key}:${id}`, elements = [];
+  elements.push({group: "nodes", data: {id: key, label: `${name} · 第 ${block.first_item}–${block.last_item} 项`}, classes: "block " + key});
+  for (const [topic, g] of Object.entries(block.topics)) {
+    const box = at("topic:" + topic);
+    elements.push({group: "nodes", data: {id: box, parent: key, label: `${topic} ${g.title}`, full: `${name}的 ${topic}：${g.title}`}, classes: "topic " + key});
+    for (const [id, n] of Object.entries(g.nodes)) {
+      const kind = kindOf(n), lines = clip(n.label ?? "");
+      elements.push({group: "nodes", data: {id: at(id), parent: box, kind, color: cssVar("--" + kind),
+        label: `${id} · ${KIND_NAMES[kind]}\n${lines.join("\n")}`, h: 2 * PAD + LINE_PX * (lines.length + 1),
+        full: `${name}的 ${id}（${KIND_NAMES[kind]}）\n${n.label ?? ""}`}, classes: "leaf " + key});
+    }
+    for (const e of g.edges)
+      elements.push({group: "edges", data: {id: at(`${e.from}->${e.to}:${e.relation}`), source: at(e.from), target: at(e.to), label: e.relation,
+        full: `${name}的 ${e.from} ${e.relation} ${e.to}\n依据原文：${e.quote ?? ""}`}, classes: key});
+  }
+  return elements;
+}
+
+function graphStyle() {
+  const ink = cssVar("--ink"), muted = cssVar("--muted"), panel = cssVar("--panel");
+  return [
+    {selector: "node", style: {label: "data(label)", "font-size": 11, color: ink, "font-family": 'system-ui, "Noto Sans CJK SC", sans-serif'}},
+    {selector: "node.leaf", style: {shape: "round-rectangle", width: NODE_W, height: "data(h)", "background-color": panel, "border-width": 1.5, "border-color": "data(color)",
+      "text-wrap": "wrap", "text-max-width": 2000, "text-valign": "center", "text-halign": "center", "text-justification": "left", "line-height": LINE_PX / 11}},
+    {selector: ":parent", style: {"text-valign": "top", "text-halign": "center", "text-margin-y": -6, "font-weight": "bold", padding: 24, "border-width": 1.2, "border-color": muted}},
+    {selector: "node.block", style: {"font-size": 15, padding: 40, "border-width": 0}},
+    {selector: "node.block.earlier", style: {"background-color": cssVar("--earlier"), "background-opacity": 1}},
+    {selector: "node.block.later", style: {"background-color": cssVar("--later"), "background-opacity": 1}},
+    {selector: "node.topic", style: {"font-size": 13, "background-color": panel, "background-opacity": 0.6}},
+    {selector: "edge", style: {"curve-style": "bezier", width: 1.2, "line-color": muted, "target-arrow-shape": "triangle", "target-arrow-color": muted,
+      "arrow-scale": 0.9, label: "data(label)", "font-size": 10, color: muted, "text-background-color": panel, "text-background-opacity": 1, "text-background-padding": 2}},
+    {selector: "edge[bow]", style: {"curve-style": "unbundled-bezier", "control-point-distances": "data(bow)", "control-point-weights": 0.5}},
+    {selector: ":selected", style: {"border-color": ink, "line-color": ink, "target-arrow-color": ink, "border-width": 3}},
+  ];
+}
+
+const cy = cytoscape({container: $("bench"), style: graphStyle(), minZoom: 0.02, maxZoom: 3, wheelSensitivity: 0.2, boxSelectionEnabled: false});
+cy.on("tap", "node, edge", e => { $("gnote").textContent = e.target.data("full") ?? e.target.data("label"); });
+cy.on("tap", e => { if (e.target === cy) $("gnote").textContent = GRAPH_HELP; });
+$("gnote").textContent = GRAPH_HELP;
+
+/* The node each topic box is laid out around, kept per viewer for these two blocks. */
+const FOCUS_KEY = "intent-aligner-join-focus:" + PAGE.earlier.directory + "|" + PAGE.later.directory;
+let focus = {};
+try { focus = JSON.parse(localStorage.getItem(FOCUS_KEY) ?? "{}"); } catch { /* the page works without it */ }
+function saveFocus() { try { localStorage.setItem(FOCUS_KEY, JSON.stringify(focus)); } catch { /* the page works without it */ } }
+/* The viewer's changes to the graph are the focus nodes and where the nodes stand. */
+const record = undoHistory(
+  () => ({focus, at: Object.fromEntries(cy.nodes().not(":parent").map(n => [n.id(), n.position()]))}),
+  state => {
+    focus = state.focus; saveFocus(); layoutBlocks();
+    for (const [id, p] of Object.entries(state.at)) cy.getElementById(id).position(p);
+  });
+cy.on("grab", "node", record);
+cy.on("dbltap", "node.leaf", e => {
+  const n = e.target;
+  cy.elements().unselect(); n.select();
+  if (!n.connectedEdges().length) return;
+  record();
+  focus[n.data("parent")] = n.id(); saveFocus();
+  layoutBlocks();
+  cy.animate({center: {eles: n}}, {duration: reduced ? 0 : 400});
+});
+$("relayout").onclick = () => {
+  record();
+  focus = {}; saveFocus();
+  layoutBlocks();
+  cy.fit(undefined, 30);
+};
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => cy.style(graphStyle()));
+
+/* Each topic is laid out on its own, around its focus when it has one, else in order of appearance as on the run
+   replay; a block's topics stack top to bottom and the later block stands right of the earlier one, so the graph
+   it joins onto stays where it was. */
+function layoutBlock(key, left) {
+  let top = 0;
+  for (const box of cy.nodes(`node.topic.${key}`)) {
+    const kids = box.children();
+    if (!(focus[box.id()] !== undefined && fanLayout(cy, kids, focus[box.id()]))) orderLayout(cy, kids);
+    const b = kids.boundingBox();
+    kids.shift({x: left - b.x1, y: top - b.y1});
+    top += b.h + TOPIC_GAP;
+  }
+  return cy.getElementById(key).boundingBox().x2;
+}
+function layoutBlocks() {
+  /* Removing data does not make Cytoscape restyle, so an edge that bowed under the last focus would keep its curve. */
+  cy.edges().removeData("bow").updateStyle();
+  layoutBlock("later", layoutBlock("earlier", 0) + BLOCK_GAP);
+}
+
+let current = 0, timer = null;
+function draw() {
+  const frame = PAGE.frames[current];
+  $("ftitle").textContent = `第 ${current + 1} 帧：${frame.title}`;
+  $("fnote").textContent = frame.note;
+  $("counter").textContent = `${current + 1} / ${PAGE.frames.length}`;
+  $("slider").value = current + 1;
+  history.replaceState(null, "", `#frame=${current + 1}`);
+  cy.elements().remove();
+  cy.add(blockElements("earlier", "已经拼好的地图"));
+  /* Frame 1 adds the later block: it fades in beside the earlier graph, which is already on screen. */
+  const added = cy.add(blockElements("later", "要接进来的块"));
+  layoutBlocks();
+  cy.fit(undefined, 30);
+  drawSeam(frame.seam);
+  if (reduced || current !== 0) return;
+  added.style("opacity", 0);
+  added.animate({style: {opacity: 1}}, {duration: FADE_MS});
+}
+
+const BLOCK_NAMES = {earlier: "切点前", later: "切点后"};
+function drawSeam(entries) {
+  $("seam").hidden = !entries.length;
+  if (!entries.length) return;
+  $("seam").innerHTML = `<h2>接点窗口（${entries.length} 项）</h2>` + entries.map(e => {
+    const topics = e.topics.map(t => `${t} ${PAGE[e.block].topics[t]?.title ?? ""}`).join("；") || "不是这一块的单元";
+    return `<div class="entry ${e.block}"><div class="tag">${BLOCK_NAMES[e.block]} · ${esc(PAGE[e.block].session)} 第 ${e.item} 项 · ${esc(topics)}</div><div class="text">${esc(e.text)}</div></div>`;
+  }).join("");
+}
+
+function stop() { clearTimeout(timer); timer = null; $("play").textContent = "播放"; $("play").classList.remove("on"); }
+function go(k) { stop(); current = Math.max(0, Math.min(PAGE.frames.length - 1, k)); draw(); }
+function step() {
+  draw();
+  if (current + 1 >= PAGE.frames.length) { timer = setTimeout(stop, FADE_MS); return; }
+  timer = setTimeout(() => { current++; step(); }, PLAY_MS);
+}
+$("prev").onclick = () => go(current - 1);
+$("next").onclick = () => go(current + 1);
+$("fit").onclick = () => cy.fit(undefined, 30);
+$("play").onclick = () => {
+  if (timer) { stop(); return; }
+  $("play").textContent = "暂停"; $("play").classList.add("on");
+  if (current + 1 >= PAGE.frames.length) current = 0;
+  step();
+};
+$("slider").max = PAGE.frames.length;
+$("slider").oninput = e => go(+e.target.value - 1);
+addEventListener("keydown", e => {
+  if (e.target.closest?.("input")) return;
+  if (e.key === "ArrowLeft") go(current - 1);
+  if (e.key === "ArrowRight") go(current + 1);
+  if (e.key === " ") { e.preventDefault(); $("play").click(); }
+});
+go((+location.hash.match(/frame=(\d+)/)?.[1] || 1) - 1);
+</script>
+</body>
+</html>

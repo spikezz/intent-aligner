@@ -1,0 +1,114 @@
+"""Parts of a session too long for one graph: each part's graph starts empty.
+
+A part is a slice of the merged file in its own directory, under the merged file's
+name so that the platform prefix still picks the cutter, beside part.json, which says
+which corpus lines it holds and which part came before. The corpus is never written;
+a slice of a slice still names lines of the corpus file. A slice cut where the context
+filled starts with the records the window of its first unit reaches back to: they are
+context for the window and not units of the part.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict
+
+from intent_aligner.units import Item, Speech
+
+PART_FILE = "part.json"
+
+
+class Part(BaseModel):
+    """Where a part's slice comes from; `previous` is the part whose graph this one does not see.
+
+    `first_unit` is the record the part's units start at, None when they start at the first line.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    source: str
+    first_line: int
+    last_line: int
+    first_unit: str | None
+    previous: str | None
+    cut: str
+
+
+def part_of(merged: Path) -> Part | None:
+    """The part `merged` is the slice of, None for a corpus file."""
+    path = merged.parent / PART_FILE
+    return Part.model_validate_json(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def unit_start(merged: Path, items: Sequence[Item]) -> int:
+    """The index of the part's first unit among `items`, the items of `merged`.
+
+    Raises ValueError when that unit is not a speech: a part starts where a round starts.
+    """
+    part = part_of(merged)
+    if part is None or part.first_unit is None:
+        return 0
+    start = next(i for i, item in enumerate(items) if item.source.uuid == part.first_unit)
+    if not isinstance(items[start], Speech):
+        raise ValueError(
+            f"The part {merged.parent} starts at item {start}, a {type(items[start]).__name__}, "
+            "but a part must start where a round starts, at a speech; cut it again."
+        )
+    return start
+
+
+def record_line(merged: Path, uuid: str) -> int:
+    """The 0-based line of the Claude record `uuid` in `merged`."""
+    marker = f'"uuid": "{uuid}"'
+    for number, line in enumerate(merged.read_text(encoding="utf-8").splitlines()):
+        if marker in line:
+            return number
+    raise ValueError(f"No record {uuid} in {merged}; the items were read from another file.")
+
+
+def write_part(
+    merged: Path,
+    begin: int,
+    end: int | None,
+    first_unit: str | None,
+    directory: Path,
+    previous: Path | None,
+    cut: str,
+) -> Path:
+    """Copy lines [begin, end) of `merged` (0-based, None for the end) into `directory`.
+
+    Returns the slice's path. A directory already holding the same part is kept, so a
+    rerun cut at the same place goes on with it; one holding another part raises ValueError.
+    """
+    lines = merged.read_text(encoding="utf-8").splitlines(keepends=True)
+    stop = len(lines) if end is None else end
+    parent = part_of(merged)
+    offset = parent.first_line - 1 if parent else 0
+    part = Part(
+        source=parent.source if parent else str(merged.resolve()),
+        first_line=offset + begin + 1,
+        last_line=offset + stop,
+        first_unit=first_unit,
+        previous=str(previous) if previous else None,
+        cut=cut,
+    )
+    slice_path = directory / merged.name
+    existing = directory / PART_FILE
+    if existing.exists():
+        if Part.model_validate_json(existing.read_text(encoding="utf-8")) != part:
+            raise ValueError(f"{directory} already holds another part; choose another directory.")
+        return slice_path
+    directory.mkdir(parents=True, exist_ok=True)
+    slice_path.write_text("".join(lines[begin:stop]), encoding="utf-8")
+    existing.write_text(part.model_dump_json(indent=1) + "\n", encoding="utf-8")
+    return slice_path
+
+
+def next_part_dir(directory: Path) -> Path:
+    """The directory of the part cut off the end of `directory`'s part: part-1 -> part-1.1 -> part-1.2."""
+    stem, dot, number = directory.name.rpartition(".")
+    if dot and number.isdigit():
+        return directory.with_name(f"{stem}.{int(number) + 1}")
+    return directory.with_name(f"{directory.name}.1")

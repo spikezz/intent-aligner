@@ -1,0 +1,370 @@
+"""Exercise replay publication with a real journal and an interrupted writer."""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import UTC, datetime
+from pathlib import Path
+
+from intent_aligner.live import Snapshots
+from intent_aligner.llm import CallLog, CallRecord, CallStarted, producer_identity
+from intent_aligner.replay import journal_calls
+
+
+def make_run(directory: Path) -> Path:
+    directory.mkdir()
+    (directory / "extract").mkdir()
+    (directory / "run.sh").write_text(
+        f"cd {directory}\npython -m intent_aligner.extract claude-demo.jsonl --backend hive "
+        "--model demo --digests digests.jsonl --segments segments.jsonl --out extract\n"
+    )
+    record = {
+        "type": "user",
+        "origin": {"kind": "human"},
+        "uuid": "demo-msg",
+        "sessionId": "demo",
+        "timestamp": "2000-01-01T00:00:00+00:00",
+        "message": {"role": "user", "content": "Run tests."},
+    }
+    (directory / "claude-demo.jsonl").write_text(json.dumps(record) + "\n")
+    return directory
+
+
+SEG_PROMPT = "<header>\n{}\n</header>\n\n<已处理>\n\n</已处理>\n\n<剩余>\nRun tests.\n</剩余>\n\n这是第 1 轮。上一轮展开的编号：无。"
+SYSTEM = "Choose evidence."
+
+
+def start_event(
+    call_id: str,
+    directory: Path,
+    *,
+    ask: str = "expand_SEG",
+    subject: str = "message:demo-msg:0",
+    prompt: str = SEG_PROMPT,
+) -> CallStarted:
+    """A hive call's start line, with the request its transcript holds before the reply."""
+    transcript = directory / "hive" / f"{call_id}.jsonl"
+    transcript.parent.mkdir(exist_ok=True)
+    request = {"type": "request", "model": "demo", "prompt": prompt, "system_prompt": SYSTEM}
+    transcript.write_text(json.dumps(request) + "\n")
+    return CallStarted(
+        call_id=call_id,
+        ask=ask,
+        subject=subject,
+        started=datetime.now(UTC),
+        pid=os.getpid(),
+        producer=producer_identity(os.getpid()),
+        model="demo",
+        transcript=str(transcript),
+    )
+
+
+def test_refresh_tracks_an_unfinished_call_and_detects_writer_exit(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    directory = make_run(tmp_path / "demo")
+    output = directory / "replay.html"
+    state = Snapshots(directory, output)
+    journal = CallLog(path=directory / "extract" / "calls.jsonl")
+    first = start_event("first", directory)
+    journal.write(first)
+    state.refresh()
+    calls = json.loads(state.data)["calls"]
+    assert len(calls) == 1 and calls[0]["verdict"] == "running"
+    assert json.loads(state.data)["jobs"][0]["id"] == "message:demo-msg:0"
+    assert b'<html lang="zh" data-replay-live>' in state.html
+    assert '<html lang="zh" data-replay-live>' not in output.read_text()
+    state.refresh()
+    assert state.revision == 1
+    with (
+        patch("intent_aligner.live.producer_identity", return_value=None),
+        patch("intent_aligner.replay.producer_identity", return_value=None),
+    ):
+        state.refresh()
+        assert json.loads(state.data)["calls"][0]["verdict"] == "interrupted"
+    assert state.revision == 2
+    journal.write(
+        CallRecord(
+            call_id="first",
+            ask=first.ask,
+            subject=first.subject,
+            started=first.started,
+            ended=datetime.now(UTC),
+            transcript=None,
+            error="offline failure",
+        )
+    )
+    state.refresh()
+    calls = json.loads(state.data)["calls"]
+    assert len(calls) == 1 and calls[0]["verdict"] == "failed"
+
+
+def test_interleaved_workers_and_incomplete_trailing_write(tmp_path: Path) -> None:
+    log = CallLog(path=tmp_path / "calls.jsonl")
+    a = start_event("a", tmp_path)
+    b = start_event("b", tmp_path)
+    log.write(a)
+    log.write(b)
+    log.write(
+        CallRecord(
+            call_id="b",
+            ask=b.ask,
+            subject=b.subject,
+            started=b.started,
+            ended=b.started,
+            transcript=None,
+            error="offline failure",
+        )
+    )
+    with log.path.open("ab") as f:
+        f.write(b'{"event":')
+    pairs = journal_calls(log.path)
+    assert pairs[0] == (a, None) and pairs[1][0] == b
+    assert pairs[1][1] is not None and pairs[1][1].call_id == "b"
+
+
+def test_offline_browser_moves_between_retry_and_expanded_evidence(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    import pytest
+
+    from intent_aligner.extract import header_block
+    from intent_aligner.replay import build_page, parse_run, render
+
+    browser = shutil.which("google-chrome") or shutil.which("chromium")
+    if not browser:
+        pytest.skip("a Chromium browser is required for the interactive SVG check")
+    directory = make_run(tmp_path / "browser")
+    log = CallLog(path=directory / "extract" / "calls.jsonl")
+    start = start_event("demo", directory)
+    tool = {
+        "type": "assistant",
+        "uuid": "tool-msg",
+        "sessionId": "demo",
+        "timestamp": start.started.isoformat(),
+        "message": {
+            "role": "assistant",
+            "model": "demo",
+            "content": [{"type": "tool_use", "id": "demo-tool", "name": "Read", "input": {}}],
+        },
+    }
+    with (directory / "claude-demo.jsonl").open("a") as source:
+        print(json.dumps(tool), file=source)
+    log.write(
+        start_event(
+            "pending-result",
+            directory,
+            ask="result",
+            subject="tool:demo-tool",
+            prompt="<结果>\n\n<header>\nsample only\n</header>\n</结果>",
+        )
+    )
+    node = {"type": "intent", "actor": "user", "label": "Test"}
+    edge: dict[str, object] = {
+        "from": "I001",
+        "to": "I002",
+        "relation": "serves",
+        "evidence": "E001",
+    }
+    base: dict[str, object] = {
+        "graphs": {
+            "T001": {"nodes": {"I001": node, "I002": node}, "edges": [edge]},
+            "T002": {"nodes": {"I003": node}, "edges": []},
+        }
+    }
+    for n, (ask, feedback, reply) in enumerate(
+        [
+            ("expand_SEG", "", "invalid"),
+            ("expand_SEG", " retry", '{"need":["E001"]}'),
+            ("expand_SEG", "", '{"need":[]}'),
+            ("segment", "", '{"intents":[{"text":"Run tests."}]}'),
+        ]
+    ):
+        if n >= 2:
+            edge.update(evidence="Run tests.", expanded_round=1)
+        prompt = (
+            "🦁\n"
+            + SEG_PROMPT.replace("<header>\n{}\n</header>\n\n", "")
+            + "\n\n"
+            + header_block(base)
+        ).replace("第 1 轮", "第 2 轮" if n >= 2 else "第 1 轮")
+        if feedback:
+            prompt += "\n\n" + feedback
+        transcript = directory / f"answer-{n}.jsonl"
+        transcript.write_text(
+            json.dumps(
+                {
+                    "type": "request",
+                    "system_prompt": f"System {n}",
+                    "prompt": prompt,
+                    "model": "demo",
+                    "json_schema": {"title": f"Schema {n}"},
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "response",
+                    "status": 200,
+                    "body": {"choices": [{"message": {"content": reply}, "finish_reason": "stop"}]},
+                }
+            )
+            + "\n"
+        )
+        log.write(
+            CallRecord(
+                call_id=str(n),
+                ask=ask,
+                subject=start.subject,
+                started=datetime.now(UTC),
+                ended=datetime.now(UTC),
+                transcript=str(transcript),
+            )
+        )
+    page = render(build_page(parse_run(directory)), None)
+    verify = """<script>
+    try {
+      const cells=[...document.querySelectorAll('#dag rect[data-call]')];
+      if(cells.length!==4 || document.querySelectorAll('#dag line.retries').length!==1) throw Error('retry');
+      const segment=document.querySelector('#dag rect.node[data-id^="message:"]');
+      if(!segment || Number(segment.getAttribute('width'))<30) throw Error('segment');
+      for(const [i,cell] of cells.entries()) {
+        cell.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+        if(!document.getElementById('request').textContent.includes('System '+i)
+          || !document.getElementById('reply').textContent.includes('Schema '+i)) throw Error('request settings');
+        const cy=document.getElementById('bench')._cyreg.cy;
+        const edge=cy.edges();
+        if(cell.getAttribute('stroke-width')!=='2' || edge.length!==1) throw Error('frame');
+        if(edge.data('evidence')!==(i<2?'E001':'Run tests.')) throw Error('evidence');
+        if(i===1 && [...document.querySelectorAll('#request mark')].map(m=>m.textContent).join('').trim()!=='retry') throw Error('Unicode feedback');
+        const orphan=cy.getElementById('I003');
+        orphan.emit('dbltap');
+        if(!orphan.selected()) throw Error('isolated node focus');
+        const centre=cy.getElementById('I001');
+        centre.emit('dbltap');
+        if(!centre.selected()) throw Error('multi-topic focus');
+        if(cy.edges('.answer').length!==(i===1?1:0)) throw Error('evidence request overlay');
+        if(cy.nodes('.answer').length!==(i===3?1:0)) throw Error('future answer');
+      }
+      const result=document.querySelector('#dag rect.node[data-ask="result"]');
+      if(!result) throw Error('pending L1 result');
+      result.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+      if(!result.classList.contains('running') || !document.querySelector('#verdict .verdict-running')
+        || document.getElementById('bench')._cyreg.cy.edges().length) throw Error('pending L1 frame');
+      document.body.dataset.testResult='ok';
+    } catch(e) {document.body.dataset.testResult=String(e);}
+    </script>"""
+    path = directory / "check.html"
+    path.write_text(page.replace("</body>", verify + "</body>"))
+    result = subprocess.run(
+        [
+            browser,
+            "--headless=new",
+            "--disable-gpu",
+            "--disable-background-networking",
+            "--no-first-run",
+            f"--user-data-dir={tmp_path / 'chrome'}",
+            "--dump-dom",
+            path.as_uri(),
+        ],
+        capture_output=True,
+        timeout=45,
+    )
+    assert result.returncode == 0, result.stderr.decode()[-500:]
+    from re import search
+
+    outcome = search(rb'data-test-result="([^"]*)"', result.stdout)
+    assert outcome and outcome[1] == b"ok", outcome[1] if outcome else result.stderr[-500:]
+
+
+def test_live_snapshot_with_a_partial_checkpoint_at_startup(tmp_path: Path) -> None:
+    directory = make_run(tmp_path / "torn")
+    segments = directory / "segments.jsonl"
+    segments.write_bytes(b'{"uuid":"demo-msg","segments":[')
+    state = Snapshots(directory, directory / "replay.html")
+    state.refresh()
+    assert json.loads(state.data)["calls"] == []
+    with segments.open("ab") as f:
+        f.write(b"]}\n")
+    state.refresh()
+    assert state.revision == 2
+
+
+def test_next_call_is_read_after_writer_resumes_a_torn_journal(tmp_path: Path) -> None:
+    journal = CallLog(path=tmp_path / "calls.jsonl")
+    first, second = start_event("one", tmp_path), start_event("two", tmp_path)
+    journal.write(first)
+    with journal.path.open("ab") as f:
+        f.write(b'{"event":"started","call_id":"lost","prompt":"')
+    journal.write(second)
+    assert journal_calls(journal.path) == [(first, None), (second, None)]
+
+
+def test_live_result_with_missing_transcript_has_no_accepted_answer(tmp_path: Path) -> None:
+    directory = make_run(tmp_path / "missing")
+    journal = CallLog(path=directory / "extract" / "calls.jsonl")
+    first = start_event("lost", directory)
+    journal.write(first)
+    journal.write(
+        CallRecord(
+            call_id=first.call_id,
+            ask=first.ask,
+            subject=first.subject,
+            started=first.started,
+            ended=first.started,
+            transcript=str(directory / "missing.jsonl"),
+        )
+    )
+    state = Snapshots(directory, directory / "replay.html")
+    state.refresh()
+    (call,) = json.loads(state.data)["calls"]
+    assert call["verdict"] == "unavailable" and call["reply"] is None
+    transcript = directory / "missing.jsonl"
+    transcript.write_text(
+        json.dumps(dict(type="request", model=first.model, prompt=SEG_PROMPT, system_prompt=SYSTEM))
+        + "\n"
+    )
+    state.refresh()
+    assert json.loads(state.data)["calls"][0]["verdict"] == "unavailable"
+    with transcript.open("a") as stream:
+        print(
+            json.dumps(
+                dict(
+                    type="response",
+                    status=200,
+                    body={
+                        "choices": [
+                            {"message": {"content": '{"need":[]}'}, "finish_reason": "stop"}
+                        ]
+                    },
+                )
+            ),
+            file=stream,
+        )
+    state.refresh()
+    assert json.loads(state.data)["calls"][0]["verdict"] == "accepted"
+
+
+def test_segmentation_compression_belongs_to_its_speech_offset(tmp_path: Path) -> None:
+    directory = make_run(tmp_path / "compress")
+    log = CallLog(path=directory / "extract" / "calls.jsonl")
+    first = start_event(
+        "r", directory, ask="round", subject="message:demo-msg:2", prompt="Summarize tools"
+    )
+    log.write(first)
+    log.write(start_event("s", directory, subject=first.subject))
+    state = Snapshots(directory, directory / "replay.html")
+    state.refresh()
+    page = json.loads(state.data)
+    assert [(c["stage"], c["subject"]) for c in page["calls"]] == [("SEG", first.subject)] * 2
+    assert len([j for j in page["jobs"] if j["id"] == first.subject]) == 1
+
+
+def test_complete_journal_event_without_newline_survives_resume(tmp_path: Path) -> None:
+    log = CallLog(path=tmp_path / "calls.jsonl")
+    first, second = start_event("first", tmp_path), start_event("second", tmp_path)
+    log.path.write_bytes(first.model_dump_json().encode())
+    log.write(second)
+    assert journal_calls(log.path) == [(first, None), (second, None)]

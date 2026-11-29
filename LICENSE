@@ -1,0 +1,37 @@
+Intent Aligner Noncommercial Research License 1.0
+
+Copyright (c) 2026 spikezz
+
+1. Research permission
+
+The copyright holder grants individuals and institutions permission, free
+of charge, to use, run, copy, study, and modify the code and documentation
+covered by this license (the Software) solely for noncommercial research.
+This includes studying the Software's structure and conducting research
+experiments. You may share original or modified copies for those purposes
+if you include this license and the copyright notice with each copy, identify
+your modifications, and make clear that the same terms apply to the Software.
+
+2. Commercial use
+
+Commercial use requires a separate written agreement with the copyright
+holder before use. This includes selling or commercially licensing the
+Software, incorporating it into a commercial product or service, or using
+it for research or development directed toward commercial advantage.
+Calling a project research does not by itself make the use noncommercial.
+To discuss commercial terms, contact spikezz through the intent-aligner
+repository on GitHub. A request or an ongoing discussion is not permission.
+
+3. Scope
+
+This license covers only code and documentation for which the copyright
+holder grants these rights. Third-party components remain subject to their
+own licenses and notices; see intent_aligner/vendor/LICENSES.md for bundled
+libraries. Nothing here limits rights you already have independently of this
+license, including under applicable law. All other rights are reserved.
+
+4. Disclaimer
+
+The Software is provided as is, without warranty of any kind. To the extent
+permitted by law, the copyright holder is not liable for any claims, damages,
+or other liability arising from the Software or its use.

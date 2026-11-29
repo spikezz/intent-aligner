@@ -1,0 +1,151 @@
+# intent-aligner (Intent Aligner)
+
+[中文](README.md) · [English](README.en.md)
+
+The intent aligner has three parts: a trajectory extractor, a visualization, and a third part yet to be defined.
+
+The trajectory extractor reads a conversation from the beginning of its timeline. In order, it reads what the user said, what the AI said to the user, the AI's tool calls, and the results the environment returned. From these it extracts intents, observations, and the relationships between them. The extractor currently splits the conversation into processing units in chronological order, produces first-level summaries of tool operations, and segments each utterance (a user message or a passage the AI addressed to the user) by intent. Its main loop determines which topic each unit belongs to, compares the intents in an utterance with existing intents from the same speaker (user or AI) in that topic, groups the underlying intents of tool calls into intent aggregates and deduplicates them within each aggregate, establishes relationships between intents, and determines which intents each observation satisfies or obstructs (see steps 3–5 under “Running” below). `examples/topic.yaml` is a synthetic example of the storage format. For the general design, see [docs/public/architecture.md](docs/public/architecture.md).
+
+## Privacy and publication
+
+Session configuration, corpora, model call records, replay pages, and experiment notes stay local. Before developing in this repository for the first time, follow the [publication guidelines](docs/public/privacy.md) to configure a Git noreply email address and the commit and push hooks. All published examples use synthetic data.
+
+## Running
+
+Python 3.13 or later is required. Run all commands from the repository root. After copying the example, fill in your own session identifiers locally. `sessions.yaml` stays out of Git.
+
+```bash
+python3 -m venv .venv
+PY=.venv/bin/python
+$PY -m pip install -e . --group dev
+cp examples/sessions.example.yaml sessions.yaml
+# Edit sessions.yaml and enter your own session identifiers and timestamps with time zones.
+# claude-demo below is a placeholder. Replace it with the actual filename produced by the build.
+
+# 1. Build the corpus: copy the conversations listed in sessions.yaml into corpus/raw/,
+#    then merge forks and duplicate sessions into corpus/merged/<platform>-<seed>.jsonl
+$PY -m intent_aligner.corpus
+
+# 2. Retrieve the Nth message the user personally sent in the merged file (counting from 0)
+mkdir -p corpus/turns
+$PY -m intent_aligner.turns corpus/merged/claude-demo.jsonl --index 0 --out corpus/turns/claude-demo-0.json
+
+# 3. Split the merged conversation (Claude or Codex, identified by the filename prefix) into
+#    processing units in chronological order, one per line, and print the count of each type
+mkdir -p corpus/units
+$PY -m intent_aligner.units corpus/merged/claude-demo.jsonl --out corpus/units/claude-demo.jsonl
+```
+
+```bash
+# 4. Compress tool calls and results into first-level summaries in parallel.
+#    Output is appended as work proceeds. Rerunning after an interruption resumes where it left off.
+OUT=corpus/results/claude-demo-qwen38
+mkdir -p $OUT/extract
+$PY -m intent_aligner.compress corpus/merged/claude-demo.jsonl \
+    --backend hive --model deployment/local-model --workers 6 --out $OUT/digests.jsonl
+
+# 5. Visit each unit in chronological order, carrying the current intent graphs for all topics at every step.
+#    Segment utterances one passage at a time, assign the unit to a topic, compare intents with existing ones,
+#    group and deduplicate underlying tool-call intents, establish relationships, and assess the effects of observations.
+#    All steps run serially. Output is appended as work proceeds, and a rerun resumes after an interruption.
+$PY -m intent_aligner.extract corpus/merged/claude-demo.jsonl \
+    --digests $OUT/digests.jsonl --segments $OUT/segments.jsonl \
+    --backend hive --model deployment/local-model --out $OUT/extract
+```
+
+If a compression call in step 4 reaches the thinking limit (`llm.HIVE_THINKING_BUDGET`), its answer is validated as usual. If it passes, the answer is used and the compression result includes a `review_reason`. If it fails, the error is appended and the model is asked again, as with any other invalid answer. Each compression gets up to `compress.MAX_ATTEMPTS` attempts. If none passes, the command reports an error. Rerunning the same command retries that compression. Step 5 uses compression results with a `review_reason` as usual and records the reason in the unit's `capped_reviews`.
+
+The same rule applies to every call in step 5, including segmentation and summarization when the input will not fit. If an answer reaches the thinking limit but passes validation, it is accepted, the unit is marked `needs_review`, and the reason is recorded in `capped_reviews` and in a `run.log` entry beginning with `capped in`. Processing then continues. An answer that fails validation counts as an invalid attempt. If no answer passes after all retries, the unit is also marked `needs_review`, with the reason in `review_reason`.
+
+Step 3 produces units of type `user_message` (the full user message, including paths to any images), `ai_text` (a passage the AI addressed to the user), `user_signal`, `tool_call`, and `observation`. User messages and passages spoken by the AI both count as utterances and are processed the same way.
+
+During segmentation, the model sees the current utterance, the intent graphs for all topics, and the preceding N conversation rounds. A round consists of one utterance and everything that follows it up to the next utterance. Tool operations in these rounds appear as first-level summaries. If they will not fit, the oldest batch of tool operations is replaced by a single summary. Step 4 must therefore finish before step 5 begins.
+
+N is set by `--window-rounds` in step 5 and defaults to 2. The replay reads this value from the command in `run.sh` and displays the default when the option is omitted.
+
+If the model still cannot locate a segment boundary after several retries, or if even one round will not fit in the window, the remaining text becomes a single segment with `needs_review: true` and no intents. The reason is printed to standard error.
+
+Step 5 writes the following to the `--out` directory. `assignments.jsonl` has one line per unit with its position and topic ID. If the topic cannot be determined, the ID is null and the unit is marked `needs_review`. The directory also contains `topics.yaml` and one `topics/<topic ID>.yaml` per topic, holding intent nodes for utterances and user signals, intent aggregate nodes for tool calls, observations of aggregates, other observation nodes, edges, paired tool calls and results, and segments. An intent node's `actor` identifies it as the user's or the AI's. Units whose topic is undetermined go into `topics/unassigned.yaml`. The `run.log` records new topics, utterances with no intents at all, units marked `needs_review`, and units that used an answer that reached its thinking limit. When the input will not fit, the oldest batch of tool operations is compressed into a single passage while recent operations stay separate. Each such compression is recorded in `tool_compressions.jsonl`. The `evidence.jsonl` file maps each edge's run-specific evidence ID to a compact timeline address. Each call that uses a graph has two stages. In the first stage, the model is asked, round by round, which IDs to expand. The original text for the requested edges appears in the next round, until the model requests no new IDs. In the second stage, the model completes its task using the expanded graph. On the replay page, first-stage calls are labeled “Stage 1: Expand evidence.” The title gives the round number and the IDs requested in that round. Below each call's frame is a list of the edges expanded in its graph and the round in which each was requested. The graph panel draws those edges in orange. After an interruption, rerunning resumes at the next unit.
+
+After step 1 finishes, `corpus/index.json` lists each merged conversation, including its member sessions, record count, number of discarded fork copies, and malformed lines.
+
+Step 2 writes the original record with indentation added. Field values are unchanged.
+
+### Result directories and reruns
+
+Steps 4 and 5 put their results in one directory per conversation and model, `corpus/results/<platform>-<seed>-<model>/`. It contains `digests.jsonl`, `segments.jsonl`, and `extract/`. This is `$OUT` in the commands above.
+
+Rerunning steps 4 and 5 resumes from the results already written and fills in only what is missing. A rerun with complete results makes no model calls. Resuming does not check whether the model is the same as before, so use a different directory when switching models, or the results will contain answers from both. If the conversation or its segments do not match `assignments.jsonl`, processing stops with an error. In that case, use a different `--out` directory as well. To rerun everything, first move `digests.jsonl`, `segments.jsonl`, and `extract/` out of that directory. To rerun only the main loop, you can copy `digests.jsonl` from another result directory into a new one. Copy `calls.jsonl` from the same directory along with it: the replay uses that file to find each first-level compression call. If you copy only `digests.jsonl`, you cannot open the first-level compression calls on the replay page.
+
+Step 4 writes `calls.jsonl` beside the compression results, and step 5 writes it under `extract/`. Each request produces one event when sent and one when it ends, paired by `call_id`. The events record the call type, the task it belongs to, the time, and the location of the response record. Segmentation tasks are identified by the utterance UUID and starting character offset. Failure events also record the reason.
+
+### Replaying a run
+
+```bash
+$PY -m intent_aligner.replay corpus/results/claude-demo-sol-rewrite
+```
+
+`intent_aligner.replay` locates the inputs and logs using `run.sh` in the run directory. Use the same run directory to generate an offline replay or start the live service.
+
+```bash
+$PY -m intent_aligner.replay "$OUT"
+$PY -m intent_aligner.replay "$OUT" --serve
+```
+
+The first command writes a self-contained `$OUT/replay.html` that you can open directly in a browser. The second starts a service bound to `127.0.0.1` and prints its address to the terminal. You can specify a port with `--serve PORT`. When inputs change, the service updates the static page atomically and notifies open live pages via SSE. Select “Follow latest” to jump to the latest frame. Selecting a frame manually turns this off. A request appears in the replay as soon as it is sent. Pending calls blink, and a call whose writer has exited without a response record is shown as “Interrupted.” With `--watch SECONDS`, the static page is regenerated from the available data at that interval. The page also reloads at the same interval, preserving the frame you are viewing, the graph's position on screen, expanded and collapsed sections, the scroll position within each section, the height of the graph area, and the graph's zoom and pan. During playback, reload waits until playback stops. Press Ctrl-C to end the watch. A page generated without `--watch` or `--serve` does not update itself. For new runs, you can add two lines to `run.sh` before compress: one to start the replay in the background with `--watch 30`, and a `trap` to stop it and generate the page one last time when the script exits. This makes the page available as soon as the run begins, without a separate manual start.
+
+Each frame shows the following:
+
+- The progress bar identifies the current stage and, in the main loop, the individual call (T, A, B, G, L, C, or D). Click a stage or letter to jump to the next call for that step.
+- The current topic's graph appears above the original text of the current task and the three columns. It is reconstructed unit by unit from `assignments.jsonl`. Every frame shows a graph. Until a unit is committed, the frame shows the graph as it stood before that unit began. If call T has not yet determined the topic, or if the frame shows segmentation or compression, it shows the graph of the most recent unit's topic as it stood at that frame. The layout is recalculated when the graph changes and kept in place otherwise. Each topic occupies a large dashed box, with nodes that have no edges inside the box arranged on the left. A unit's changes appear only in the frame where it is committed: until then, its calls are still determining which topic it belongs to and which IDs to assign. Candidates in the current call's header are shown in bold. User and AI intent nodes have different border colors and are labeled by speaker. Completed intents and aggregates are filled with their border color and have white text, with a green “Completed” badge in white lettering at the upper right. Pending nodes say “Pending” on their first line. An aggregate observation is connected to its aggregate by a red dotted line labeled `validates`. This line represents the observation node's `aggregate` field rather than a stored edge. The remaining contents of the call header are overlaid on the same graph: graphs for other topics, intents in the current unit that have not yet been registered, and candidate observations. Topic boxes are arranged from top to bottom. The other boxes for this call (the current unit's intents, candidate observations, the answer, and so on) are stacked from top to bottom to the right of the current topic box, with the bottoms aligned. The current unit's intents that calls B, G, and L answer one by one in order appear in the “Intents in this unit” box. Existing underlying intents that L can match are also shown. The call's answer (new intents, matches, edges, or observation outcomes) appears as green dashed boxes and edges. For B, G, and L, answer edges run from each intent to the node it matches or belongs to. When the answer creates something new, B and L mark the intent itself in green. G points to a box bearing the new aggregate's title, and intents with the same new title point to the same box. Answers from failed or rejected calls are drawn the same way in dashed red. When stage 1 requests the original evidence for an edge, the edge itself becomes dashed green and its label gives the requested evidence ID. A node's first line shows its ID and a short description of what it represents; its full text starts on the second line. Click a node or edge to see the full text (for edge evidence, both the ID and the original text) and a list of units that changed it. Click a unit to jump to the frame where its record was committed. Quoted node IDs in model answers and in the records written to disk are clickable too: clicking one selects that node in the graph. You can drag nodes, and the page remembers their positions. The camera automatically follows the focus of each frame: the call's answer, and the current unit's intents and candidate observations in the header. The unit's changes receive focus on its commit frame. Focused nodes and edges have a pale blue halo. Nodes visible only as neighbors have no halo. Focused nodes expand to show their full text, and elements other than those nodes and their neighbors fade. The camera zooms to a field of view 1.4 times the original size so surrounding nodes are visible too. If everything will not fit, the camera visits several positions from left to right and reads tall nodes from top to bottom. Autoplay holds the frame long enough to read the text, up to four seconds. During autoplay the graph is drawn in its final state from the first beat of each frame, so each frame needs only one layout and one camera move. The camera stays put on frames with no focus. New nodes fade in, and new solid edges are drawn from source to target. If the system requests reduced motion, the camera jumps directly into place without animation. Zooming with the wheel, dragging empty space, or dragging a node gives you control of the camera. Press F to resume following, O for the full graph, Tab or Shift+Tab to cycle through focused nodes, Enter to expand or collapse the selected node, and Backspace to return to the previous camera position. These keys work only while the graph is on screen. The minimap at the bottom left shows the full graph, the camera stops for this frame, and the current viewport. Click the minimap to jump to a location. Nodes you expand or collapse manually retain that state across frames and live updates. In full screen, the graph fills the space between the controls and the current-call box, which is pinned to the bottom. Double-click a node to lay out the graph around it. The node stays selected, alone in the leftmost column. Its immediate neighbors go in the first column to the right, their neighbors in the next column, and so on. Edges between nodes in the same column curve to the right around intervening nodes so that no edge overlaps the central node or its connections. The page remembers the central node. “Reapply automatic layout” restores the layered layout.
+- The original text of the current task: the full text of the extraction unit and its topic, or the passage of an utterance currently being segmented.
+- The request sent to the endpoint: the settings in the request line, the system instructions, and the prompt. Different background colors distinguish fixed text from the source code and text that varies by task. Feedback appended on retries is marked separately. Below the frame title, the page lists the rounds that actually fit in the window. Click a round to jump to the first unit the main loop processed in that round. Beside it you can expand the rules for the context window. The page generates that explanation from source constants and docstrings; it is not sent to the model.
+- The model's answer, reasoning, token usage, and schema.
+- The code's validation rules for this call and the feedback appended on a retry, both read from the source when the page is generated. The frame also shows the attempt number (with links to the previous attempt and the next retry for the same question), whether the answer was accepted or rejected, the files written, and the needs_review and run.log lines.
+- Token statistics in three tabs: thinking tokens, full-context tokens (prompt + thinking + answer), and prompt tokens. If a question is retried and an answer is accepted, only that attempt counts. Earlier attempts that hit the thinking limit, were rejected, or returned an error are excluded, and the page says how many were excluded. If no answer is accepted even after retries, every attempt counts. Each tab has one chart ordered by the number of nodes plus edges in the header's graph, and one ordered by value from smallest to largest. Bars for the full context are split into three sections. The dashed red line on the thinking-token tab shows the thinking limit set in the request. If the limit changed during the run, only the highest one is drawn. Each call is assessed against its own request's limit using the same threshold as `llm.py` (the limit minus `llm.HIVE_CAPPED_MARGIN`). Hover over a call to see its limit. The table column “Thinking reached the limit of its own request” counts only calls included in the statistics. You can filter charts by call type. Click a point or bar to jump to that call. The bar chart supports horizontal zoom with the +, −, and Home buttons or with Ctrl+wheel to zoom around the pointer. Use the wheel or click and drag to pan horizontally.
+
+The dependency graph shows all tasks by round. For extraction units marked needs_review, steps that were never sent to the model appear as red letters: `G✗` means the step was on the route but never sent, while `L?` means whether the step was needed depends on a model answer that was never obtained. In first-level compression, each tool operation is drawn as a pair of squares (compress the call, compress the result). If the result was compressed in parts, the number of parts is shown. A barrier between first-level compression and the main loop indicates that extract runs after the compress command finishes. Segments cut from the same round's utterance form a chain. Extraction units form a chain as well, each labeled with its call sequence and with the current call highlighted. The table at the top of the page counts actual calls, retries, rejections, failures, and tasks marked `needs_review` by stage. Click a number to jump to the next matching frame. Tasks marked `needs_review` have a distinct color in the dependency graph and on the timeline, and the reason appears at the top of every frame for that task.
+
+In `calls.jsonl`, request and response events are paired by call ID. The replay uses these pairs to locate each call. A new run with no call records yet shows zero calls. If a run uses `--digests` or `--segments` to read a file from another result directory, the replay also takes the corresponding records from that directory's `calls.jsonl` (for segmentation, the segment calls in `extract/calls.jsonl`) and identifies the directory they came from. If the same task is later asked again from scratch with the same base prompt (for example, a single call is rerun with a higher thinking limit and its records are appended to `calls.jsonl`), the replay uses the last answer and marks the previous one “The same question was later asked again from scratch.” The rerun appears after the original calls for its unit, rather than at the end in send-time order.
+
+### Calling an LLM
+
+The trajectory extractor can call models through the Claude Code, Codex, or pi command line, or call local models on the Hive Frame gateway directly over HTTP. The `--backend` option for `extract` accepts only `claude`, `codex`, and `hive`. The `pi` backend is available only in `intent_aligner.llm` below and in the manual test tool. Each call is one independent question and answer. The prompt is read from standard input, the reply is printed to standard output, and the path to the conversation record is printed to standard error.
+
+```bash
+echo "Find out how to use example-project" | $PY -m intent_aligner.llm \
+    --backend claude --model opus --effort xhigh \
+    --system system.txt --schema schema.json
+```
+
+- `--backend` can be `claude`, `codex`, `pi`, or `hive`. Give `--model` in the form used by the corresponding command line. For pi this is `provider/model-id`; for hive it is a `deployment/<deployment name>` listed by the gateway's `/v1/models`.
+- `hive` bypasses agent CLIs. The request to the gateway contains only the system instructions and the user prompt. The gateway address defaults to `http://127.0.0.1:8790` and can be changed with the `HIVE_FRAME_URL` environment variable. Thinking parameters follow the model protocol the gateway declares for the deployment. Thinking is enabled for models that use the Qwen template, and all effort levels use the same thinking budget, `llm.HIVE_THINKING_BUDGET`. After that budget is subtracted from the single slot's `window.SLOT_TOKENS`, the prompt and answer share the remaining space, with the prompt limited to `window.PROMPT_BUDGET`. When `--schema` is supplied, the schema is used as `response_format` to constrain the output and is also included in the system instructions, introduced by `llm.HIVE_SCHEMA_INTRO`. This is because `response_format` constrains only generated tokens: the model cannot read it while thinking.
+- `--effort` can be `low`, `medium`, `high`, or `xhigh`. The default is `xhigh`.
+- `--stream` and `--no-stream` control whether `hive` receives a streamed reply or the whole reply at once. Streaming is the default. These options have no effect on the other backends. If a `--no-stream` request exceeds the gateway's 1200-second read timeout, its slot stays occupied until the deployment restarts. Both options are also available in `extract`.
+- `--schema` is an optional JSON schema. When supplied, the reply is JSON that conforms to it. The pi backend does not support this option.
+- Claude calls explicitly enable `--thinking-display summarized` to save readable thinking summaries in the native JSONL. The replay reads `thinking`, the regular answer or `StructuredOutput`, and the system instructions and schema in the prompt snapshot. Blank or omitted thinking in older records cannot be recovered. What is saved here is the summary Claude returned, not the full original reasoning.
+- Conversation records produced by calls are written only to the directory specified by `--home`, which defaults to `llm-home/` under the tool's root directory. These records do not appear in the usual `~/.claude/projects`, `~/.codex/sessions`, or `~/.pi/agent/sessions` directories.
+
+### Testing endpoints manually
+
+`scripts/llm-chat.sh` is a small interactive tool for sending messages to the four endpoints manually. Each message is an independent call and includes no earlier messages.
+
+```bash
+PY=$PY scripts/llm-chat.sh                     # Starts with claude by default; you can specify codex, pi, or hive
+PY=$PY scripts/llm-chat.sh --home /some/dir pi   # Write conversation records to /some/dir
+```
+
+Enter a line of text and press Return to send it. The reply and the path to the conversation record are printed. Lines beginning with `/` are commands: `/backend` switches endpoints (and selects the new endpoint's default model), `/model` changes the model, `/effort` changes the thinking effort, `/system` changes the system instructions, `/show` displays the current settings, `/help` lists all commands, and `/quit` exits.
+
+## Tests
+
+```bash
+$PY -m pytest -q                            # Offline tests
+INTENT_ALIGNER_LIVE=1 $PY -m pytest -q -k live   # Make real calls to all four backends; consumes tokens. The hive gateway must be serving deployment/local-model.
+```
+
+If no corpus has been built, corpus-dependent tests are skipped. Without `INTENT_ALIGNER_LIVE=1`, tests that make real calls are skipped. CI runs only the offline tests.
+
+## License
+
+Individuals and institutions may use the project's code and documentation for noncommercial research, including studying the software's structure. Commercial use requires a separate written agreement with the copyright holder before use. See [LICENSE](LICENSE). Third-party components retain [their own licenses](intent_aligner/vendor/LICENSES.md).
