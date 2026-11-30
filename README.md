@@ -146,4 +146,6 @@ INTENT_ALIGNER_LIVE=1 $PY -m pytest -q -k live   # 真实调用四个后端，�
 
 ## 许可证
 
-个人和机构可以将本项目的代码和文档用于非商业研究，包括研究软件结构。商用须事先与版权人另行达成书面协议。见 [LICENSE](LICENSE)。第三方组件保留[各自的许可证](intent_aligner/vendor/LICENSES.md)。
+Copyright (c) 2026 spikezz。
+
+本项目的代码和文档采用 GNU Affero General Public License 第 3 版（仅此版本，SPDX：`AGPL-3.0-only`）。允许研究和商用；分发以及让用户通过网络与修改版交互时，须遵守许可证中的相应源码提供等义务。完整条款见 [LICENSE](LICENSE)。第三方组件保留[各自的许可证](intent_aligner/vendor/LICENSES.md)。

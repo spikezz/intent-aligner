@@ -3,7 +3,7 @@ name = "intent-aligner"
 version = "0.1.0-dev"
 description = "Intent aligner: trajectory extraction, visualization and alignment over agent sessions"
 requires-python = ">=3.13"
-license = "LicenseRef-Intent-Aligner-Research-1.0"
+license = "AGPL-3.0-only"
 license-files = ["LICENSE", "intent_aligner/vendor/LICENSES.md"]
 
 # Install into a Python environment with the dependencies below.

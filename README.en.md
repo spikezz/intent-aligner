@@ -148,4 +148,6 @@ If no corpus has been built, corpus-dependent tests are skipped. Without `INTENT
 
 ## License
 
-Individuals and institutions may use the project's code and documentation for noncommercial research, including studying the software's structure. Commercial use requires a separate written agreement with the copyright holder before use. See [LICENSE](LICENSE). Third-party components retain [their own licenses](intent_aligner/vendor/LICENSES.md).
+Copyright (c) 2026 spikezz.
+
+The project's code and documentation are licensed under the GNU Affero General Public License, version 3 only (SPDX: `AGPL-3.0-only`). Research and commercial use are permitted. Distribution and remote network interaction with modified versions are subject to the license's applicable corresponding-source and other requirements. See [LICENSE](LICENSE) for the full terms. Third-party components retain [their own licenses](intent_aligner/vendor/LICENSES.md).
