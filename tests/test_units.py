@@ -59,11 +59,11 @@ def _claude_user(uuid: str, content: str | list[dict[str, Any]], **extra: Any) -
 def test_unknown_record_types_are_skipped_and_counted(tmp_path: Path) -> None:
     path = _write(
         tmp_path,
-        {"type": "derived-from", "sessionId": "s", "sessions": []},
+        {"type": "brand-new", "sessionId": "s"},
         _claude_user("u1", "hello", origin={"kind": "human"}),
-        {"type": "api-request", "sessionId": "s"},
+        {"type": "also-new", "sessionId": "s"},
         {"type": "custom-title", "sessionId": "s", "customTitle": "t"},
-        {"type": "api-request", "sessionId": "s"},
+        {"type": "also-new", "sessionId": "s"},
     )
 
     with pytest.warns(units.UnknownRecordWarning) as caught:
@@ -72,9 +72,9 @@ def test_unknown_record_types_are_skipped_and_counted(tmp_path: Path) -> None:
     assert [type(i) for i in items] == [UserMessage], items
     assert len(caught) == 1, [str(w.message) for w in caught]
     message = str(caught[0].message)
-    assert "skipped 4 records" in message, message
-    assert "api-request x2" in message and "custom-title x1" in message, message
-    assert "derived-from x1" in message, message
+    assert "skipped 3 records" in message, message
+    assert "also-new x2" in message and "brand-new x1" in message, message
+    assert "custom-title" not in message, "a listed state type is no unknown"
 
 
 def test_known_files_raise_no_unknown_record_warning(tmp_path: Path) -> None:
@@ -88,19 +88,67 @@ def test_known_files_raise_no_unknown_record_warning(tmp_path: Path) -> None:
 
 
 def test_system_reminders_are_stripped_from_a_human_message(tmp_path: Path) -> None:
-    text = "fix the bug<system-reminder>\nbe brief\n</system-reminder>\n please"
+    text = "fix the bug<system-reminder>\nbe brief\n</system-reminder>\nplease"
     path = _write(tmp_path, _claude_user("u1", text, origin={"kind": "human"}))
 
     (item,) = claude_units(path)
 
     assert isinstance(item, UserMessage), item
-    assert item.body == "fix the bug please", item.body
+    assert item.body == "fix the bug\nplease", item.body
 
 
-def test_a_user_record_holding_only_system_reminders_yields_nothing(tmp_path: Path) -> None:
-    path = _write(tmp_path, _claude_user("u1", "<system-reminder>ctx</system-reminder>\n"))
+@pytest.mark.parametrize("origin", [None, {"kind": "human"}])
+def test_a_user_record_holding_only_system_reminders_yields_nothing(
+    tmp_path: Path, origin: dict[str, str] | None
+) -> None:
+    record = _claude_user("u1", "<system-reminder>ctx</system-reminder>\n", origin=origin)
 
-    assert list(claude_units(path)) == []
+    assert list(claude_units(_write(tmp_path, record))) == []
+
+
+def test_a_queued_message_holding_only_system_reminders_yields_nothing(tmp_path: Path) -> None:
+    queued = {
+        "type": "attachment",
+        "uuid": "a1",
+        "sessionId": "s",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "attachment": {
+            "type": "queued_command",
+            "prompt": "<system-reminder>ctx</system-reminder>",
+            "origin": {"kind": "human"},
+        },
+    }
+
+    assert list(claude_units(_write(tmp_path, queued))) == []
+
+
+def test_new_cli_state_records_are_known(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        {"type": "bridge-session", "sessionId": "s"},
+        {"type": "api-request-blob", "sessionId": "s", "message": {"content": "x"}},
+        _claude_user("u1", "hi", origin={"kind": "human"}),
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", units.UnknownRecordWarning)
+        items = list(claude_units(path))
+
+    assert [type(i) for i in items] == [UserMessage], items
+
+
+def test_the_unknown_record_warning_fires_when_the_reader_stops_early(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        {"type": "brand-new"},
+        _claude_user("u1", "one", origin={"kind": "human"}),
+        _claude_user("u2", "two", origin={"kind": "human"}),
+    )
+
+    with pytest.warns(units.UnknownRecordWarning, match="brand-new x1"):
+        reader = claude_units(path)
+        next(reader)
+        reader.close()
 
 
 def test_system_reminders_are_stripped_from_an_observation(tmp_path: Path) -> None:

@@ -14,7 +14,7 @@ import json
 import re
 import warnings
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -155,6 +155,17 @@ _STATE_TYPES = frozenset(
         "file-history-delta",
         "cost-state",
         "continued-in",
+        # Written by newer CLI versions; none carries conversation content.
+        # api-request-blob repeats a request already present as user/assistant records.
+        "derived-from",
+        "custom-title",
+        "bridge-session",
+        "relocated",
+        "tools-used",
+        "api-request",
+        "api-request-blob",
+        "api-request-route",
+        "api-request-shape",
     }
 )
 # Meta records with no conversation content: the size note after an image Read
@@ -164,7 +175,7 @@ _SKIPPED_META_PREFIXES = ("[Image: original ", "<local-command-caveat>")
 # the model.
 _LOCAL_COMMAND_PREFIXES = ("<command-name>", "<local-command-stdout>")
 # Context the CLI injects into user text; the user never typed it.
-_SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>\n*", re.DOTALL)
+_SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
 
 
 class UnknownRecordWarning(UserWarning):
@@ -174,13 +185,21 @@ class UnknownRecordWarning(UserWarning):
 def strip_system_reminders(text: str) -> str:
     """Remove the <system-reminder> blocks the CLI injects into user text.
 
+    Only the blocks go: the text around them keeps its own line breaks, and the
+    ends are trimmed only when a block was removed.
+
     Examples:
         >>> strip_system_reminders("fix it<system-reminder>be brief</system-reminder>")
         'fix it'
         >>> strip_system_reminders("<system-reminder>a</system-reminder>\\nhi")
         'hi'
+        >>> strip_system_reminders("a<system-reminder>x</system-reminder>\\n\\nb")
+        'a\\n\\nb'
+        >>> strip_system_reminders("  typed as is  ")
+        '  typed as is  '
     """
-    return _SYSTEM_REMINDER.sub("", text)
+    stripped = _SYSTEM_REMINDER.sub("", text)
+    return text if stripped == text else stripped.strip()
 
 
 def render_tool_call(name: str, args: dict[str, Any]) -> str:
@@ -199,7 +218,7 @@ def render_tool_call(name: str, args: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def claude_units(merged: Path, *, strict: bool = False) -> Iterator[Item]:
+def claude_units(merged: Path, *, strict: bool = False) -> Generator[Item]:
     """Yield the items of a merged Claude conversation in file (= timeline) order.
 
     A user message is held back until the next item so that the image source
@@ -208,8 +227,23 @@ def claude_units(merged: Path, *, strict: bool = False) -> Iterator[Item]:
     at the end; with strict=True they raise ValueError instead.
     Raises ValueError on any other record shape this cutter does not know.
     """
-    pending: UserMessage | None = None
     skipped: Counter[str] = Counter()
+    try:
+        yield from _claude_items(merged, strict=strict, skipped=skipped)
+    finally:
+        # In finally, so a reader that stops early or hits an error still hears of them.
+        if skipped:
+            counts = ", ".join(f"{kind} x{n}" for kind, n in sorted(skipped.items()))
+            warnings.warn(
+                f"{merged}: skipped {skipped.total()} records of unknown types ({counts}); "
+                "add them to units.py if they carry conversation content.",
+                UnknownRecordWarning,
+                stacklevel=2,
+            )
+
+
+def _claude_items(merged: Path, *, strict: bool, skipped: Counter[str]) -> Iterator[Item]:
+    pending: UserMessage | None = None
     for entry in read_jsonl(merged):
         if isinstance(entry, DamagedLine):
             raise ValueError(f"{merged}:{entry.line} is damaged; rebuild the merged corpus.")
@@ -240,14 +274,6 @@ def claude_units(merged: Path, *, strict: bool = False) -> Iterator[Item]:
                 yield item
     if pending is not None:
         yield pending
-    if skipped:
-        counts = ", ".join(f"{kind} x{n}" for kind, n in sorted(skipped.items()))
-        warnings.warn(
-            f"{merged}: skipped {skipped.total()} records of unknown types ({counts}); "
-            "add them to units.py if they carry conversation content.",
-            UnknownRecordWarning,
-            stacklevel=2,
-        )
 
 
 def _source(record: dict[str, Any]) -> Source:
@@ -317,7 +343,10 @@ def _attachment_items(record: dict[str, Any]) -> Iterator[Item]:
     text = _text_of(attachment["prompt"])
     origin = (attachment.get("origin") or {}).get("kind")
     if origin == "human":
-        body = strip_system_reminders(_message_body(attachment["prompt"]))
+        typed = _message_body(attachment["prompt"])
+        body = strip_system_reminders(typed)
+        if typed and not body:
+            return  # only reminders, nothing typed
         yield UserMessage(source=_source(record), body=body, queued=True, images=())
     elif origin == "task-notification" or text.startswith("<task-notification>"):
         yield _observation(record, "task_notification", text)
@@ -353,16 +382,20 @@ def _user_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[Ite
     content = record["message"]["content"]
     origin = (record.get("origin") or {}).get("kind")
     if origin == "human":
-        body = strip_system_reminders(_message_body(content))
+        typed = _message_body(content)
+        body = strip_system_reminders(typed)
+        if typed and not body:
+            return  # only reminders, nothing typed
         yield UserMessage(source=_source(record), body=body, queued=False, images=())
         return
     if isinstance(content, list) and any(b["type"] == "tool_result" for b in content):
         for block in content:
             yield _tool_result_item(record, block)
         return
-    text = strip_system_reminders(_text_of(content))
-    if not text.strip():
-        return
+    raw = _text_of(content)
+    text = strip_system_reminders(raw)
+    if raw and not text:
+        return  # only reminders
     if record.get("isMeta"):
         if not text.startswith(_SKIPPED_META_PREFIXES):
             notification = origin == "task-notification"
