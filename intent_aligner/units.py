@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import warnings
 from collections import Counter
 from collections.abc import Iterator
 from datetime import datetime
@@ -136,7 +137,10 @@ REJECTION_PREFIXES = (
 )
 _IMAGE_SOURCE = "[Image: source: "
 # Records with conversation content are handled explicitly; everything else here
-# is session state. An unlisted type raises so that a new CLI version is noticed.
+# is session state. An unlisted type is skipped with an UnknownRecordWarning that
+# counts it per type, so that a new CLI version is noticed without stopping the
+# run; strict=True raises on it instead.
+_CONTENT_TYPES = frozenset({"attachment", "assistant", "user"})
 _STATE_TYPES = frozenset(
     {
         "system",
@@ -159,6 +163,24 @@ _SKIPPED_META_PREFIXES = ("[Image: original ", "<local-command-caveat>")
 # Local slash commands (/login, /rate-limit-options) and their output never reach
 # the model.
 _LOCAL_COMMAND_PREFIXES = ("<command-name>", "<local-command-stdout>")
+# Context the CLI injects into user text; the user never typed it.
+_SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>\n*", re.DOTALL)
+
+
+class UnknownRecordWarning(UserWarning):
+    """A merged Claude file held record types this cutter does not know; they were skipped."""
+
+
+def strip_system_reminders(text: str) -> str:
+    """Remove the <system-reminder> blocks the CLI injects into user text.
+
+    Examples:
+        >>> strip_system_reminders("fix it<system-reminder>be brief</system-reminder>")
+        'fix it'
+        >>> strip_system_reminders("<system-reminder>a</system-reminder>\\nhi")
+        'hi'
+    """
+    return _SYSTEM_REMINDER.sub("", text)
 
 
 def render_tool_call(name: str, args: dict[str, Any]) -> str:
@@ -177,18 +199,25 @@ def render_tool_call(name: str, args: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def claude_units(merged: Path) -> Iterator[Item]:
+def claude_units(merged: Path, *, strict: bool = False) -> Iterator[Item]:
     """Yield the items of a merged Claude conversation in file (= timeline) order.
 
     A user message is held back until the next item so that the image source
     records following it can be attached.
-    Raises ValueError on a record shape this cutter does not know.
+    Records of an unknown type are skipped and counted in one UnknownRecordWarning
+    at the end; with strict=True they raise ValueError instead.
+    Raises ValueError on any other record shape this cutter does not know.
     """
     pending: UserMessage | None = None
+    skipped: Counter[str] = Counter()
     for entry in read_jsonl(merged):
         if isinstance(entry, DamagedLine):
             raise ValueError(f"{merged}:{entry.line} is damaged; rebuild the merged corpus.")
         record = entry.data
+        kind = record.get("type")
+        if not strict and kind not in _CONTENT_TYPES and kind not in _STATE_TYPES:
+            skipped[str(kind)] += 1
+            continue
         image_paths = _image_sources(record)
         if image_paths is not None:
             if pending is None:
@@ -211,6 +240,14 @@ def claude_units(merged: Path) -> Iterator[Item]:
                 yield item
     if pending is not None:
         yield pending
+    if skipped:
+        counts = ", ".join(f"{kind} x{n}" for kind, n in sorted(skipped.items()))
+        warnings.warn(
+            f"{merged}: skipped {skipped.total()} records of unknown types ({counts}); "
+            "add them to units.py if they carry conversation content.",
+            UnknownRecordWarning,
+            stacklevel=2,
+        )
 
 
 def _source(record: dict[str, Any]) -> Source:
@@ -280,7 +317,7 @@ def _attachment_items(record: dict[str, Any]) -> Iterator[Item]:
     text = _text_of(attachment["prompt"])
     origin = (attachment.get("origin") or {}).get("kind")
     if origin == "human":
-        body = _message_body(attachment["prompt"])
+        body = strip_system_reminders(_message_body(attachment["prompt"]))
         yield UserMessage(source=_source(record), body=body, queued=True, images=())
     elif origin == "task-notification" or text.startswith("<task-notification>"):
         yield _observation(record, "task_notification", text)
@@ -316,14 +353,16 @@ def _user_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[Ite
     content = record["message"]["content"]
     origin = (record.get("origin") or {}).get("kind")
     if origin == "human":
-        body = _message_body(content)
+        body = strip_system_reminders(_message_body(content))
         yield UserMessage(source=_source(record), body=body, queued=False, images=())
         return
     if isinstance(content, list) and any(b["type"] == "tool_result" for b in content):
         for block in content:
             yield _tool_result_item(record, block)
         return
-    text = _text_of(content)
+    text = strip_system_reminders(_text_of(content))
+    if not text.strip():
+        return
     if record.get("isMeta"):
         if not text.startswith(_SKIPPED_META_PREFIXES):
             notification = origin == "task-notification"
@@ -601,10 +640,13 @@ def _codex_output_text(output: str | list[dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
-def conversation_units(merged: Path) -> Iterator[Item]:
-    """The items of a merged conversation, cut by the platform its file name starts with."""
+def conversation_units(merged: Path, *, strict: bool = False) -> Iterator[Item]:
+    """The items of a merged conversation, cut by the platform its file name starts with.
+
+    `strict` applies to Claude files: raise on unknown record types instead of skipping them.
+    """
     if merged.name.startswith("claude-"):
-        return claude_units(merged)
+        return claude_units(merged, strict=strict)
     if merged.name.startswith("codex-"):
         return codex_units(merged)
     raise ValueError(f"{merged.name} names no platform; merged files start with claude- or codex-.")
@@ -615,11 +657,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Cut a merged conversation into units.")
     parser.add_argument("merged", type=Path)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--strict", action="store_true", help="raise on unknown Claude record types"
+    )
     args = parser.parse_args()
 
     counts: Counter[str] = Counter()
     with args.out.open("w", encoding="utf-8") as out:
-        for item in conversation_units(args.merged):
+        for item in conversation_units(args.merged, strict=args.strict):
             counts[item.kind] += 1
             out.write(item.model_dump_json() + "\n")
     for kind, n in counts.most_common():
