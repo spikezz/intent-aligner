@@ -20,6 +20,7 @@ ROOT_FILES = {
     "LICENSE",
     "README.md",
     "README.en.md",
+    "README.zh.md",
     "pyproject.toml",
     "uv.lock",
 }

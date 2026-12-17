@@ -1,153 +1,154 @@
-# intent-aligner（意图对齐器）
+# intent-aligner (Intent Aligner)
 
-[中文](README.md) · [English](README.en.md)
+[English](README.md) · [中文](README.zh.md)
 
-[![Intent Aligner 讲义（英文，可交互）](docs/public/pitch/cover.svg)](https://spikezz.github.io/intent-aligner/docs/public/pitch/)
+[![Intent Aligner pitch deck (interactive, in English)](docs/public/pitch/cover.svg)](https://spikezz.github.io/intent-aligner/docs/public/pitch/)
 
-意图对齐器由三部分组成：轨迹提取器、可视化，以及后续待定的部分。
+The intent aligner has three parts: a trajectory extractor, a visualization, and a third part yet to be defined.
 
-轨迹提取器从一段对话的时间线开头开始，依次读取用户说的话、AI 对用户说的话、AI 的工具调用和环境返回的结果，提取其中的意图、观测以及它们之间的关系。轨迹提取器已经实现的部分是：把对话按时间顺序切成处理单元、第一级压缩工具操作、把每次发言（用户消息或 AI 对用户说的一段话）按意图切成段落，以及主循环，即逐个单元判断它属于哪个 topic、把发言的意图对照 topic 里同一方（用户或 AI）的已有意图、把工具调用的底层意图归入意图聚合并在聚合内去重、建立意图之间的关系，并判断每个观测达成或阻碍了哪些意图（见下面“运行”的第 3 到 5 步）。`examples/topic.yaml` 是合成的存储示例；通用设计说明见 [docs/public/architecture.md](docs/public/architecture.md)。
+The trajectory extractor reads a conversation from the beginning of its timeline. In order, it reads what the user said, what the AI said to the user, the AI's tool calls, and the results the environment returned. From these it extracts intents, observations, and the relationships between them. The extractor currently splits the conversation into processing units in chronological order, produces first-level summaries of tool operations, and segments each utterance (a user message or a passage the AI addressed to the user) by intent. Its main loop determines which topic each unit belongs to, compares the intents in an utterance with existing intents from the same speaker (user or AI) in that topic, groups the underlying intents of tool calls into intent aggregates and deduplicates them within each aggregate, establishes relationships between intents, and determines which intents each observation satisfies or obstructs (see steps 3–5 under “Running” below). `examples/topic.yaml` is a synthetic example of the storage format. For the general design, see [docs/public/architecture.md](docs/public/architecture.md).
 
-## 隐私与发布
+## Privacy and publication
 
-会话配置、语料、模型回执、回放页面和实验笔记只留在本地。首次开发先按 [发布边界](docs/public/privacy.md) 配置 Git noreply 邮箱和提交、推送 hook；除讲义外，公开示例全部使用合成数据。
+Session configuration, corpora, model call records, replay pages, and experiment notes stay local. Before developing in this repository for the first time, follow the [publication guidelines](docs/public/privacy.md) to configure a Git noreply email address and the commit and push hooks. Apart from the pitch deck, all published examples use synthetic data.
 
-## 运行
+## Running
 
-需要 Python 3.13 或更新版本。命令都在仓库根目录执行。复制示例后，在本地填写自己的会话编号；`sessions.yaml` 不进入 Git。
+Python 3.13 or later is required. Run all commands from the repository root. After copying the example, fill in your own session identifiers locally. `sessions.yaml` stays out of Git.
 
 ```bash
 python3 -m venv .venv
 PY=.venv/bin/python
 $PY -m pip install -e . --group dev
 cp examples/sessions.example.yaml sessions.yaml
-# 编辑 sessions.yaml，填写自己的会话编号和带时区的时间。
-# 下文 claude-demo 是占位名称，替换为构建后产生的实际文件名。
+# Edit sessions.yaml and enter your own session identifiers and timestamps with time zones.
+# claude-demo below is a placeholder. Replace it with the actual filename produced by the build.
 
-# 1. 构建语料：把 sessions.yaml 列出的对话拷贝到 corpus/raw/，
-#    再把 fork 和重复的 session 合并成 corpus/merged/<platform>-<seed>.jsonl
+# 1. Build the corpus: copy the conversations listed in sessions.yaml into corpus/raw/,
+#    then merge forks and duplicate sessions into corpus/merged/<platform>-<seed>.jsonl
 $PY -m intent_aligner.corpus
 
-# 2. 取出合并文件里第 N 条用户亲手发送的消息（从 0 开始计数）
+# 2. Retrieve the Nth message the user personally sent in the merged file (counting from 0)
 mkdir -p corpus/turns
 $PY -m intent_aligner.turns corpus/merged/claude-demo.jsonl --index 0 --out corpus/turns/claude-demo-0.json
 
-# 3. 把合并后的对话（Claude 或 Codex，按文件名前缀区分）按时间顺序切成处理单元，
-#    每行一个单元，并打印各类单元的数量
+# 3. Split the merged conversation (Claude or Codex, identified by the filename prefix) into
+#    processing units in chronological order, one per line, and print the count of each type
 mkdir -p corpus/units
 $PY -m intent_aligner.units corpus/merged/claude-demo.jsonl --out corpus/units/claude-demo.jsonl
 ```
 
 ```bash
-# 4. 把工具调用和工具结果并行压缩成第一级概括，输出边跑边追加，中断后重跑会从断点继续
+# 4. Compress tool calls and results into first-level summaries in parallel.
+#    Output is appended as work proceeds. Rerunning after an interruption resumes where it left off.
 OUT=corpus/results/claude-demo-qwen38
 mkdir -p $OUT/extract
 $PY -m intent_aligner.compress corpus/merged/claude-demo.jsonl \
     --backend hive --model deployment/local-model --workers 6 --out $OUT/digests.jsonl
 
-# 5. 指针按时间顺序逐个走过单元，每一步都带着此时全部 topic 的意图图谱：发言一段一段切分，判断单元属于哪个 topic，
-#    对照已有意图，把工具调用的底层意图归入聚合并在聚合内去重，建立意图之间的关系，判断观测的影响。
-#    全程串行，输出边跑边追加，中断后重跑会从断点继续。
+# 5. A pointer visits the units in chronological order, carrying the current intent graphs for all topics at every step: segment utterances one passage at a time, assign the unit to a topic,
+#    compare intents with existing ones, group the underlying intents of tool calls into aggregates and deduplicate within each aggregate, establish relationships between intents, and assess the effects of observations.
+#    All steps run serially. Output is appended as work proceeds, and a rerun resumes where it left off after an interruption.
 $PY -m intent_aligner.extract corpus/merged/claude-demo.jsonl \
     --digests $OUT/digests.jsonl --segments $OUT/segments.jsonl \
     --backend hive --model deployment/local-model --out $OUT/extract
 ```
 
-第 4 步的一次压缩如果思考达到了上限（`llm.HIVE_THINKING_BUDGET`），回答照常校验：通过校验就采用，并在这条压缩结果里写上 `review_reason`；通不过就和其他不合格的回答一样附上错误重新问，一次压缩最多问 `compress.MAX_ATTEMPTS` 次，仍然不通过就报错，重跑同一条命令时会再试一次。第 5 步照常使用带 `review_reason` 的压缩结果，并把原因记进这个单元的 `capped_reviews`。
+If a compression call in step 4 reaches the thinking limit (`llm.HIVE_THINKING_BUDGET`), its answer is validated as usual. If it passes, the answer is used and the compression result includes a `review_reason`. If it fails, the error is appended and the model is asked again, as with any other invalid answer. Each compression gets up to `compress.MAX_ATTEMPTS` attempts. If none passes, the command reports an error. Rerunning the same command retries that compression. Step 5 uses compression results with a `review_reason` as usual and records the reason in the unit's `capped_reviews`.
 
-第 5 步的每一次调用（包括切分和放不下时的概括）也一样：思考达到上限的回答通过校验就采用，这个单元标记 `needs_review`，原因写进 `capped_reviews` 和 `run.log`（以 `capped in` 开头），然后继续往下跑；通不过校验就算一次不合格的回答。用完重答次数仍然不通过时，这个单元也标记 `needs_review`，原因写进 `review_reason`。
+The same rule applies to every call in step 5, including segmentation and summarization when the input will not fit. If an answer reaches the thinking limit but passes validation, it is accepted, the unit is marked `needs_review`, and the reason is recorded in `capped_reviews` and in a `run.log` entry beginning with `capped in`. Processing then continues. An answer that fails validation counts as an invalid attempt. If no answer passes after all retries, the unit is also marked `needs_review`, with the reason in `review_reason`.
 
-第 3 步输出的单元有 `user_message`（用户消息全文，附带图片路径）、`ai_text`（AI 对用户说的一段话）、`user_signal`、`tool_call` 和 `observation`。用户消息和 AI 说的话都算发言，用同样的方式处理。
+Step 3 produces units of type `user_message` (the full user message, including paths to any images), `ai_text` (a passage the AI addressed to the user), `user_signal`, `tool_call`, and `observation`. User messages and passages spoken by the AI both count as utterances and are processed the same way.
 
-切分时模型除了这次发言，还会看到全部 topic 的意图图谱和它之前 N 轮对话。一轮是一次发言，加上它之后、下一次发言之前的全部内容。这些对话里，工具操作显示第一级压缩的结果，放不下时最旧的一批工具操作会换成一段概括，所以第 5 步之前必须先跑完第 4 步。
+During segmentation, the model sees the current utterance, the intent graphs for all topics, and the preceding N conversation rounds. A round consists of one utterance and everything that follows it up to the next utterance. Tool operations in these rounds appear as first-level summaries. If they will not fit, the oldest batch of tool operations is replaced by a single summary. Step 4 must therefore finish before step 5 begins.
 
-N 由第 5 步的 `--window-rounds` 设定，默认值是 2。回放从 `run.sh` 里的这条命令读这个值，命令里没有写时按默认值显示。
+N is set by `--window-rounds` in step 5 and defaults to 2. The replay reads this value from the command in `run.sh` and displays the default when the option is omitted.
 
-切分时，模型重试几次仍然定位不到段落结尾，或者连一轮对话都放不进窗口时，剩下的文本成为一段 `needs_review: true`、意图为空的段落，原因打印在标准错误里。
+If the model still cannot locate a segment boundary after several retries, or if even one round will not fit in the window, the remaining text becomes a single segment with `needs_review: true` and no intents. The reason is printed to standard error.
 
-第 5 步在 `--out` 目录下写出 `assignments.jsonl`（每个单元一行：单元的位置和它的 topic 编号，判断不出时为 null 并标记 `needs_review`）、`topics.yaml`、每个 topic 一个 `topics/<topic 编号>.yaml`（发言和用户信号的意图节点、工具调用的意图聚合节点、聚合的观测节点、其他观测节点、边、成对存放的工具调用和结果，以及段落；意图节点的 `actor` 标明是用户的还是 AI 的）、topic 判断不出的单元所在的 `topics/unassigned.yaml`，记录新 topic、整次没有意图的发言、`needs_review` 单元和采用了思考顶满回答的单元的 `run.log`，以及 `tool_compressions.jsonl`：模型看到的内容放不下时，最旧的一批工具操作会压缩成一段话，较新的保持逐条，每次压缩的结果记在这里；还有 `evidence.jsonl`，将每条边的运行内证据编号映射到紧凑的时间线地址。每个带图谱的调用分两个阶段：第一阶段一轮一轮地问模型要展开哪些编号，被要的边在下一轮显示原文，直到模型不再要新的编号；第二阶段拿展开后的图谱完成任务。回放页里第一阶段的调用标作“第一阶段：展开证据”，标题里写着第几轮和这一轮要了哪些编号；每次调用的帧下面列出它的图谱展开了哪些边、各是第几轮要的，图谱面板把这些边画成橙色。中断后重跑会从下一个单元继续。
+Step 5 writes the following to the `--out` directory. `assignments.jsonl` has one line per unit with its position and topic ID. If the topic cannot be determined, the ID is null and the unit is marked `needs_review`. The directory also contains `topics.yaml` and one `topics/<topic ID>.yaml` per topic, holding intent nodes for utterances and user signals, intent aggregate nodes for tool calls, observations of aggregates, other observation nodes, edges, paired tool calls and results, and segments. An intent node's `actor` identifies it as the user's or the AI's. Units whose topic is undetermined go into `topics/unassigned.yaml`. The `run.log` records new topics, utterances with no intents at all, units marked `needs_review`, and units that used an answer that reached its thinking limit. When the input will not fit, the oldest batch of tool operations is compressed into a single passage while recent operations stay separate. Each such compression is recorded in `tool_compressions.jsonl`. The `evidence.jsonl` file maps each edge's run-specific evidence ID to a compact timeline address. Each call that uses a graph has two stages. In the first stage, the model is asked, round by round, which IDs to expand. The original text for the requested edges appears in the next round, until the model requests no new IDs. In the second stage, the model completes its task using the expanded graph. On the replay page, first-stage calls are labeled “Stage 1: Expand evidence.” The title gives the round number and the IDs requested in that round. Below each call's frame is a list of the edges expanded in its graph and the round in which each was requested. The graph panel draws those edges in orange. After an interruption, rerunning resumes at the next unit.
 
-第 1 步完成后，`corpus/index.json` 会列出每个合并后的对话，包括成员 session、记录条数、丢弃的 fork 复制品数量，以及损坏的行。
+After step 1 finishes, `corpus/index.json` lists each merged conversation, including its member sessions, record count, number of discarded fork copies, and malformed lines.
 
-第 2 步写出的是原始记录，只改成了缩进排版，字段内容不变。
+Step 2 writes the original record with indentation added. Field values are unchanged.
 
-### 结果目录和重跑
+### Result directories and reruns
 
-第 4、5 步的结果按“对话 + 模型”放在同一个目录 `corpus/results/<platform>-<seed>-<模型>/` 下：`digests.jsonl`、`segments.jsonl` 和 `extract/`，也就是上面命令里的 `$OUT`。
+Steps 4 and 5 put their results in one directory per conversation and model, `corpus/results/<platform>-<seed>-<model>/`. It contains `digests.jsonl`, `segments.jsonl`, and `extract/`. This is `$OUT` in the commands above.
 
-第 4、5 步重跑时从已经写出的结果继续，只补缺少的部分，所以结果齐全时重跑不调用模型。续跑不检查模型是否和之前相同，所以换模型时要换一个目录，否则同一份结果里会混着两个模型的回答。它发现对话或切分结果和 `assignments.jsonl` 对不上时会报错停止，这时也要换一个 `--out` 目录。要完全重跑，先把这个目录里的 `digests.jsonl`、`segments.jsonl` 和 `extract/` 移走。只想重跑主循环时，可以把另一个目录的 `digests.jsonl` 复制到新目录，这时要连同同一目录的 `calls.jsonl` 一起复制，因为回放靠它找到第一级压缩的每次调用；只复制 `digests.jsonl` 时，回放页面上的第一级压缩点不开。
+Rerunning steps 4 and 5 resumes from the results already written and fills in only what is missing. A rerun with complete results makes no model calls. Resuming does not check whether the model is the same as before, so use a different directory when switching models, or the results will contain answers from both. If the conversation or its segments do not match `assignments.jsonl`, processing stops with an error. In that case, use a different `--out` directory as well. To rerun everything, first move `digests.jsonl`, `segments.jsonl`, and `extract/` out of that directory. To rerun only the main loop, you can copy `digests.jsonl` from another result directory into a new one. Copy `calls.jsonl` from the same directory along with it: the replay uses that file to find each first-level compression call. If you copy only `digests.jsonl`, you cannot open the first-level compression calls on the replay page.
 
-第 4 步在压缩结果旁、第 5 步在 `extract/` 下写 `calls.jsonl`。每次请求发出和结束各写一条事件，用同一个 `call_id` 配对。事件记录调用种类、所属任务、时间及返回记录的位置。切分任务用发言 UUID 加起始字符位置定位，失败事件还记录原因。
+Step 4 writes `calls.jsonl` beside the compression results, and step 5 writes it under `extract/`. Each request produces one event when sent and one when it ends, paired by `call_id`. The events record the call type, the task it belongs to, the time, and the location of the response record. Segmentation tasks are identified by the utterance UUID and starting character offset. Failure events also record the reason.
 
-### 回放一次运行
+### Replaying a run
 
 ```bash
 $PY -m intent_aligner.replay corpus/results/claude-demo-sol-rewrite
 ```
 
-`intent_aligner.replay` 从运行目录的 `run.sh` 找到输入和日志。生成离线回放与打开实时服务都使用同一个运行目录。
+`intent_aligner.replay` locates the inputs and logs using `run.sh` in the run directory. Use the same run directory to generate an offline replay or start the live service.
 
 ```bash
 $PY -m intent_aligner.replay "$OUT"
 $PY -m intent_aligner.replay "$OUT" --serve
 ```
 
-第一条命令写出自包含的 `$OUT/replay.html`，可用浏览器直接打开。第二条启动绑定 `127.0.0.1` 的服务，终端打印地址。也可以用 `--serve PORT` 指定端口。输入有变化时，服务原子更新静态页并通过 SSE 通知已打开的实时页面。勾选「跟随最新」会跳到最新帧；手动选帧会关闭跟随。请求发出时即进入回放，等待中的调用闪烁，写入进程退出且缺少返回记录时显示「已中断」。`--watch SECONDS` 每隔这么多秒用已有的数据重新生成静态页面，页面也按同样的间隔重新载入，停在你正在看的那一帧，图谱在屏幕上的位置不变，展开和收起的栏目、各个栏目的滚动位置、图谱区域的高度以及图谱的缩放和平移都保持不变；播放时等播放停下才载入，按 Ctrl-C 结束。不加 `--watch` 和 `--serve` 写出的页面不会自己更新。新运行的 `run.sh` 可以在 compress 之前写两行：一行在后台用 `--watch 30` 启动回放，另一行用 `trap` 在脚本退出时停掉它并最后生成一次页面，这样运行一开始就有页面，不需要另外手动启动。
+The first command writes a self-contained `$OUT/replay.html` that you can open directly in a browser. The second starts a service bound to `127.0.0.1` and prints its address to the terminal. You can specify a port with `--serve PORT`. When inputs change, the service updates the static page atomically and notifies open live pages via SSE. Select “Follow latest” to jump to the latest frame. Selecting a frame manually turns this off. A request appears in the replay as soon as it is sent. Pending calls blink, and a call whose writer has exited without a response record is shown as “Interrupted.” With `--watch SECONDS`, the static page is regenerated from the available data at that interval. The page also reloads at the same interval, preserving the frame you are viewing, the graph's position on screen, expanded and collapsed sections, the scroll position within each section, the height of the graph area, and the graph's zoom and pan. During playback, reload waits until playback stops. Press Ctrl-C to end the watch. A page generated without `--watch` or `--serve` does not update itself. For new runs, you can add two lines to `run.sh` before compress: one to start the replay in the background with `--watch 30`, and a `trap` to stop it and generate the page one last time when the script exits. This makes the page available as soon as the run begins, without a separate manual start.
 
-每一帧显示下面这些内容：
+Each frame shows the following:
 
-- 流程条标出当前阶段，主循环标到具体的调用（T、A、B、G、L、C、D）；点一个阶段或字母跳到下一次这一步的调用。
-- 当前 topic 的图谱，放在当前任务的原文和三栏的上面：按 `assignments.jsonl` 逐单元重建。每一帧都显示图谱：单元提交之前显示它开始前的图谱；调用 T 还不知道 topic、或者这一帧在切分和压缩时，显示最近一个单元所在 topic 到这一帧为止的图谱。图谱有改动时重新排版，没有改动时保持原来的排版。每个 topic 是一个虚线大框，框里一条边都没有的节点排在左边。本单元的改动只在提交的那一帧画出来，因为在那之前，这个单元的调用还在决定它归入哪个 topic、登记成什么编号；这次调用 header 里的候选加粗；用户的意图和 AI 的意图用不同的边框颜色，节点上也写明是谁的。已完成的意图和聚合整块涂满边框颜色、文字变成白色，右上角有绿底白字的“已完成”标记；待完成的在节点第一行写着“待完成”。聚合的观测和它所属的聚合之间画一条红色点线 `validates`，它不是存储里的边，而是观测节点的 `aggregate` 字段。这次调用 header 里的其余内容叠加在同一张图上：别的 topic 的图谱、当前单元还没有登记进图谱的意图、候选观测；topic 大框从上往下排，这次调用的其余框（当前单元的意图、候选观测、回答等）从上往下叠在当前 topic 大框的右边，整叠和它底端对齐；调用 B、G、L 按顺序逐条回答的本单元意图画在“本单元的意图”框里，调用 L 可以匹配的已有底层意图也画出来。这次调用的回答（新意图、匹配、边、观测结果）画成绿色虚线框和绿色虚线边，B、G、L 的回答是从每条意图指向它相同或归入的节点的边，回答新建时，B 和 L 把那条意图本身标成绿色，G 指向一个写着新聚合标题的框，同一个新标题的意图指向同一个框；失败或被驳回的调用的回答也照样画出来，只是改成红色虚线；第一阶段要求看依据原文的边，本身改画成绿色虚线，标签写明要看的依据编号。节点第一行是编号和简短的身份，全文从第二行开始。点击节点或边显示全文（边的依据显示编号和原文），并列出改动过它的单元，点单元跳到它提交记录的那一帧；模型回答和写入记录里加引号的节点编号也可以点，点了在图谱里选中那个节点；节点可以拖动，页面会记住拖动后的位置。镜头自动跟随这一帧的对焦：对焦的是这次调用的回答和 header 里当前单元的意图、候选观测；本单元的改动在提交的那一帧对焦。对焦的节点和边外面有一圈淡蓝色光晕，镜头里只是作为邻居出现的节点没有光晕。对焦的节点自动展开全文，它们和邻居以外的元素变淡；镜头移到视野是原大小 1.4 倍的缩放，这样对焦时能同时看到周围的节点；放不下时从左到右分几站依次看，太高的节点从顶部往下读，自动播放在这一帧停留到文字读完为止（最多 4 秒）。自动播放时，图谱从这一帧的第一拍起就画成这一帧结束时的样子，所以每帧只排版一次，镜头也只移动一次。没有对焦的帧镜头不动。新出现的节点淡入，新出现的实线边从起点画到终点。系统设置了减少动态效果时，镜头直接跳到位，不做动画。滚轮缩放、拖动空白处或拖动节点后镜头交给你，按 F 恢复跟随；O 看全图，Tab / Shift+Tab 在对焦的节点之间切换，Enter 展开或收起选中的节点，Backspace 回到上一个镜头位置；这些键只在图谱出现在屏幕上时生效。左下角小地图显示全图、镜头这一帧的各站和当前视野，点小地图跳到那里。手动展开或收起的节点在之后的帧和实时更新后保持原样。全屏时图谱占满控制栏和当前调用框之间的空间，当前调用框固定在底部。双击一个节点，图谱以它为中心重排：它单独在最左边一列并保持选中，直接相连的节点排在右边第一列，它们的邻居再往右一列，依此类推；同一列节点之间的边向右弯出去绕过中间的节点，所以没有任何边会压到中心节点和它的连线。页面记住这个中心节点，“重新自动排版”恢复分层排版。
-- 当前任务的原文：抽取单元的全文和它所属的 topic，或者发言里正在切分的那一段。
-- 发给端点的请求：请求行里的设置、system 和提示词。提示词里源码写死的文字和随任务变化的文字用不同底色区分，重问时附上的反馈另外标出来。帧标题下面写明窗口实际放进了哪几轮，点一轮跳到主循环处理那一轮的第一个单元；旁边可以展开上下文窗口的规则，这段说明由页面从源码常量和 docstring 生成，不发给模型。
-- 模型的回答、推理、用量和 schema。
-- 代码对这个调用的校验规则和重问时追加的反馈，这些都是生成页面时从源码里读出来的；还有这次调用是第几次尝试（可以跳到同一个问题的上一次尝试和重问的下一次尝试）、被接受还是被驳回，以及写入的文件、needs_review 和 run.log 的行。
-- token 统计，分三个标签页：思考 token、完整上下文 token（提示词 + 思考 + 回答）和提示词 token。一个问题重新问了以后得到被接受的回答时，统计只算被接受的那一次，之前思考顶满、被驳回或出错的那几次不计入，页面写明有几次没有计入；重新问了仍然没有被接受的回答时，每一次都计入。每页一张图按 header 里图谱的节点数加边数排开，一张图从小到大排列（完整上下文的柱子分三段），思考 token 页的红色虚线是请求里设的思考上限，运行中途换过上限时只画最高的那个。每次调用是否顶满按它自己请求里的上限判断，判定线和 `llm.py` 相同（上限减去 `llm.HIVE_CAPPED_MARGIN`），悬浮提示显示这次调用自己的上限；表格里“思考顶到自己请求的上限”一列只数计入统计的调用。图上可以按调用种类筛选，点一个点或一根柱子跳到那次调用；柱状图可以横向缩放：+、−、Home 按钮，Ctrl+滚轮以光标处为中心缩放，滚轮或按住拖动左右平移。
+- The progress bar identifies the current stage and, in the main loop, the individual call (T, A, B, G, L, C, or D). Click a stage or letter to jump to the next call for that step.
+- The current topic's graph appears above the original text of the current task and the three columns. It is reconstructed unit by unit from `assignments.jsonl`. Every frame shows a graph. Until a unit is committed, the frame shows the graph as it stood before that unit began. If call T has not yet determined the topic, or if the frame shows segmentation or compression, it shows the graph of the most recent unit's topic as it stood at that frame. The layout is recalculated when the graph changes and kept in place otherwise. Each topic occupies a large dashed box, with nodes that have no edges inside the box arranged on the left. A unit's changes appear only in the frame where it is committed: until then, its calls are still determining which topic it belongs to and which IDs to assign. Candidates in the current call's header are shown in bold. User and AI intent nodes have different border colors and are labeled by speaker. Completed intents and aggregates are filled with their border color and have white text, with a green “Completed” badge in white lettering at the upper right. Pending nodes say “Pending” on their first line. An aggregate observation is connected to its aggregate by a red dotted line labeled `validates`. This line represents the observation node's `aggregate` field rather than a stored edge. The remaining contents of the call header are overlaid on the same graph: graphs for other topics, intents in the current unit that have not yet been registered, and candidate observations. Topic boxes are arranged from top to bottom. The other boxes for this call (the current unit's intents, candidate observations, the answer, and so on) are stacked from top to bottom to the right of the current topic box, with the bottoms aligned. The current unit's intents that calls B, G, and L answer one by one in order appear in the “Intents in this unit” box. Existing underlying intents that L can match are also shown. The call's answer (new intents, matches, edges, or observation outcomes) appears as green dashed boxes and edges. For B, G, and L, answer edges run from each intent to the node it matches or belongs to. When the answer creates something new, B and L mark the intent itself in green. G points to a box bearing the new aggregate's title, and intents with the same new title point to the same box. Answers from failed or rejected calls are drawn the same way in dashed red. When stage 1 requests the original evidence for an edge, the edge itself becomes dashed green and its label gives the requested evidence ID. A node's first line shows its ID and a short description of what it represents; its full text starts on the second line. Click a node or edge to see the full text (for edge evidence, both the ID and the original text) and a list of units that changed it. Click a unit to jump to the frame where its record was committed. Quoted node IDs in model answers and in the records written to disk are clickable too: clicking one selects that node in the graph. You can drag nodes, and the page remembers their positions. The camera automatically follows the focus of each frame: the call's answer, and the current unit's intents and candidate observations in the header. The unit's changes receive focus on its commit frame. Focused nodes and edges have a pale blue halo. Nodes visible only as neighbors have no halo. Focused nodes expand to show their full text, and elements other than those nodes and their neighbors fade. The camera zooms to a field of view 1.4 times the original size so surrounding nodes are visible too. If everything will not fit, the camera visits several positions from left to right and reads tall nodes from top to bottom. Autoplay holds the frame long enough to read the text, up to four seconds. During autoplay the graph is drawn in its final state from the first beat of each frame, so each frame needs only one layout and one camera move. The camera stays put on frames with no focus. New nodes fade in, and new solid edges are drawn from source to target. If the system requests reduced motion, the camera jumps directly into place without animation. Zooming with the wheel, dragging empty space, or dragging a node gives you control of the camera. Press F to resume following, O for the full graph, Tab or Shift+Tab to cycle through focused nodes, Enter to expand or collapse the selected node, and Backspace to return to the previous camera position. These keys work only while the graph is on screen. The minimap at the bottom left shows the full graph, the camera stops for this frame, and the current viewport. Click the minimap to jump to a location. Nodes you expand or collapse manually retain that state across frames and live updates. In full screen, the graph fills the space between the controls and the current-call box, which is pinned to the bottom. Double-click a node to lay out the graph around it. The node stays selected, alone in the leftmost column. Its immediate neighbors go in the first column to the right, their neighbors in the next column, and so on. Edges between nodes in the same column curve to the right around intervening nodes so that no edge overlaps the central node or its connections. The page remembers the central node. “Reapply automatic layout” restores the layered layout.
+- The original text of the current task: the full text of the extraction unit and its topic, or the passage of an utterance currently being segmented.
+- The request sent to the endpoint: the settings in the request line, the system instructions, and the prompt. Different background colors distinguish fixed text from the source code and text that varies by task. Feedback appended on retries is marked separately. Below the frame title, the page lists the rounds that actually fit in the window. Click a round to jump to the first unit the main loop processed in that round. Beside it you can expand the rules for the context window. The page generates that explanation from source constants and docstrings; it is not sent to the model.
+- The model's answer, reasoning, token usage, and schema.
+- The code's validation rules for this call and the feedback appended on a retry, both read from the source when the page is generated. The frame also shows the attempt number (with links to the previous attempt and the next retry for the same question), whether the answer was accepted or rejected, the files written, and the needs_review and run.log lines.
+- Token statistics in three tabs: thinking tokens, full-context tokens (prompt + thinking + answer), and prompt tokens. If a question is retried and an answer is accepted, only that attempt counts. Earlier attempts that hit the thinking limit, were rejected, or returned an error are excluded, and the page says how many were excluded. If no answer is accepted even after retries, every attempt counts. Each tab has one chart ordered by the number of nodes plus edges in the header's graph, and one ordered by value from smallest to largest. Bars for the full context are split into three sections. The dashed red line on the thinking-token tab shows the thinking limit set in the request. If the limit changed during the run, only the highest one is drawn. Each call is assessed against its own request's limit using the same threshold as `llm.py` (the limit minus `llm.HIVE_CAPPED_MARGIN`). Hover over a call to see its limit. The table column “Thinking reached the limit of its own request” counts only calls included in the statistics. You can filter charts by call type. Click a point or bar to jump to that call. The bar chart supports horizontal zoom with the +, −, and Home buttons or with Ctrl+wheel to zoom around the pointer. Use the wheel or click and drag to pan horizontally.
 
-依赖图按轮次画出全部任务。被标成 needs_review 的抽取单元里，没有发给模型的步骤用红色字母显示：`G✗` 表示这一步在路线上但没有发出去，`L?` 表示这一步要不要走取决于没有拿到的模型回答。第一层压缩的每个工具画成一对方块（压调用、压结果），结果分段压缩时标出段数；第一层压缩和主循环之间画一条屏障，写明 compress 命令结束后才运行 extract；同一轮发言切出的段落连成一条链；抽取单元画成一条链，每个单元标出它的调用序列，并高亮当前调用。页面顶部的表按阶段统计真实的调用次数、重试、驳回和失败，以及 `needs_review` 的任务数；点表里的数字跳到下一个符合条件的帧。`needs_review` 的任务在依赖图和时间条上用单独的颜色标出，这个任务的每一帧顶部都写明原因。
+The dependency graph shows all tasks by round. For extraction units marked needs_review, steps that were never sent to the model appear as red letters: `G✗` means the step was on the route but never sent, while `L?` means whether the step was needed depends on a model answer that was never obtained. In first-level compression, each tool operation is drawn as a pair of squares (compress the call, compress the result). If the result was compressed in parts, the number of parts is shown. A barrier between first-level compression and the main loop indicates that extract runs after the compress command finishes. Segments cut from the same round's utterance form a chain. Extraction units form a chain as well, each labeled with its call sequence and with the current call highlighted. The table at the top of the page counts actual calls, retries, rejections, failures, and tasks marked `needs_review` by stage. Click a number to jump to the next matching frame. Tasks marked `needs_review` have a distinct color in the dependency graph and on the timeline, and the reason appears at the top of every frame for that task.
 
-`calls.jsonl` 按同一个调用 ID 配对请求发出和返回事件，回放按它找到每次调用；还没有写出调用记录的新运行显示为零次调用。运行用 `--digests` 或 `--segments` 读另一个结果目录的文件时，回放也从那个目录的 `calls.jsonl`（切分是 `extract/calls.jsonl` 里的 segment 调用）取出对应的调用记录，并标明它们来自哪个目录。同一个任务用同一个基础提示词后来又从头问了一次时（例如换成更高的思考上限单独重跑一个调用，并把这次调用的记录追加到 `calls.jsonl`），回放采用最后一次的回答，前一次标成“后来同一个问题又从头问了一次”；这次重跑的调用排在它所属单元原有调用的后面，不按发出的时间排到最后。
+In `calls.jsonl`, request and response events are paired by call ID. The replay uses these pairs to locate each call. A new run with no call records yet shows zero calls. If a run uses `--digests` or `--segments` to read a file from another result directory, the replay also takes the corresponding records from that directory's `calls.jsonl` (for segmentation, the segment calls in `extract/calls.jsonl`) and identifies the directory they came from. If the same task is later asked again from scratch with the same base prompt (for example, a single call is rerun with a higher thinking limit and its records are appended to `calls.jsonl`), the replay uses the last answer and marks the previous one “The same question was later asked again from scratch.” The rerun appears after the original calls for its unit, rather than at the end in send-time order.
 
-### 调用 LLM
+### Calling an LLM
 
-轨迹提取器可以通过 Claude Code、Codex 或 pi 的命令行调用模型，也可以直接通过 HTTP 调用 Hive Frame 网关上的本地模型。`extract` 的 `--backend` 只接受 `claude`、`codex` 和 `hive`，`pi` 只能在下面的 `intent_aligner.llm` 和手动测试工具里使用。每次调用都是独立的一问一答，prompt 从标准输入读入，回复打印到标准输出，对话记录的路径打印到标准错误。
+The trajectory extractor can call models through the Claude Code, Codex, or pi command line, or call local models on the Hive Frame gateway directly over HTTP. The `--backend` option for `extract` accepts only `claude`, `codex`, and `hive`. The `pi` backend is available only in `intent_aligner.llm` below and in the manual test tool. Each call is one independent question and answer. The prompt is read from standard input, the reply is printed to standard output, and the path to the conversation record is printed to standard error.
 
 ```bash
-echo "调查清楚 example-project 项目的使用方法" | $PY -m intent_aligner.llm \
+echo "Find out how to use example-project" | $PY -m intent_aligner.llm \
     --backend claude --model opus --effort xhigh \
     --system system.txt --schema schema.json
 ```
 
-- `--backend` 可以是 `claude`、`codex`、`pi` 或 `hive`。`--model` 按对应命令行的写法给出，pi 的写法是 `provider/model-id`，hive 的写法是网关 `/v1/models` 列出的 `deployment/<部署名>`。
-- `hive` 不经过任何 agent 命令行，发给网关的请求里只有系统提示和用户 prompt。网关地址默认是 `http://127.0.0.1:8790`，可以用环境变量 `HIVE_FRAME_URL` 改。思考参数按网关为这个部署声明的模型协议设置：Qwen 模板的模型打开思考，所有 effort 档位都用同一个思考预算 `llm.HIVE_THINKING_BUDGET`；单槽 `window.SLOT_TOKENS` 扣掉这个预算以后，剩下的由 prompt 和答案共用，其中 prompt 最多用 `window.PROMPT_BUDGET`。给了 `--schema` 时，schema 除了作为 `response_format` 约束输出，还以 `llm.HIVE_SCHEMA_INTRO` 开头写进系统提示的末尾，因为 `response_format` 只约束生成的 token，模型思考时读不到它。
-- `--effort` 可以是 `low`、`medium`、`high` 或 `xhigh`，默认是 `xhigh`。
-- `--stream` 和 `--no-stream` 决定 `hive` 用流式还是整块接收回复，默认是流式，对其他后端没有影响。`--no-stream` 的请求如果超过网关 1200 秒的读取超时，这个槽位就会一直被占着，直到部署重启。`extract` 也有这两个选项。
-- `--schema` 是可选的 JSON schema，给出时回复就是满足它的 JSON。pi 不支持这个参数。
-- Claude 调用显式启用 `--thinking-display summarized`，将可读思考摘要保存在原生 JSONL 中。回放读取其中的 `thinking`、普通回答或 `StructuredOutput`，以及 prompt snapshot 中的系统提示和 schema；空白或被省略的旧 thinking 无法补回。这里保存的是 Claude 返回的摘要，不是完整的原始推理。
-- 调用产生的对话记录只写进 `--home` 指定的目录，默认是工具根目录下的 `llm-home/`。对话记录不会出现在日常使用的 `~/.claude/projects`、`~/.codex/sessions` 或 `~/.pi/agent/sessions` 里。
+- `--backend` can be `claude`, `codex`, `pi`, or `hive`. Give `--model` in the form used by the corresponding command line. For pi this is `provider/model-id`; for hive it is a `deployment/<deployment name>` listed by the gateway's `/v1/models`.
+- `hive` bypasses agent CLIs. The request to the gateway contains only the system instructions and the user prompt. The gateway address defaults to `http://127.0.0.1:8790` and can be changed with the `HIVE_FRAME_URL` environment variable. Thinking parameters follow the model protocol the gateway declares for the deployment. Thinking is enabled for models that use the Qwen template, and all effort levels use the same thinking budget, `llm.HIVE_THINKING_BUDGET`. After that budget is subtracted from the single slot's `window.SLOT_TOKENS`, the prompt and answer share the remaining space, with the prompt limited to `window.PROMPT_BUDGET`. When `--schema` is supplied, the schema is used as `response_format` to constrain the output and is also included in the system instructions, introduced by `llm.HIVE_SCHEMA_INTRO`. This is because `response_format` constrains only generated tokens: the model cannot read it while thinking.
+- `--effort` can be `low`, `medium`, `high`, or `xhigh`. The default is `xhigh`.
+- `--stream` and `--no-stream` control whether `hive` receives a streamed reply or the whole reply at once. Streaming is the default. These options have no effect on the other backends. If a `--no-stream` request exceeds the gateway's 1200-second read timeout, its slot stays occupied until the deployment restarts. Both options are also available in `extract`.
+- `--schema` is an optional JSON schema. When supplied, the reply is JSON that conforms to it. The pi backend does not support this option.
+- Claude calls explicitly enable `--thinking-display summarized` to save readable thinking summaries in the native JSONL. The replay reads `thinking`, the regular answer or `StructuredOutput`, and the system instructions and schema in the prompt snapshot. Blank or omitted thinking in older records cannot be recovered. What is saved here is the summary Claude returned, not the full original reasoning.
+- Conversation records produced by calls are written only to the directory specified by `--home`, which defaults to `llm-home/` under the tool's root directory. These records do not appear in the usual `~/.claude/projects`, `~/.codex/sessions`, or `~/.pi/agent/sessions` directories.
 
-### 手动测试端点
+### Testing endpoints manually
 
-`scripts/llm-chat.sh` 是一个交互式的小工具，用来手动给四个端点发消息。每条消息都是一次独立的调用，不会带上之前的消息。
-
-```bash
-PY=$PY scripts/llm-chat.sh                     # 默认从 claude 开始，也可以写 codex、pi 或 hive
-PY=$PY scripts/llm-chat.sh --home /some/dir pi   # 对话记录写进 /some/dir
-```
-
-输入一行文字回车就会发出去，回复和对话记录路径会打印出来。以 `/` 开头的是命令：`/backend` 切换端点（模型同时换成这个端点的默认模型），`/model` 换模型，`/effort` 换思考强度，`/system` 换系统提示，`/show` 显示当前设置，`/help` 列出全部命令，`/quit` 退出。
-
-## 测试
+`scripts/llm-chat.sh` is a small interactive tool for sending messages to the four endpoints manually. Each message is an independent call and includes no earlier messages.
 
 ```bash
-$PY -m pytest -q                            # 离线测试
-INTENT_ALIGNER_LIVE=1 $PY -m pytest -q -k live   # 真实调用四个后端，会消耗 token；hive 需要网关上正在运行 deployment/local-model
+PY=$PY scripts/llm-chat.sh                     # Starts with claude by default; you can specify codex, pi, or hive
+PY=$PY scripts/llm-chat.sh --home /some/dir pi   # Write conversation records to /some/dir
 ```
 
-没有构建语料时，语料相关的测试会跳过；没有设置 `INTENT_ALIGNER_LIVE=1` 时，真实调用的测试会跳过。CI 只运行离线测试。
+Enter a line of text and press Return to send it. The reply and the path to the conversation record are printed. Lines beginning with `/` are commands: `/backend` switches endpoints (and selects the new endpoint's default model), `/model` changes the model, `/effort` changes the thinking effort, `/system` changes the system instructions, `/show` displays the current settings, `/help` lists all commands, and `/quit` exits.
 
-## 许可证
+## Tests
 
-Copyright (c) 2026 spikezz。
+```bash
+$PY -m pytest -q                            # Offline tests
+INTENT_ALIGNER_LIVE=1 $PY -m pytest -q -k live   # Make real calls to all four backends; consumes tokens. The hive gateway must be serving deployment/local-model.
+```
 
-本项目的代码和文档采用 GNU Affero General Public License 第 3 版（仅此版本，SPDX：`AGPL-3.0-only`）。允许研究和商用；分发以及让用户通过网络与修改版交互时，须遵守许可证中的相应源码提供等义务。完整条款见 [LICENSE](LICENSE)。第三方组件保留[各自的许可证](intent_aligner/vendor/LICENSES.md)。
+If no corpus has been built, corpus-dependent tests are skipped. Without `INTENT_ALIGNER_LIVE=1`, tests that make real calls are skipped. CI runs only the offline tests.
+
+## License
+
+Copyright (c) 2026 spikezz.
+
+The project's code and documentation are licensed under the GNU Affero General Public License, version 3 only (SPDX: `AGPL-3.0-only`). Research and commercial use are permitted. Distribution and remote network interaction with modified versions are subject to the license's applicable corresponding-source and other requirements. See [LICENSE](LICENSE) for the full terms. Third-party components retain [their own licenses](intent_aligner/vendor/LICENSES.md).
