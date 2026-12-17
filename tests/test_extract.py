@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
 import attrs
@@ -40,6 +41,7 @@ from intent_aligner.store import (
     UNASSIGNED_FILE,
     Edge,
     EvidenceEntry,
+    IntentNode,
     Stores,
     TopicStore,
     completed,
@@ -436,11 +438,13 @@ def _said(*texts: str) -> list[StatedIntent]:
     return [StatedIntent(text=t, evidence="第", explicit=True, note="") for t in texts]
 
 
-def _with_user_intents(first: list[Intent], second: list[Intent]) -> dict[str, list[Segment]]:
+def _with_user_intents(
+    first: Sequence[Intent], second: Sequence[Intent]
+) -> dict[str, list[Segment]]:
     return {
         **SEGMENTS,
-        "u1": [_segment(0, 2).model_copy(update={"intents": first}), _segment(2, 3)],
-        "u2": [_segment(0, 3).model_copy(update={"intents": second})],
+        "u1": [_segment(0, 2).model_copy(update={"intents": list(first)}), _segment(2, 3)],
+        "u2": [_segment(0, 3).model_copy(update={"intents": list(second)})],
     }
 
 
@@ -1637,7 +1641,9 @@ def test_an_intent_done_when_said_is_registered_done_and_offered_to_no_later_uni
     _assignments(timeline, segments, FULL, _new_then_first([]), registry=registry, stores=stores)
 
     graph = stores.stores["T001"].meta.graph
-    assert graph.nodes["I001"].done_when_said is True, graph.nodes["I001"]
+    node = graph.nodes["I001"]
+    assert isinstance(node, IntentNode), node
+    assert node.done_when_said is True, node
     assert completed(graph) == {"I001", "I002"}, completed(graph)
     assert asked == [], "a done intent is no candidate, so call B has nothing to ask"
 
