@@ -45,6 +45,12 @@ def test_unknown_record_type_raises_when_strict(tmp_path: Path) -> None:
         list(claude_units(_write(tmp_path, {"type": "brand-new"}), strict=True))
 
 
+@pytest.mark.parametrize("record", [{"sessionId": "s"}, {"type": None}, {"type": []}])
+def test_a_record_without_a_string_type_raises(tmp_path: Path, record: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="has no record type"):
+        list(claude_units(_write(tmp_path, record)))
+
+
 def _claude_user(uuid: str, content: str | list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
     return {
         "type": "user",

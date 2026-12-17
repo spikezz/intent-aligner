@@ -249,8 +249,13 @@ def _claude_items(merged: Path, *, strict: bool, skipped: Counter[str]) -> Itera
             raise ValueError(f"{merged}:{entry.line} is damaged; rebuild the merged corpus.")
         record = entry.data
         kind = record.get("type")
+        if not isinstance(kind, str):
+            # A record without a string type is damage, not a new CLI version.
+            raise ValueError(
+                f"{merged}:{entry.line} has no record type; rebuild the merged corpus."
+            )
         if not strict and kind not in _CONTENT_TYPES and kind not in _STATE_TYPES:
-            skipped[str(kind)] += 1
+            skipped[kind] += 1
             continue
         image_paths = _image_sources(record)
         if image_paths is not None:
