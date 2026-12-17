@@ -2,13 +2,15 @@
 
 [中文](README.md) · [English](README.en.md)
 
+[![Intent Aligner pitch deck (interactive)](docs/public/pitch/cover.svg)](https://spikezz.github.io/intent-aligner/docs/public/pitch/)
+
 The intent aligner has three parts: a trajectory extractor, a visualization, and a third part yet to be defined.
 
 The trajectory extractor reads a conversation from the beginning of its timeline. In order, it reads what the user said, what the AI said to the user, the AI's tool calls, and the results the environment returned. From these it extracts intents, observations, and the relationships between them. The extractor currently splits the conversation into processing units in chronological order, produces first-level summaries of tool operations, and segments each utterance (a user message or a passage the AI addressed to the user) by intent. Its main loop determines which topic each unit belongs to, compares the intents in an utterance with existing intents from the same speaker (user or AI) in that topic, groups the underlying intents of tool calls into intent aggregates and deduplicates them within each aggregate, establishes relationships between intents, and determines which intents each observation satisfies or obstructs (see steps 3–5 under “Running” below). `examples/topic.yaml` is a synthetic example of the storage format. For the general design, see [docs/public/architecture.md](docs/public/architecture.md).
 
 ## Privacy and publication
 
-Session configuration, corpora, model call records, replay pages, and experiment notes stay local. Before developing in this repository for the first time, follow the [publication guidelines](docs/public/privacy.md) to configure a Git noreply email address and the commit and push hooks. All published examples use synthetic data.
+Session configuration, corpora, model call records, replay pages, and experiment notes stay local. Before developing in this repository for the first time, follow the [publication guidelines](docs/public/privacy.md) to configure a Git noreply email address and the commit and push hooks. Apart from the pitch deck, all published examples use synthetic data.
 
 ## Running
 

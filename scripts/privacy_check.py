@@ -27,6 +27,8 @@ EXACT_FILES = {
     ".github/workflows/ci.yml",
     ".githooks/pre-commit",
     ".githooks/pre-push",
+    "docs/public/pitch/cover.svg",
+    "docs/public/pitch/index.html",
     "scripts/llm-chat.sh",
     "scripts/privacy_check.py",
     "examples/sessions.example.yaml",

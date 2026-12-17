@@ -2,13 +2,15 @@
 
 [中文](README.md) · [English](README.en.md)
 
+[![Intent Aligner 讲义（英文，可交互）](docs/public/pitch/cover.svg)](https://spikezz.github.io/intent-aligner/docs/public/pitch/)
+
 意图对齐器由三部分组成：轨迹提取器、可视化，以及后续待定的部分。
 
 轨迹提取器从一段对话的时间线开头开始，依次读取用户说的话、AI 对用户说的话、AI 的工具调用和环境返回的结果，提取其中的意图、观测以及它们之间的关系。轨迹提取器已经实现的部分是：把对话按时间顺序切成处理单元、第一级压缩工具操作、把每次发言（用户消息或 AI 对用户说的一段话）按意图切成段落，以及主循环，即逐个单元判断它属于哪个 topic、把发言的意图对照 topic 里同一方（用户或 AI）的已有意图、把工具调用的底层意图归入意图聚合并在聚合内去重、建立意图之间的关系，并判断每个观测达成或阻碍了哪些意图（见下面“运行”的第 3 到 5 步）。`examples/topic.yaml` 是合成的存储示例；通用设计说明见 [docs/public/architecture.md](docs/public/architecture.md)。
 
 ## 隐私与发布
 
-会话配置、语料、模型回执、回放页面和实验笔记只留在本地。首次开发先按 [发布边界](docs/public/privacy.md) 配置 Git noreply 邮箱和提交、推送 hook；公开示例全部使用合成数据。
+会话配置、语料、模型回执、回放页面和实验笔记只留在本地。首次开发先按 [发布边界](docs/public/privacy.md) 配置 Git noreply 邮箱和提交、推送 hook；除讲义外，公开示例全部使用合成数据。
 
 ## 运行
 
