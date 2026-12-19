@@ -12,8 +12,7 @@ dependencies = [
     "jsonschema>=4.26",
     "attrs>=26",
     "pyyaml>=6",
-    # tokenizers 1.0 dropped Tokenizer.encode, which llm.qwen_tokens uses.
-    "tokenizers>=0.22,<1",
+    "tokenizers>=1",
     # Windows ships no IANA time zone database for zoneinfo.
     "tzdata; sys_platform == 'win32'",
 ]
@@ -73,11 +72,6 @@ warn_unreachable = true
 warn_redundant_casts = true
 pretty = true
 show_error_codes = true
-
-# tokenizers ships no py.typed marker.
-[[tool.mypy.overrides]]
-module = "tokenizers"
-ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = "tests.*"
