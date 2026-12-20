@@ -11,18 +11,25 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from intent_aligner.units import _message_body, strip_system_reminders
+
 
 def human_prompts(merged: Path) -> Iterator[dict[str, Any]]:
     """Yield the records the user typed or queued, in conversation order.
 
     Claude Code tags them origin.kind == "human"; tool results, task notifications
     and injected meta messages are also type "user" but carry another origin or none.
+    Records holding only <system-reminder> blocks are skipped, as claude_units does.
     """
     with merged.open(encoding="utf-8") as f:
         for line in f:
             record: dict[str, Any] = json.loads(line)
-            if (record.get("origin") or {}).get("kind") == "human":
-                yield record
+            if (record.get("origin") or {}).get("kind") != "human":
+                continue
+            typed = _message_body(record["message"]["content"])
+            if typed and not strip_system_reminders(typed):
+                continue  # only reminders, nothing typed
+            yield record
 
 
 def main() -> None:

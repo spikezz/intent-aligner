@@ -13,6 +13,7 @@ import pytest
 
 from intent_aligner import units
 from intent_aligner.corpus import TOOL_ROOT
+from intent_aligner.turns import human_prompts
 from intent_aligner.units import (
     Observation,
     ToolCall,
@@ -126,6 +127,14 @@ def test_a_queued_message_holding_only_system_reminders_yields_nothing(tmp_path:
     }
 
     assert list(claude_units(_write(tmp_path, queued))) == []
+
+
+def test_human_prompts_skips_a_record_holding_only_system_reminders(tmp_path: Path) -> None:
+    human = {"kind": "human"}
+    reminder = _claude_user("u1", "<system-reminder>ctx</system-reminder>", origin=human)
+    typed = _claude_user("u2", "<system-reminder>ctx</system-reminder>hi", origin=human)
+
+    assert list(human_prompts(_write(tmp_path, reminder, typed))) == [typed]
 
 
 def test_new_cli_state_records_are_known(tmp_path: Path) -> None:
