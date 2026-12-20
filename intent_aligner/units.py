@@ -166,6 +166,15 @@ _STATE_TYPES = frozenset(
         "api-request-blob",
         "api-request-route",
         "api-request-shape",
+        # Account, PR, preview-page, artifact and worktree bookkeeping (CLI 2.1.2xx-2.1.3xx).
+        "session-owner",
+        "pr-link",
+        "frame-link",
+        "artifact-autoreact-ledger",
+        "artifact-comment-monitor",
+        "worktree-state",
+        # Partial Bash output and hook runs; the full output arrives as the tool result.
+        "progress",
     }
 )
 # Meta records with no conversation content: the size note after an image Read
