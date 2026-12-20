@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from intent_aligner.units import _message_body, strip_system_reminders
+from intent_aligner.units import strip_system_reminders
 
 
 def human_prompts(merged: Path) -> Iterator[dict[str, Any]]:
@@ -26,8 +26,10 @@ def human_prompts(merged: Path) -> Iterator[dict[str, Any]]:
             record: dict[str, Any] = json.loads(line)
             if (record.get("origin") or {}).get("kind") != "human":
                 continue
-            typed = _message_body(record["message"]["content"])
-            if typed and not strip_system_reminders(typed):
+            content = record["message"]["content"]
+            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+            texts = [block["text"] for block in blocks if block["type"] == "text"]
+            if any(texts) and not any(strip_system_reminders(text) for text in texts):
                 continue  # only reminders, nothing typed
             yield record
 

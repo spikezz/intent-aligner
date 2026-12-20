@@ -134,7 +134,14 @@ def test_human_prompts_skips_a_record_holding_only_system_reminders(tmp_path: Pa
     reminder = _claude_user("u1", "<system-reminder>ctx</system-reminder>", origin=human)
     typed = _claude_user("u2", "<system-reminder>ctx</system-reminder>hi", origin=human)
 
-    assert list(human_prompts(_write(tmp_path, reminder, typed))) == [typed]
+    image = {"type": "image", "source": {"type": "base64", "data": ""}}
+    image_only = _claude_user("u3", [image], origin=human)
+    two_blocks = _claude_user(
+        "u4", [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}], origin=human
+    )
+
+    records = _write(tmp_path, reminder, typed, image_only, two_blocks)
+    assert list(human_prompts(records)) == [typed, image_only, two_blocks]
 
 
 def test_new_cli_state_records_are_known(tmp_path: Path) -> None:
