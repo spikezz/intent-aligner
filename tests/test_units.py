@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import doctest
 import json
-import warnings
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -41,9 +40,9 @@ def _write(tmp_path: Path, *records: dict[str, Any], name: str = "merged.jsonl")
     return path
 
 
-def test_unknown_record_type_raises_when_strict(tmp_path: Path) -> None:
+def test_unknown_record_type_raises(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unknown record type 'brand-new'"):
-        list(claude_units(_write(tmp_path, {"type": "brand-new"}), strict=True))
+        list(claude_units(_write(tmp_path, {"type": "brand-new"})))
 
 
 @pytest.mark.parametrize("record", [{"sessionId": "s"}, {"type": None}, {"type": []}])
@@ -61,37 +60,6 @@ def _claude_user(uuid: str, content: str | list[dict[str, Any]], **extra: Any) -
         "message": {"role": "user", "content": content},
         **extra,
     }
-
-
-def test_unknown_record_types_are_skipped_and_counted(tmp_path: Path) -> None:
-    path = _write(
-        tmp_path,
-        {"type": "brand-new", "sessionId": "s"},
-        _claude_user("u1", "hello", origin={"kind": "human"}),
-        {"type": "also-new", "sessionId": "s"},
-        {"type": "custom-title", "sessionId": "s", "customTitle": "t"},
-        {"type": "also-new", "sessionId": "s"},
-    )
-
-    with pytest.warns(units.UnknownRecordWarning) as caught:
-        items = list(claude_units(path))
-
-    assert [type(i) for i in items] == [UserMessage], items
-    assert len(caught) == 1, [str(w.message) for w in caught]
-    message = str(caught[0].message)
-    assert "skipped 3 records" in message, message
-    assert "also-new x2" in message and "brand-new x1" in message, message
-    assert "custom-title" not in message, "a listed state type is no unknown"
-
-
-def test_known_files_raise_no_unknown_record_warning(tmp_path: Path) -> None:
-    path = _write(tmp_path, {"type": "mode"}, _claude_user("u1", "hi", origin={"kind": "human"}))
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", units.UnknownRecordWarning)
-        items = list(claude_units(path))
-
-    assert len(items) == 1, items
 
 
 def test_system_reminders_move_from_a_human_message_into_an_observation(tmp_path: Path) -> None:
@@ -161,28 +129,13 @@ def test_new_cli_state_records_are_known(tmp_path: Path) -> None:
         tmp_path,
         {"type": "bridge-session", "sessionId": "s"},
         {"type": "api-request-blob", "sessionId": "s", "message": {"content": "x"}},
+        {"type": "call-started", "sessionId": "s", "toolUseId": "t", "input": {}},
         _claude_user("u1", "hi", origin={"kind": "human"}),
     )
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", units.UnknownRecordWarning)
-        items = list(claude_units(path))
+    items = list(claude_units(path))
 
     assert [type(i) for i in items] == [UserMessage], items
-
-
-def test_the_unknown_record_warning_fires_when_the_reader_stops_early(tmp_path: Path) -> None:
-    path = _write(
-        tmp_path,
-        {"type": "brand-new"},
-        _claude_user("u1", "one", origin={"kind": "human"}),
-        _claude_user("u2", "two", origin={"kind": "human"}),
-    )
-
-    with pytest.warns(units.UnknownRecordWarning, match="brand-new x1"):
-        reader = claude_units(path)
-        next(reader)
-        reader.close()
 
 
 def test_an_observation_keeps_its_system_reminders(tmp_path: Path) -> None:
