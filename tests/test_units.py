@@ -12,6 +12,7 @@ import pytest
 
 from intent_aligner import units
 from intent_aligner.corpus import TOOL_ROOT
+from intent_aligner.turns import human_prompts
 from intent_aligner.units import (
     Observation,
     ToolCall,
@@ -42,6 +43,120 @@ def _write(tmp_path: Path, *records: dict[str, Any], name: str = "merged.jsonl")
 def test_unknown_record_type_raises(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unknown record type 'brand-new'"):
         list(claude_units(_write(tmp_path, {"type": "brand-new"})))
+
+
+@pytest.mark.parametrize("record", [{"sessionId": "s"}, {"type": None}, {"type": []}])
+def test_a_record_without_a_string_type_raises(tmp_path: Path, record: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="has no record type"):
+        list(claude_units(_write(tmp_path, record)))
+
+
+def _claude_user(uuid: str, content: str | list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+    return {
+        "type": "user",
+        "uuid": uuid,
+        "sessionId": "s",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "message": {"role": "user", "content": content},
+        **extra,
+    }
+
+
+def test_system_reminders_move_from_a_human_message_into_an_observation(tmp_path: Path) -> None:
+    text = "fix the bug<system-reminder>\nbe brief\n</system-reminder>\nplease"
+    path = _write(tmp_path, _claude_user("u1", text, origin={"kind": "human"}))
+
+    reminder, message = claude_units(path)
+
+    assert isinstance(reminder, Observation), reminder
+    assert reminder.origin == "system", reminder
+    assert reminder.text == "<system-reminder>\nbe brief\n</system-reminder>", reminder.text
+    assert isinstance(message, UserMessage), message
+    assert message.body == "fix the bug\nplease", message.body
+
+
+@pytest.mark.parametrize("origin", [None, {"kind": "human"}])
+def test_a_user_record_holding_only_system_reminders_is_a_system_observation(
+    tmp_path: Path, origin: dict[str, str] | None
+) -> None:
+    record = _claude_user("u1", "<system-reminder>ctx</system-reminder>\n", origin=origin)
+
+    (item,) = claude_units(_write(tmp_path, record))
+
+    assert isinstance(item, Observation), item
+    assert item.origin == "system", item
+    assert item.text.strip() == "<system-reminder>ctx</system-reminder>", item.text
+
+
+def test_a_queued_message_holding_only_system_reminders_is_a_system_observation(
+    tmp_path: Path,
+) -> None:
+    queued = {
+        "type": "attachment",
+        "uuid": "a1",
+        "sessionId": "s",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "attachment": {
+            "type": "queued_command",
+            "prompt": "<system-reminder>ctx</system-reminder>",
+            "origin": {"kind": "human"},
+        },
+    }
+
+    (item,) = claude_units(_write(tmp_path, queued))
+
+    assert isinstance(item, Observation), item
+    assert item.text == "<system-reminder>ctx</system-reminder>", item.text
+
+
+def test_human_prompts_skips_a_record_holding_only_system_reminders(tmp_path: Path) -> None:
+    human = {"kind": "human"}
+    reminder = _claude_user("u1", "<system-reminder>ctx</system-reminder>", origin=human)
+    typed = _claude_user("u2", "<system-reminder>ctx</system-reminder>hi", origin=human)
+
+    image = {"type": "image", "source": {"type": "base64", "data": ""}}
+    image_only = _claude_user("u3", [image], origin=human)
+    two_blocks = _claude_user(
+        "u4", [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}], origin=human
+    )
+
+    records = _write(tmp_path, reminder, typed, image_only, two_blocks)
+    assert list(human_prompts(records)) == [typed, image_only, two_blocks]
+
+
+def test_new_cli_state_records_are_known(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        {"type": "bridge-session", "sessionId": "s"},
+        {"type": "api-request-blob", "sessionId": "s", "message": {"content": "x"}},
+        {"type": "call-started", "sessionId": "s", "toolUseId": "t", "input": {}},
+        _claude_user("u1", "hi", origin={"kind": "human"}),
+    )
+
+    items = list(claude_units(path))
+
+    assert [type(i) for i in items] == [UserMessage], items
+
+
+def test_an_observation_keeps_its_system_reminders(tmp_path: Path) -> None:
+    text = "<system-reminder>ctx</system-reminder>\ntask done"
+    record = _claude_user("u1", text, origin={"kind": "task-notification"})
+
+    (item,) = claude_units(_write(tmp_path, record))
+
+    assert isinstance(item, Observation), item
+    assert item.text == text, item.text
+
+
+def test_system_reminders_beside_an_interrupt_become_an_observation(tmp_path: Path) -> None:
+    text = f"{units.INTERRUPT_MARKERS[0]}<system-reminder>ctx</system-reminder>"
+
+    reminder, signal = claude_units(_write(tmp_path, _claude_user("u1", text)))
+
+    assert isinstance(reminder, Observation), reminder
+    assert reminder.text == "<system-reminder>ctx</system-reminder>", reminder.text
+    assert isinstance(signal, UserSignal), signal
+    assert signal.text == units.INTERRUPT_MARKERS[0], signal.text
 
 
 def test_image_source_without_a_message_raises(tmp_path: Path) -> None:

@@ -136,7 +136,8 @@ REJECTION_PREFIXES = (
 )
 _IMAGE_SOURCE = "[Image: source: "
 # Records with conversation content are handled explicitly; everything else here
-# is session state. An unlisted type raises so that a new CLI version is noticed.
+# is session state. An unlisted type raises, so a new CLI version is classified
+# before its sessions are cut.
 _STATE_TYPES = frozenset(
     {
         "system",
@@ -151,6 +152,31 @@ _STATE_TYPES = frozenset(
         "file-history-delta",
         "cost-state",
         "continued-in",
+        # Written by newer CLI versions; none carries conversation content.
+        # api-request-blob repeats a request already present as user/assistant records.
+        "derived-from",
+        "custom-title",
+        "bridge-session",
+        "relocated",
+        "tools-used",
+        "api-request",
+        "api-request-blob",
+        "api-request-route",
+        "api-request-shape",
+        # Account, PR, preview-page, artifact and worktree bookkeeping (CLI 2.1.2xx-2.1.3xx).
+        "session-owner",
+        "pr-link",
+        "frame-link",
+        "artifact-autoreact-ledger",
+        "artifact-comment-monitor",
+        "worktree-state",
+        # Partial Bash output and hook runs; the full output arrives as the tool result.
+        "progress",
+        # CLI 2.1.353: call-started repeats the tool_use input before the call runs;
+        # the data-flow records hold event ids and codes only.
+        "call-started",
+        "data-flow-records",
+        "data-flow-incomplete",
     }
 )
 # Meta records with no conversation content: the size note after an image Read
@@ -159,6 +185,42 @@ _SKIPPED_META_PREFIXES = ("[Image: original ", "<local-command-caveat>")
 # Local slash commands (/login, /rate-limit-options) and their output never reach
 # the model.
 _LOCAL_COMMAND_PREFIXES = ("<command-name>", "<local-command-stdout>")
+# Context the CLI injects into user text; the user never typed it.
+_SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+
+
+def strip_system_reminders(text: str) -> str:
+    """Remove the <system-reminder> blocks the CLI injects into user text.
+
+    Only the blocks go: the text around them keeps its own line breaks, and the
+    ends are trimmed only when a block was removed.
+
+    Examples:
+        >>> strip_system_reminders("fix it<system-reminder>be brief</system-reminder>")
+        'fix it'
+        >>> strip_system_reminders("<system-reminder>a</system-reminder>\\nhi")
+        'hi'
+        >>> strip_system_reminders("a<system-reminder>x</system-reminder>\\n\\nb")
+        'a\\n\\nb'
+        >>> strip_system_reminders("  typed as is  ")
+        '  typed as is  '
+    """
+    stripped = _SYSTEM_REMINDER.sub("", text)
+    return text if stripped == text else stripped.strip()
+
+
+def holds_only_reminders(text: str) -> bool:
+    """Whether `text` is <system-reminder> blocks and nothing else, so the user typed none of it.
+
+    Examples:
+        >>> holds_only_reminders("<system-reminder>ctx</system-reminder>\\n")
+        True
+        >>> holds_only_reminders("<system-reminder>ctx</system-reminder>hi")
+        False
+        >>> holds_only_reminders("")
+        False
+    """
+    return bool(text) and not strip_system_reminders(text)
 
 
 def render_tool_call(name: str, args: dict[str, Any]) -> str:
@@ -182,13 +244,19 @@ def claude_units(merged: Path) -> Iterator[Item]:
 
     A user message is held back until the next item so that the image source
     records following it can be attached.
-    Raises ValueError on a record shape this cutter does not know.
+    Raises ValueError on a record type or shape this cutter does not know.
     """
     pending: UserMessage | None = None
     for entry in read_jsonl(merged):
         if isinstance(entry, DamagedLine):
             raise ValueError(f"{merged}:{entry.line} is damaged; rebuild the merged corpus.")
         record = entry.data
+        kind = record.get("type")
+        if not isinstance(kind, str):
+            # A record without a string type is damage, not a new CLI version.
+            raise ValueError(
+                f"{merged}:{entry.line} has no record type; rebuild the merged corpus."
+            )
         image_paths = _image_sources(record)
         if image_paths is not None:
             if pending is None:
@@ -280,8 +348,7 @@ def _attachment_items(record: dict[str, Any]) -> Iterator[Item]:
     text = _text_of(attachment["prompt"])
     origin = (attachment.get("origin") or {}).get("kind")
     if origin == "human":
-        body = _message_body(attachment["prompt"])
-        yield UserMessage(source=_source(record), body=body, queued=True, images=())
+        yield from _human_items(record, _message_body(attachment["prompt"]), queued=True)
     elif origin == "task-notification" or text.startswith("<task-notification>"):
         yield _observation(record, "task_notification", text)
     else:
@@ -316,23 +383,33 @@ def _user_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[Ite
     content = record["message"]["content"]
     origin = (record.get("origin") or {}).get("kind")
     if origin == "human":
-        body = _message_body(content)
-        yield UserMessage(source=_source(record), body=body, queued=False, images=())
+        yield from _human_items(record, _message_body(content), queued=False)
         return
     if isinstance(content, list) and any(b["type"] == "tool_result" for b in content):
         for block in content:
             yield _tool_result_item(record, block)
         return
-    text = _text_of(content)
+    raw = _text_of(content)
+    # The record is classified without its reminders. An observation keeps them in its
+    # text; next to anything else they become a system observation of their own, because
+    # a record yields at most one observation (observations are found by uuid).
+    text = strip_system_reminders(raw)
     if record.get("isMeta"):
-        if not text.startswith(_SKIPPED_META_PREFIXES):
+        if text.startswith(_SKIPPED_META_PREFIXES):
+            yield from _reminder_observation(record, raw)
+        else:
             notification = origin == "task-notification"
-            yield _observation(record, "task_notification" if notification else "system", text)
+            yield _observation(record, "task_notification" if notification else "system", raw)
     elif text in INTERRUPT_MARKERS:
+        yield from _reminder_observation(record, raw)
         yield UserSignal(source=_source(record), signal="interrupt", text=text, tool_use_id=None)
     elif origin == "task-notification":
-        yield _observation(record, "task_notification", text)
-    elif not text.startswith(_LOCAL_COMMAND_PREFIXES):
+        yield _observation(record, "task_notification", raw)
+    elif holds_only_reminders(raw):
+        yield _observation(record, "system", raw)
+    elif text.startswith(_LOCAL_COMMAND_PREFIXES):
+        yield from _reminder_observation(record, raw)
+    else:
         raise ValueError(
             f"{merged}:{line} user record {record['uuid']} (origin {origin!r}) is neither a "
             f"message, a signal nor an observation: {text[:200]!r}"
@@ -365,6 +442,25 @@ def _observation(
     return Observation(
         source=_source(record), origin=origin, text=text, tool_use_id=None, is_error=False
     )
+
+
+def _reminder_observation(record: dict[str, Any], text: str) -> Iterator[Observation]:
+    """The <system-reminder> blocks of `text`, verbatim, as one system observation."""
+    blocks = _SYSTEM_REMINDER.findall(text)
+    if blocks:
+        yield _observation(record, "system", "\n".join(blocks))
+
+
+def _human_items(record: dict[str, Any], typed: str, *, queued: bool) -> Iterator[Item]:
+    """What the CLI injected into a typed message, then the message the user typed.
+
+    The CLI wrote the reminders, not the user, so they leave the message body but are
+    kept as a system observation.
+    """
+    yield from _reminder_observation(record, typed)
+    if not holds_only_reminders(typed):
+        body = strip_system_reminders(typed)
+        yield UserMessage(source=_source(record), body=body, queued=queued, images=())
 
 
 # Codex keeps two copies of the conversation: `response_item` records are what the
