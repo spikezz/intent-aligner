@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from intent_aligner.units import strip_system_reminders
+from intent_aligner.units import holds_only_reminders
 
 
 def human_prompts(merged: Path) -> Iterator[dict[str, Any]]:
@@ -27,11 +27,11 @@ def human_prompts(merged: Path) -> Iterator[dict[str, Any]]:
             if (record.get("origin") or {}).get("kind") != "human":
                 continue
             content = record["message"]["content"]
-            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
-            texts = [block["text"] for block in blocks if block["type"] == "text"]
-            if any(texts) and not any(strip_system_reminders(text) for text in texts):
-                continue  # only reminders, nothing typed
-            yield record
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            typed = "\n".join(block["text"] for block in content if block["type"] == "text")
+            if not holds_only_reminders(typed):
+                yield record
 
 
 def main() -> None:

@@ -202,6 +202,20 @@ def strip_system_reminders(text: str) -> str:
     return text if stripped == text else stripped.strip()
 
 
+def holds_only_reminders(text: str) -> bool:
+    """Whether `text` is <system-reminder> blocks and nothing else, so the user typed none of it.
+
+    Examples:
+        >>> holds_only_reminders("<system-reminder>ctx</system-reminder>\\n")
+        True
+        >>> holds_only_reminders("<system-reminder>ctx</system-reminder>hi")
+        False
+        >>> holds_only_reminders("")
+        False
+    """
+    return bool(text) and not strip_system_reminders(text)
+
+
 def render_tool_call(name: str, args: dict[str, Any]) -> str:
     """Render a call as "Name:" plus one "key: value" line per argument, values in full.
 
@@ -348,11 +362,7 @@ def _attachment_items(record: dict[str, Any]) -> Iterator[Item]:
     text = _text_of(attachment["prompt"])
     origin = (attachment.get("origin") or {}).get("kind")
     if origin == "human":
-        typed = _message_body(attachment["prompt"])
-        body = strip_system_reminders(typed)
-        if typed and not body:
-            return  # only reminders, nothing typed
-        yield UserMessage(source=_source(record), body=body, queued=True, images=())
+        yield from _human_items(record, _message_body(attachment["prompt"]), queued=True)
     elif origin == "task-notification" or text.startswith("<task-notification>"):
         yield _observation(record, "task_notification", text)
     else:
@@ -387,29 +397,33 @@ def _user_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[Ite
     content = record["message"]["content"]
     origin = (record.get("origin") or {}).get("kind")
     if origin == "human":
-        typed = _message_body(content)
-        body = strip_system_reminders(typed)
-        if typed and not body:
-            return  # only reminders, nothing typed
-        yield UserMessage(source=_source(record), body=body, queued=False, images=())
+        yield from _human_items(record, _message_body(content), queued=False)
         return
     if isinstance(content, list) and any(b["type"] == "tool_result" for b in content):
         for block in content:
             yield _tool_result_item(record, block)
         return
     raw = _text_of(content)
+    # The record is classified without its reminders. An observation keeps them in its
+    # text; next to anything else they become a system observation of their own, because
+    # a record yields at most one observation (observations are found by uuid).
     text = strip_system_reminders(raw)
-    if raw and not text:
-        return  # only reminders
     if record.get("isMeta"):
-        if not text.startswith(_SKIPPED_META_PREFIXES):
+        if text.startswith(_SKIPPED_META_PREFIXES):
+            yield from _reminder_observation(record, raw)
+        else:
             notification = origin == "task-notification"
-            yield _observation(record, "task_notification" if notification else "system", text)
+            yield _observation(record, "task_notification" if notification else "system", raw)
     elif text in INTERRUPT_MARKERS:
+        yield from _reminder_observation(record, raw)
         yield UserSignal(source=_source(record), signal="interrupt", text=text, tool_use_id=None)
     elif origin == "task-notification":
-        yield _observation(record, "task_notification", text)
-    elif not text.startswith(_LOCAL_COMMAND_PREFIXES):
+        yield _observation(record, "task_notification", raw)
+    elif holds_only_reminders(raw):
+        yield _observation(record, "system", raw)
+    elif text.startswith(_LOCAL_COMMAND_PREFIXES):
+        yield from _reminder_observation(record, raw)
+    else:
         raise ValueError(
             f"{merged}:{line} user record {record['uuid']} (origin {origin!r}) is neither a "
             f"message, a signal nor an observation: {text[:200]!r}"
@@ -442,6 +456,25 @@ def _observation(
     return Observation(
         source=_source(record), origin=origin, text=text, tool_use_id=None, is_error=False
     )
+
+
+def _reminder_observation(record: dict[str, Any], text: str) -> Iterator[Observation]:
+    """The <system-reminder> blocks of `text`, verbatim, as one system observation."""
+    blocks = _SYSTEM_REMINDER.findall(text)
+    if blocks:
+        yield _observation(record, "system", "\n".join(blocks))
+
+
+def _human_items(record: dict[str, Any], typed: str, *, queued: bool) -> Iterator[Item]:
+    """What the CLI injected into a typed message, then the message the user typed.
+
+    The CLI wrote the reminders, not the user, so they leave the message body but are
+    kept as a system observation.
+    """
+    yield from _reminder_observation(record, typed)
+    if not holds_only_reminders(typed):
+        body = strip_system_reminders(typed)
+        yield UserMessage(source=_source(record), body=body, queued=queued, images=())
 
 
 # Codex keeps two copies of the conversation: `response_item` records are what the

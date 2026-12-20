@@ -94,26 +94,35 @@ def test_known_files_raise_no_unknown_record_warning(tmp_path: Path) -> None:
     assert len(items) == 1, items
 
 
-def test_system_reminders_are_stripped_from_a_human_message(tmp_path: Path) -> None:
+def test_system_reminders_move_from_a_human_message_into_an_observation(tmp_path: Path) -> None:
     text = "fix the bug<system-reminder>\nbe brief\n</system-reminder>\nplease"
     path = _write(tmp_path, _claude_user("u1", text, origin={"kind": "human"}))
 
-    (item,) = claude_units(path)
+    reminder, message = claude_units(path)
 
-    assert isinstance(item, UserMessage), item
-    assert item.body == "fix the bug\nplease", item.body
+    assert isinstance(reminder, Observation), reminder
+    assert reminder.origin == "system", reminder
+    assert reminder.text == "<system-reminder>\nbe brief\n</system-reminder>", reminder.text
+    assert isinstance(message, UserMessage), message
+    assert message.body == "fix the bug\nplease", message.body
 
 
 @pytest.mark.parametrize("origin", [None, {"kind": "human"}])
-def test_a_user_record_holding_only_system_reminders_yields_nothing(
+def test_a_user_record_holding_only_system_reminders_is_a_system_observation(
     tmp_path: Path, origin: dict[str, str] | None
 ) -> None:
     record = _claude_user("u1", "<system-reminder>ctx</system-reminder>\n", origin=origin)
 
-    assert list(claude_units(_write(tmp_path, record))) == []
+    (item,) = claude_units(_write(tmp_path, record))
+
+    assert isinstance(item, Observation), item
+    assert item.origin == "system", item
+    assert item.text.strip() == "<system-reminder>ctx</system-reminder>", item.text
 
 
-def test_a_queued_message_holding_only_system_reminders_yields_nothing(tmp_path: Path) -> None:
+def test_a_queued_message_holding_only_system_reminders_is_a_system_observation(
+    tmp_path: Path,
+) -> None:
     queued = {
         "type": "attachment",
         "uuid": "a1",
@@ -126,7 +135,10 @@ def test_a_queued_message_holding_only_system_reminders_yields_nothing(tmp_path:
         },
     }
 
-    assert list(claude_units(_write(tmp_path, queued))) == []
+    (item,) = claude_units(_write(tmp_path, queued))
+
+    assert isinstance(item, Observation), item
+    assert item.text == "<system-reminder>ctx</system-reminder>", item.text
 
 
 def test_human_prompts_skips_a_record_holding_only_system_reminders(tmp_path: Path) -> None:
@@ -173,14 +185,25 @@ def test_the_unknown_record_warning_fires_when_the_reader_stops_early(tmp_path: 
         reader.close()
 
 
-def test_system_reminders_are_stripped_from_an_observation(tmp_path: Path) -> None:
+def test_an_observation_keeps_its_system_reminders(tmp_path: Path) -> None:
     text = "<system-reminder>ctx</system-reminder>\ntask done"
     record = _claude_user("u1", text, origin={"kind": "task-notification"})
 
     (item,) = claude_units(_write(tmp_path, record))
 
     assert isinstance(item, Observation), item
-    assert item.text == "task done", item.text
+    assert item.text == text, item.text
+
+
+def test_system_reminders_beside_an_interrupt_become_an_observation(tmp_path: Path) -> None:
+    text = f"{units.INTERRUPT_MARKERS[0]}<system-reminder>ctx</system-reminder>"
+
+    reminder, signal = claude_units(_write(tmp_path, _claude_user("u1", text)))
+
+    assert isinstance(reminder, Observation), reminder
+    assert reminder.text == "<system-reminder>ctx</system-reminder>", reminder.text
+    assert isinstance(signal, UserSignal), signal
+    assert signal.text == units.INTERRUPT_MARKERS[0], signal.text
 
 
 def test_image_source_without_a_message_raises(tmp_path: Path) -> None:
