@@ -1,0 +1,12 @@
+{
+  "name": "intent-aligner",
+  "description": "Intent aligner plugins for Claude Code",
+  "owner": { "name": "spikezz", "url": "https://github.com/spikezz" },
+  "plugins": [
+    {
+      "name": "intent-aligner",
+      "source": "./",
+      "description": "Keep an intent-aligner corpus of every Claude Code session, locally."
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "intent-aligner",
+  "description": "Keep an intent-aligner corpus of every Claude Code session, locally: transcript merged and cut into units on each Stop; optional intent-graph build at session end.",
+  "version": "0.1.0",
+  "author": { "name": "spikezz" },
+  "repository": "https://github.com/spikezz/intent-aligner",
+  "userConfig": {
+    "INTENT_ALIGNER_BACKEND": { "type": "string", "title": "Graph backend", "description": "Leave empty to only cut sessions (offline). Set to hive, claude or codex to build the intent graph when a session ends.", "default": "", "required": false },
+    "INTENT_ALIGNER_MODEL": { "type": "string", "title": "Graph model", "description": "Model for the graph build, in the form the backend expects (see README, Calling an LLM).", "default": "deployment/local-model", "required": false },
+    "INTENT_ALIGNER_STATE": { "type": "string", "title": "Results directory", "description": "Where per-session results go. Empty means ~/.claude/state/intent-aligner.", "default": "", "required": false }
+  }
+}
