@@ -86,8 +86,8 @@ def handle(payload: Mapping[str, Any], env: Mapping[str, str]) -> dict[str, Any]
     """
     if env.get(CHILD_ENV) or payload.get("hook_event_name") not in EVENTS:
         return None
-    session = str(payload["session_id"])
-    if not SESSION_ID.fullmatch(session):
+    session = payload.get("session_id")
+    if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         raise ValueError(f"session id {session!r} is not a safe directory name")
     transcript = Path(str(payload["transcript_path"])).expanduser()
     directory = state_root(env) / session
@@ -114,12 +114,17 @@ def refresh(session: str, transcript: Path, directory: Path, event: str) -> dict
         return _finish(directory, session, event, started, error=f"transcript unreadable: {error}")
     fingerprint = [stat.st_size, stat.st_mtime_ns]
     if previous.get("ok") and previous.get("fingerprint") == fingerprint:
-        return {**previous, "event": event}
+        cached = {**previous, "event": event}
+        cached.pop("graph_build", None)
+        _write_status(directory, cached)
+        return cached
 
     merged = directory / f"claude-{session}.jsonl"
     units_file = directory / "units.jsonl"
     # Both files are written under names private to this process and swapped in, so a
-    # reader never sees half a file and a Stop racing a SubagentStop cannot mix them.
+    # reader never sees half a file. Two overlapping events for one session can still
+    # leave the merged file of one and the units of the other; status.json then holds
+    # the older fingerprint, so the next event cuts again and makes them agree.
     merged_partial = _partial(merged)
     units_partial = _partial(units_file)
     try:
@@ -161,7 +166,8 @@ def start_graph_build(directory: Path, session: str, env: Mapping[str, str]) -> 
     Returns what happened, for status.json: "off" (no backend), "invalid backend ...",
     or "started pid N". The script is the README's steps 4 and 5; replay reads it back.
     A second SessionEnd (a resumed session ending again) starts a second script, which
-    exits at once while the first holds run/lock.
+    exits at once while the first holds run/lock; after the first has finished it resumes
+    from the results on disk and calls a model only for what is new.
     """
     backend = option("INTENT_ALIGNER_BACKEND", env)
     if not backend:
@@ -172,7 +178,10 @@ def start_graph_build(directory: Path, session: str, env: Mapping[str, str]) -> 
     run = directory / "run"
     run.mkdir(exist_ok=True)
     script = run / "run.sh"
-    script.write_text(_run_script(directory, session, backend, model), encoding="utf-8")
+    # Swapped in, not rewritten: a build still running keeps reading the script it started.
+    partial = _partial(script)
+    partial.write_text(_run_script(directory, session, backend, model), encoding="utf-8")
+    partial.replace(script)
     child_env = {**env, CHILD_ENV: "1"}
     with (run / "run.log").open("a", encoding="utf-8") as log:
         process = subprocess.Popen(
@@ -201,8 +210,8 @@ def _run_script(directory: Path, session: str, backend: str, model: str) -> str:
         'mkdir run/lock 2>/dev/null || { echo "a build is already running"; exit 0; }\n'
         "trap 'rmdir run/lock' EXIT\n"
         f"PY={q(sys.executable)}\n"
-        f"$PY -m intent_aligner.compress {q(merged)} {common} --out run/digests.jsonl\n"
-        f"$PY -m intent_aligner.extract {q(merged)} --digests run/digests.jsonl "
+        f'"$PY" -m intent_aligner.compress {q(merged)} {common} --out run/digests.jsonl\n'
+        f'"$PY" -m intent_aligner.extract {q(merged)} --digests run/digests.jsonl '
         f"--segments run/segments.jsonl {common} --out run/extract\n"
     )
 

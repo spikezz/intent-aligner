@@ -397,3 +397,117 @@ def test_plugin_commands_exit_zero_without_uv(tmp_path: Path) -> None:
             check=False,
         )
         assert result.returncode == 0, (command, result.stderr)
+
+
+@pytest.mark.parametrize("session_id", [None, 7])
+def test_non_string_session_id_is_rejected_without_writes(
+    transcript: Path, state_env: dict[str, str], session_id: int | None
+) -> None:
+    """Reject non-string session IDs before creating the state directory."""
+    payload = {**_payload(transcript), "session_id": session_id}
+
+    with pytest.raises(ValueError, match="not a safe directory name"):
+        hook.handle(payload, state_env)
+
+    assert not Path(state_env["INTENT_ALIGNER_STATE"]).exists()
+
+
+def test_cached_subagent_stop_persists_event(
+    transcript: Path, state_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Persist the SubagentStop event when reusing an unchanged Stop cut."""
+    stopped = hook.handle(_payload(transcript), state_env)
+    assert stopped is not None
+    assert stopped["ok"] is True
+    assert stopped["event"] == "Stop"
+
+    def unexpected_cut(_: Path) -> NoReturn:
+        pytest.fail("The cutter ran on an unchanged transcript")
+
+    monkeypatch.setattr(hook, "conversation_units", unexpected_cut)
+    status = hook.handle(_payload(transcript, "SubagentStop"), state_env)
+
+    assert status is not None
+    assert status["event"] == "SubagentStop"
+    saved = _session_dir(state_env) / "status.json"
+    assert json.loads(saved.read_text(encoding="utf-8")) == status
+
+
+def test_cached_stop_drops_previous_graph_build(
+    transcript: Path,
+    state_env: dict[str, str],
+    popen_calls: list[PopenCall],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Omit the previous build from both returned and persisted Stop status."""
+    env = {**state_env, "INTENT_ALIGNER_BACKEND": "hive"}
+    ended = hook.handle(_payload(transcript, "SessionEnd"), env)
+    assert ended is not None
+    assert ended["graph_build"] == "started pid 123"
+    saved = _session_dir(env) / "status.json"
+    assert json.loads(saved.read_text(encoding="utf-8")) == ended
+
+    def unexpected_cut(_: Path) -> NoReturn:
+        pytest.fail("The cutter ran on an unchanged transcript")
+
+    monkeypatch.setattr(hook, "conversation_units", unexpected_cut)
+    stopped = hook.handle(_payload(transcript), env)
+
+    assert stopped is not None
+    assert stopped["event"] == "Stop"
+    assert "graph_build" not in stopped
+    assert json.loads(saved.read_text(encoding="utf-8")) == stopped
+    assert len(popen_calls) == 1
+
+
+def test_second_session_end_replaces_run_script(
+    transcript: Path, state_env: dict[str, str], popen_calls: list[PopenCall]
+) -> None:
+    """Swap in a new run script after a transcript append and leave no partials."""
+    env = {**state_env, "INTENT_ALIGNER_BACKEND": "hive"}
+    payload = _payload(transcript, "SessionEnd")
+    first = hook.handle(payload, env)
+    assert first is not None
+    assert first["graph_build"] == "started pid 123"
+    run_dir = _session_dir(env) / "run"
+    script = run_dir / "run.sh"
+    first_inode = script.stat().st_ino
+
+    _append_record(transcript, 4, "u2", _human_message("Check the new name"))
+    second = hook.handle(payload, env)
+
+    assert second is not None
+    assert second["graph_build"] == "started pid 123"
+    assert len(popen_calls) == 2
+    assert script.stat().st_ino != first_inode
+    assert not list(run_dir.glob("*.partial"))
+
+
+def test_run_script_quotes_interpreter_with_spaces(
+    transcript: Path,
+    state_env: dict[str, str],
+    popen_calls: list[PopenCall],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Quote the interpreter in both commands and keep the script replayable."""
+    backend, model = "hive", "deployment/test-model"
+    env = {**state_env, "INTENT_ALIGNER_BACKEND": backend, "INTENT_ALIGNER_MODEL": model}
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "py dir" / "python"))
+
+    status = hook.handle(_payload(transcript, "SessionEnd"), env)
+
+    assert status is not None
+    assert status["graph_build"] == "started pid 123"
+    assert len(popen_calls) == 1
+    directory = _session_dir(env)
+    run_dir = directory / "run"
+    commands = (run_dir / "run.sh").read_text(encoding="utf-8")
+    assert '"$PY" -m intent_aligner.compress' in commands
+    assert '"$PY" -m intent_aligner.extract' in commands
+    parsed = replay.parse_run(run_dir)
+    assert (parsed.backend, parsed.model, parsed.merged) == (
+        backend,
+        model,
+        directory / f"claude-{SESSION}.jsonl",
+    )
