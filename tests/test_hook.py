@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import shutil
+import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -254,3 +257,143 @@ def test_main_exits_zero_with_empty_stdout(
         assert status["ok"] is (case == "valid")
         if case == "missing transcript":
             assert "transcript unreadable" in status["error"]
+
+
+@pytest.mark.parametrize("session_id", ["", "..", "../x", "a/b"])
+def test_unsafe_session_id_is_rejected_without_writes(
+    transcript: Path,
+    state_env: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    session_id: str,
+) -> None:
+    """Guard against filesystem writes and hook failure for unsafe session IDs."""
+    payload = {**_payload(transcript), "session_id": session_id}
+    before = set(tmp_path.rglob("*"))
+
+    with pytest.raises(ValueError, match="not a safe directory name"):
+        hook.handle(payload, state_env)
+    assert set(tmp_path.rglob("*")) == before
+
+    monkeypatch.delenv(hook.CHILD_ENV, raising=False)
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_INTENT_ALIGNER_STATE", raising=False)
+    monkeypatch.setenv("INTENT_ALIGNER_STATE", state_env["INTENT_ALIGNER_STATE"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+
+    assert hook.main() == 0
+    assert capsys.readouterr().out == ""
+    assert set(tmp_path.rglob("*")) == before
+
+
+def test_cached_session_end_updates_event_and_starts_build(
+    transcript: Path,
+    state_env: dict[str, str],
+    popen_calls: list[PopenCall],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guard the event and build launch when SessionEnd reuses a Stop cut."""
+    env = {**state_env, "INTENT_ALIGNER_BACKEND": "hive"}
+    stopped = hook.handle(_payload(transcript), env)
+    assert stopped is not None
+    assert stopped["ok"] is True
+    assert stopped["event"] == "Stop"
+    assert not popen_calls
+
+    def unexpected_cut(_: Path) -> NoReturn:
+        pytest.fail("The cutter ran on an unchanged transcript")
+
+    monkeypatch.setattr(hook, "conversation_units", unexpected_cut)
+    ended = hook.handle(_payload(transcript, "SessionEnd"), env)
+
+    assert ended is not None
+    assert ended["ok"] is True
+    assert ended["event"] == "SessionEnd"
+    assert ended["graph_build"] == "started pid 123"
+    directory = _session_dir(env)
+    saved = json.loads((directory / "status.json").read_text(encoding="utf-8"))
+    assert saved == ended
+    script = directory / "run" / "run.sh"
+    assert popen_calls == [(["bash", str(script)], {**env, hook.CHILD_ENV: "1"}, True)]
+
+
+def test_run_script_exits_when_session_is_locked(
+    transcript: Path,
+    state_env: dict[str, str],
+    popen_calls: list[PopenCall],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guard against a second build starting while the session lock exists."""
+    env = {**state_env, "INTENT_ALIGNER_BACKEND": "hive"}
+    directory = _session_dir(env)
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "executable", str(directory / "missing-python"))
+        status = hook.handle(_payload(transcript, "SessionEnd"), env)
+    assert status is not None
+    assert status["graph_build"] == "started pid 123"
+    assert len(popen_calls) == 1
+    run_dir = directory / "run"
+    lock = run_dir / "lock"
+    lock.mkdir()
+    monkeypatch.undo()
+
+    result = subprocess.run(
+        ["bash", "run/run.sh"],
+        cwd=directory,
+        timeout=30,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "already running" in result.stdout
+    assert lock.is_dir()
+    assert not (run_dir / "digests.jsonl").exists()
+
+
+@pytest.mark.parametrize("failed_cut", [False, True])
+def test_cut_cleans_up_process_specific_partials(
+    transcript: Path, state_env: dict[str, str], failed_cut: bool
+) -> None:
+    """Guard process-specific temporary names and cleanup after either cut outcome."""
+    if failed_cut:
+        _append_record(transcript, 4, "x1", {"type": "brand-new-type"})
+
+    status = hook.handle(_payload(transcript), state_env)
+
+    assert status is not None
+    assert status["ok"] is (not failed_cut)
+    if failed_cut:
+        assert "brand-new-type" in status["error"]
+    directory = _session_dir(state_env)
+    assert not list(directory.rglob("*.partial"))
+    assert str(os.getpid()) in hook._partial(directory / "units.jsonl").name
+
+
+def test_plugin_commands_exit_zero_without_uv(tmp_path: Path) -> None:
+    """Guard fail-open plugin commands when uv is absent from PATH."""
+    bash = shutil.which("bash")
+    assert bash is not None
+    config_path = Path(hook.__file__).resolve().parent.parent / "hooks" / "hooks.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    commands: list[str] = [
+        entry["command"]
+        for groups in config["hooks"].values()
+        for group in groups
+        for entry in group["hooks"]
+        if entry["type"] == "command"
+    ]
+    assert commands
+
+    for command in commands:
+        result = subprocess.run(
+            [bash, "-c", command],
+            env={"PATH": "/nonexistent", "CLAUDE_PLUGIN_ROOT": str(tmp_path)},
+            input="{}",
+            timeout=30,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, (command, result.stderr)

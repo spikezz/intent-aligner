@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -59,6 +60,8 @@ CHILD_ENV = "INTENT_ALIGNER_HOOK_CHILD"
 #: Events the hook acts on; any other event is ignored.
 EVENTS = ("Stop", "SubagentStop", "SessionEnd")
 BACKENDS = ("claude", "codex", "hive")
+#: A session id becomes a directory and a file name, so it may not climb out of the state root.
+SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def option(name: str, env: Mapping[str, str]) -> str:
@@ -79,11 +82,13 @@ def handle(payload: Mapping[str, Any], env: Mapping[str, str]) -> dict[str, Any]
     """Act on one hook payload; return the status written, or None when nothing was done.
 
     Raises nothing for a bad transcript: the error goes into status.json. Raises only
-    for a payload that names no session, which `main` swallows.
+    for a payload whose session id is missing or unsafe as a path, which `main` swallows.
     """
     if env.get(CHILD_ENV) or payload.get("hook_event_name") not in EVENTS:
         return None
     session = str(payload["session_id"])
+    if not SESSION_ID.fullmatch(session):
+        raise ValueError(f"session id {session!r} is not a safe directory name")
     transcript = Path(str(payload["transcript_path"])).expanduser()
     directory = state_root(env) / session
     directory.mkdir(parents=True, exist_ok=True)
@@ -109,26 +114,31 @@ def refresh(session: str, transcript: Path, directory: Path, event: str) -> dict
         return _finish(directory, session, event, started, error=f"transcript unreadable: {error}")
     fingerprint = [stat.st_size, stat.st_mtime_ns]
     if previous.get("ok") and previous.get("fingerprint") == fingerprint:
-        return previous
+        return {**previous, "event": event}
 
     merged = directory / f"claude-{session}.jsonl"
     units_file = directory / "units.jsonl"
-    # Units are written beside the old file and swapped in, so a reader never sees half a cut.
-    partial = units_file.with_suffix(".jsonl.partial")
+    # Both files are written under names private to this process and swapped in, so a
+    # reader never sees half a file and a Stop racing a SubagentStop cannot mix them.
+    merged_partial = _partial(merged)
+    units_partial = _partial(units_file)
     try:
         merge(
             [Source(session_id=session, path=transcript, label=transcript.name)],
-            merged,
+            merged_partial,
             claude.copy_key,
         )
         counts: Counter[str] = Counter()
-        with partial.open("w", encoding="utf-8") as out:
-            for item in conversation_units(merged):
+        with units_partial.open("w", encoding="utf-8") as out:
+            # The cutter picks the platform from the name's "claude-" prefix, which this keeps.
+            for item in conversation_units(merged_partial):
                 counts[item.kind] += 1
                 out.write(item.model_dump_json() + "\n")
-        partial.replace(units_file)
+        merged_partial.replace(merged)
+        units_partial.replace(units_file)
     except Exception as error:  # a damaged or newer transcript must not stop the agent
-        partial.unlink(missing_ok=True)
+        merged_partial.unlink(missing_ok=True)
+        units_partial.unlink(missing_ok=True)
         return _finish(
             directory,
             session,
@@ -140,11 +150,18 @@ def refresh(session: str, transcript: Path, directory: Path, event: str) -> dict
     return _finish(directory, session, event, started, fingerprint=fingerprint, units=dict(counts))
 
 
+def _partial(path: Path) -> Path:
+    """A sibling of `path` that only this process writes; it keeps the name's prefix."""
+    return path.with_name(f"{path.name}.{os.getpid()}.partial")
+
+
 def start_graph_build(directory: Path, session: str, env: Mapping[str, str]) -> str:
     """Write run/run.sh and start it detached when a backend is configured.
 
     Returns what happened, for status.json: "off" (no backend), "invalid backend ...",
     or "started pid N". The script is the README's steps 4 and 5; replay reads it back.
+    A second SessionEnd (a resumed session ending again) starts a second script, which
+    exits at once while the first holds run/lock.
     """
     backend = option("INTENT_ALIGNER_BACKEND", env)
     if not backend:
@@ -180,6 +197,9 @@ def _run_script(directory: Path, session: str, backend: str, model: str) -> str:
         "# Written by intent_aligner.hook; rerun to resume an interrupted build.\n"
         "set -euo pipefail\n"
         f"cd {q(str(directory))}\n"
+        "# One build per session at a time; delete run/lock if a killed build left it.\n"
+        'mkdir run/lock 2>/dev/null || { echo "a build is already running"; exit 0; }\n'
+        "trap 'rmdir run/lock' EXIT\n"
         f"PY={q(sys.executable)}\n"
         f"$PY -m intent_aligner.compress {q(merged)} {common} --out run/digests.jsonl\n"
         f"$PY -m intent_aligner.extract {q(merged)} --digests run/digests.jsonl "
@@ -223,7 +243,7 @@ def _read_status(directory: Path) -> dict[str, Any]:
 
 
 def _write_status(directory: Path, status: Mapping[str, Any]) -> None:
-    partial = directory / "status.json.partial"
+    partial = _partial(directory / "status.json")
     partial.write_text(json.dumps(status, indent=2) + "\n", encoding="utf-8")
     partial.replace(directory / "status.json")
 

@@ -1,7 +1,7 @@
 {
   "hooks": {
-    "Stop":         [{ "hooks": [{ "type": "command", "command": "uv run --quiet --frozen --no-dev --project \"${CLAUDE_PLUGIN_ROOT}\" python -m intent_aligner.hook", "timeout": 60 }] }],
-    "SubagentStop": [{ "hooks": [{ "type": "command", "command": "uv run --quiet --frozen --no-dev --project \"${CLAUDE_PLUGIN_ROOT}\" python -m intent_aligner.hook", "timeout": 60 }] }],
-    "SessionEnd":   [{ "hooks": [{ "type": "command", "command": "uv run --quiet --frozen --no-dev --project \"${CLAUDE_PLUGIN_ROOT}\" python -m intent_aligner.hook", "timeout": 60 }] }]
+    "Stop":         [{ "hooks": [{ "type": "command", "command": "uv run --quiet --frozen --no-dev --project \"${CLAUDE_PLUGIN_ROOT}\" python -m intent_aligner.hook || true", "timeout": 60 }] }],
+    "SubagentStop": [{ "hooks": [{ "type": "command", "command": "uv run --quiet --frozen --no-dev --project \"${CLAUDE_PLUGIN_ROOT}\" python -m intent_aligner.hook || true", "timeout": 60 }] }],
+    "SessionEnd":   [{ "hooks": [{ "type": "command", "command": "uv run --quiet --frozen --no-dev --project \"${CLAUDE_PLUGIN_ROOT}\" python -m intent_aligner.hook || true", "timeout": 60 }] }]
   }
 }
