@@ -151,4 +151,4 @@ If no corpus has been built, corpus-dependent tests are skipped. Without `INTENT
 
 Copyright (c) 2026 spikezz.
 
-The project's code and documentation are licensed under the GNU Affero General Public License, version 3 only (SPDX: `AGPL-3.0-only`). Research and commercial use are permitted. Distribution and remote network interaction with modified versions are subject to the license's applicable corresponding-source and other requirements. See [LICENSE](LICENSE) for the full terms. Third-party components retain [their own licenses](intent_aligner/vendor/LICENSES.md).
+The project's code and documentation are licensed under the Apache License, Version 2.0 (SPDX: `Apache-2.0`). You may use, modify and distribute them, including in commercial and hosted products, provided you keep the copyright and license notices and state significant changes. The license also grants a patent license from each contributor. See [LICENSE](LICENSE) for the full terms. Third-party components retain [their own licenses](intent_aligner/vendor/LICENSES.md).
