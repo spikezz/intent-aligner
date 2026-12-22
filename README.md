@@ -138,6 +138,25 @@ PY=$PY scripts/llm-chat.sh --home /some/dir pi   # Write conversation records to
 
 Enter a line of text and press Return to send it. The reply and the path to the conversation record are printed. Lines beginning with `/` are commands: `/backend` switches endpoints (and selects the new endpoint's default model), `/model` changes the model, `/effort` changes the thinking effort, `/system` changes the system instructions, `/show` displays the current settings, `/help` lists all commands, and `/quit` exits.
 
+## Claude Code plugin: every session, automatically
+
+The repository is also a Claude Code plugin. Once installed, a hook runs at the end of every turn (Stop, SubagentStop) and when the session ends (SessionEnd). It merges the session transcript and cuts it into units, as in steps 1 and 3 above, and keeps the result per session. This part is offline: no model call, no network, no telemetry. It needs [uv](https://docs.astral.sh/uv/); on first use uv builds the plugin's environment from `uv.lock`.
+
+```bash
+claude plugin marketplace add spikezz/intent-aligner
+claude plugin install intent-aligner@intent-aligner
+```
+
+Results go to `~/.claude/state/intent-aligner/<session id>/` (plugin option `INTENT_ALIGNER_STATE` changes this):
+
+- `claude-<session id>.jsonl`: the merged transcript, the input of steps 4 and 5;
+- `units.jsonl`: the processing units;
+- `status.json`: the last run, with unit counts, or an `error` and the Claude Code version that wrote the transcript. A new CLI version can write a record type the cutter does not know yet; that is the error to report, with the type and the version.
+
+To also build the intent graph, set the plugin option `INTENT_ALIGNER_BACKEND` (`hive`, `claude` or `codex`) and `INTENT_ALIGNER_MODEL` (`claude plugin configure intent-aligner`). When a session ends, the hook then writes `run/run.sh` with the compress and extract commands of steps 4 and 5 and starts it in the background. Open the result with `$PY -m intent_aligner.replay ~/.claude/state/intent-aligner/<session id>/run`; rerun `run/run.sh` to resume an interrupted build. With `hive` the calls stay on your gateway; with `claude` or `codex` they go to that vendor, as any call of those backends does.
+
+The hook never blocks the agent: it prints nothing, always exits 0, records failures in `status.json`, and Claude Code stops it after 60 seconds. Unchanged transcripts are skipped, so a turn that wrote nothing costs one file check. It reads only the main transcript; subagent sidecars and fork relatives are left to `intent_aligner.corpus`. To try it without installing, start Claude Code with `claude --plugin-dir /path/to/intent-aligner`.
+
 ## Tests
 
 ```bash

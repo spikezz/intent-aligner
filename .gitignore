@@ -7,7 +7,9 @@
 !/README.en.md
 !/pyproject.toml
 !/uv.lock
+!/.claude-plugin/
 !/.github/
+!/hooks/
 !/.githooks/
 !/intent_aligner/
 !/tests/

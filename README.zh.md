@@ -138,6 +138,25 @@ PY=$PY scripts/llm-chat.sh --home /some/dir pi   # 对话记录写进 /some/dir
 
 输入一行文字回车就会发出去，回复和对话记录路径会打印出来。以 `/` 开头的是命令：`/backend` 切换端点（模型同时换成这个端点的默认模型），`/model` 换模型，`/effort` 换思考强度，`/system` 换系统提示，`/show` 显示当前设置，`/help` 列出全部命令，`/quit` 退出。
 
+## Claude Code 插件：每个会话自动处理
+
+本仓库同时是一个 Claude Code 插件。安装后，每轮结束（Stop、SubagentStop）和会话结束（SessionEnd）时运行一个 hook：它像上面第 1 步和第 3 步那样合并会话记录并切分成处理单元，按会话保存结果。这一部分完全离线：不调用模型、不联网、不发送遥测。需要 [uv](https://docs.astral.sh/uv/)；首次使用时 uv 按 `uv.lock` 构建插件环境。
+
+```bash
+claude plugin marketplace add spikezz/intent-aligner
+claude plugin install intent-aligner@intent-aligner
+```
+
+结果写入 `~/.claude/state/intent-aligner/<会话 ID>/`（可用插件选项 `INTENT_ALIGNER_STATE` 修改）：
+
+- `claude-<会话 ID>.jsonl`：合并后的会话记录，即第 4、5 步的输入；
+- `units.jsonl`：处理单元；
+- `status.json`：最近一次运行，包括各类单元数，或 `error` 以及写入该记录的 Claude Code 版本。新版 CLI 可能写入切分器尚不认识的记录类型；报告时请附上该类型和版本。
+
+如需同时构建意图图，设置插件选项 `INTENT_ALIGNER_BACKEND`（`hive`、`claude` 或 `codex`）和 `INTENT_ALIGNER_MODEL`（`claude plugin configure intent-aligner`）。会话结束时，hook 写出包含第 4、5 步 compress 和 extract 命令的 `run/run.sh` 并在后台启动。用 `$PY -m intent_aligner.replay ~/.claude/state/intent-aligner/<会话 ID>/run` 查看结果；中断后重新运行 `run/run.sh` 即可续跑。使用 `hive` 时调用留在你的网关上；使用 `claude` 或 `codex` 时，与这两个后端的其他调用一样，请求发往对应厂商。
+
+hook 从不阻塞代理：不输出任何内容，总是以 0 退出，失败写入 `status.json`，Claude Code 在 60 秒后终止它。会话记录未变化时直接跳过，因此没有写入内容的一轮只需一次文件检查。它只读取主会话记录；子代理附属文件和分叉关系交给 `intent_aligner.corpus` 处理。不安装也可试用：`claude --plugin-dir /path/to/intent-aligner`。
+
 ## 测试
 
 ```bash
