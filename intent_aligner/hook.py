@@ -20,10 +20,11 @@ with `python -m intent_aligner.replay <state>/<session>/run`. Whether it leaves 
 machine depends on the backend: `hive` talks to a local gateway, `claude` and `codex`
 call their vendors through their own CLIs. Without a backend nothing is started.
 
-The hook never blocks the agent: it prints nothing on standard output, always exits 0,
+The hook never stops the agent: it prints nothing on standard output, always exits 0,
 and records failures in `status.json` next to the results instead (with the Claude Code
 version found in the transcript, which is what a bug report about a new record type
-needs). Claude Code's hook timeout (hooks/hooks.json) caps its run time.
+needs). Two hooks of one session take turns on a lock, so one may wait for the other;
+Claude Code's hook timeout (hooks/hooks.json) caps the run time either way.
 
 What it does not do: it does not read sidecar subagent transcripts or fork relatives
 (intent_aligner.corpus does that for a curated corpus), and it does not retry a failed
@@ -44,7 +45,8 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -74,7 +76,8 @@ def state_root(env: Mapping[str, str]) -> Path:
     """Where per-session results go: INTENT_ALIGNER_STATE, else ~/.claude/state/intent-aligner."""
     configured = option("INTENT_ALIGNER_STATE", env)
     if configured:
-        return Path(configured).expanduser()
+        # Absolute, because run/run.sh is started with another working directory.
+        return Path(configured).expanduser().absolute()
     return claude.CLAUDE_PROJECTS.parent / "state" / "intent-aligner"
 
 
@@ -89,14 +92,55 @@ def handle(payload: Mapping[str, Any], env: Mapping[str, str]) -> dict[str, Any]
     session = payload.get("session_id")
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         raise ValueError(f"session id {session!r} is not a safe directory name")
-    transcript = Path(str(payload["transcript_path"])).expanduser()
     directory = state_root(env) / session
     directory.mkdir(parents=True, exist_ok=True)
-    status = refresh(session, transcript, directory, str(payload["hook_event_name"]))
-    if payload["hook_event_name"] == "SessionEnd" and status["ok"]:
-        status["graph_build"] = start_graph_build(directory, session, env)
-        _write_status(directory, status)
+    event = str(payload["hook_event_name"])
+    path = payload.get("transcript_path")
+    if not isinstance(path, str) or not path:
+        # Recorded, so a payload change in a newer Claude Code shows up in status.json.
+        return _finish(
+            directory, session, event, time.monotonic(), error="payload has no transcript_path"
+        )
+    transcript = Path(path).expanduser()
+    # Stop and SubagentStop can fire together for one session. One lock per session, from
+    # the cache check to the last status write, keeps their merged file, units and status
+    # from one run each instead of a mix that status.json would then mark as fresh.
+    with _session_lock(directory):
+        status = refresh(session, transcript, directory, event)
+        if payload["hook_event_name"] == "SessionEnd" and status["ok"]:
+            status["graph_build"] = start_graph_build(directory, session, env)
+            _write_status(directory, status)
     return status
+
+
+@contextmanager
+def _session_lock(directory: Path) -> Iterator[None]:
+    """Hold an exclusive lock on `<directory>/.lock` while the block runs.
+
+    POSIX uses flock and waits; Windows uses msvcrt.locking, which gives up after about
+    ten seconds with OSError, so the hook then records nothing and `main` exits 0. The
+    operating system drops the lock when the process dies, so a killed hook leaves no
+    stale lock behind.
+    """
+    with (directory / ".lock").open("a+b") as handle:
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def refresh(session: str, transcript: Path, directory: Path, event: str) -> dict[str, Any]:
@@ -122,9 +166,7 @@ def refresh(session: str, transcript: Path, directory: Path, event: str) -> dict
     merged = directory / f"claude-{session}.jsonl"
     units_file = directory / "units.jsonl"
     # Both files are written under names private to this process and swapped in, so a
-    # reader never sees half a file. Two overlapping events for one session can still
-    # leave the merged file of one and the units of the other; status.json then holds
-    # the older fingerprint, so the next event cuts again and makes them agree.
+    # reader never sees half a file. `handle` holds the session lock around all of this.
     merged_partial = _partial(merged)
     units_partial = _partial(units_file)
     try:
@@ -197,9 +239,17 @@ def start_graph_build(directory: Path, session: str, env: Mapping[str, str]) -> 
 
 
 def _run_script(directory: Path, session: str, backend: str, model: str) -> str:
-    """The README's compress and extract commands for this session, paths relative to it."""
+    """The README's compress and extract commands for this session, paths relative to it.
+
+    One build runs per session. A SessionEnd that arrives while one runs (a resumed
+    session) rewrites this script with its settings and leaves run/again; the running
+    build, when done, runs the current script once more, so the newer transcript and
+    settings are built instead of skipped. Each pass copies the merged transcript first,
+    because the hook replaces it on every Stop and both steps must read the same bytes.
+    """
     q = shlex.quote
     merged = f"claude-{session}.jsonl"
+    snapshot = f"run/{merged}"  # keeps the "claude-" prefix the cutter reads
     common = f"--backend {q(backend)} --model {q(model)}"
     return (
         "#!/usr/bin/env bash\n"
@@ -207,12 +257,22 @@ def _run_script(directory: Path, session: str, backend: str, model: str) -> str:
         "set -euo pipefail\n"
         f"cd {q(str(directory))}\n"
         "# One build per session at a time; delete run/lock if a killed build left it.\n"
-        'mkdir run/lock 2>/dev/null || { echo "a build is already running"; exit 0; }\n'
+        "touch run/again\n"
+        "if ! mkdir run/lock 2>/dev/null; then\n"
+        '  echo "a build is already running; it will run again for the newer transcript"\n'
+        "  exit 0\n"
+        "fi\n"
         "trap 'rmdir run/lock' EXIT\n"
+        "rm -f run/again\n"
+        f"cp {q(merged)} {q(snapshot)}\n"
         f"PY={q(sys.executable)}\n"
-        f'"$PY" -m intent_aligner.compress {q(merged)} {common} --out run/digests.jsonl\n'
-        f'"$PY" -m intent_aligner.extract {q(merged)} --digests run/digests.jsonl '
+        f'"$PY" -m intent_aligner.compress {q(snapshot)} {common} --out run/digests.jsonl\n'
+        f'"$PY" -m intent_aligner.extract {q(snapshot)} --digests run/digests.jsonl '
         f"--segments run/segments.jsonl {common} --out run/extract\n"
+        "rmdir run/lock\n"
+        "trap - EXIT\n"
+        "# A SessionEnd during this build asked for another pass with the current script.\n"
+        'if [ -e run/again ]; then exec bash "$0"; fi\n'
     )
 
 
