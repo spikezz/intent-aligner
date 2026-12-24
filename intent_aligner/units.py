@@ -136,7 +136,8 @@ REJECTION_PREFIXES = (
 )
 _IMAGE_SOURCE = "[Image: source: "
 # Records with conversation content are handled explicitly; everything else here
-# is session state. An unlisted type raises so that a new CLI version is noticed.
+# is session state. An unlisted type raises, so a new CLI version is classified
+# before its sessions are cut.
 _STATE_TYPES = frozenset(
     {
         "system",
@@ -151,6 +152,31 @@ _STATE_TYPES = frozenset(
         "file-history-delta",
         "cost-state",
         "continued-in",
+        # Written by newer CLI versions; none carries conversation content.
+        # api-request-blob repeats a request already present as user/assistant records.
+        "derived-from",
+        "custom-title",
+        "bridge-session",
+        "relocated",
+        "tools-used",
+        "api-request",
+        "api-request-blob",
+        "api-request-route",
+        "api-request-shape",
+        # Account, PR, preview-page, artifact and worktree bookkeeping (CLI 2.1.2xx-2.1.3xx).
+        "session-owner",
+        "pr-link",
+        "frame-link",
+        "artifact-autoreact-ledger",
+        "artifact-comment-monitor",
+        "worktree-state",
+        # Partial Bash output and hook runs; the full output arrives as the tool result.
+        "progress",
+        # CLI 2.1.353: call-started repeats the tool_use input before the call runs;
+        # the data-flow records hold event ids and codes only.
+        "call-started",
+        "data-flow-records",
+        "data-flow-incomplete",
     }
 )
 # Meta records with no conversation content: the size note after an image Read
@@ -159,6 +185,56 @@ _SKIPPED_META_PREFIXES = ("[Image: original ", "<local-command-caveat>")
 # Local slash commands (/login, /rate-limit-options) and their output never reach
 # the model.
 _LOCAL_COMMAND_PREFIXES = ("<command-name>", "<local-command-stdout>")
+# Wrappers the CLI and its bridges put around what the user did or said, kept in the
+# message as written: a skill command with its arguments (the skill text follows as a
+# meta record), a shell command typed after "!", the file opened or the lines selected
+# in VS Code, and the chat header the openclaw bridge puts before a relayed message.
+_USER_WRAPPER_PREFIXES = (
+    "<command-message>",
+    "<bash-input>",
+    "<ide_opened_file>",
+    "<ide_selection>",
+    "<bridge_context>",
+)
+# Output of a shell command the user ran after "!"; the model sees it.
+_USER_SHELL_OUTPUT_PREFIX = "<bash-stdout>"
+_LEADING_TAG = re.compile(r"<[\w-]+[\s>]")
+# Context the CLI injects into user text; the user never typed it.
+_SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+
+
+def strip_system_reminders(text: str) -> str:
+    """Remove the <system-reminder> blocks the CLI injects into user text.
+
+    Only the blocks go: the text around them keeps its own line breaks, and the
+    ends are trimmed only when a block was removed.
+
+    Examples:
+        >>> strip_system_reminders("fix it<system-reminder>be brief</system-reminder>")
+        'fix it'
+        >>> strip_system_reminders("<system-reminder>a</system-reminder>\\nhi")
+        'hi'
+        >>> strip_system_reminders("a<system-reminder>x</system-reminder>\\n\\nb")
+        'a\\n\\nb'
+        >>> strip_system_reminders("  typed as is  ")
+        '  typed as is  '
+    """
+    stripped = _SYSTEM_REMINDER.sub("", text)
+    return text if stripped == text else stripped.strip()
+
+
+def holds_only_reminders(text: str) -> bool:
+    """Whether `text` is <system-reminder> blocks and nothing else, so the user typed none of it.
+
+    Examples:
+        >>> holds_only_reminders("<system-reminder>ctx</system-reminder>\\n")
+        True
+        >>> holds_only_reminders("<system-reminder>ctx</system-reminder>hi")
+        False
+        >>> holds_only_reminders("")
+        False
+    """
+    return bool(text) and not strip_system_reminders(text)
 
 
 def render_tool_call(name: str, args: dict[str, Any]) -> str:
@@ -182,13 +258,19 @@ def claude_units(merged: Path) -> Iterator[Item]:
 
     A user message is held back until the next item so that the image source
     records following it can be attached.
-    Raises ValueError on a record shape this cutter does not know.
+    Raises ValueError on a record type or shape this cutter does not know.
     """
     pending: UserMessage | None = None
     for entry in read_jsonl(merged):
         if isinstance(entry, DamagedLine):
             raise ValueError(f"{merged}:{entry.line} is damaged; rebuild the merged corpus.")
         record = entry.data
+        kind = record.get("type")
+        if not isinstance(kind, str):
+            # A record without a string type is damage, not a new CLI version.
+            raise ValueError(
+                f"{merged}:{entry.line} has no record type; rebuild the merged corpus."
+            )
         image_paths = _image_sources(record)
         if image_paths is not None:
             if pending is None:
@@ -239,14 +321,15 @@ def _message_body(content: str | list[dict[str, Any]]) -> str:
     """The typed text of a message; pasted images sit beside it as image blocks.
 
     The text already holds an "[Image #N]" marker per pasted image, and segment
-    offsets count from the start of this text.
+    offsets count from the start of this text. VS Code puts the IDE wrapper and the
+    typed text in separate blocks; they are joined with a line break.
     """
     if isinstance(content, str):
         return content
     texts: list[str] = [block["text"] for block in content if block["type"] == "text"]
-    if len(texts) != 1:
-        raise ValueError(f"Expected one text block in a user message, got {len(texts)}.")
-    return texts[0]
+    if not texts:
+        raise ValueError("Expected a text block in a user message, got none.")
+    return "\n".join(texts)
 
 
 def _image_sources(record: dict[str, Any]) -> list[str] | None:
@@ -264,7 +347,7 @@ def _record_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[I
     if kind in _STATE_TYPES:
         return
     if kind == "attachment":
-        yield from _attachment_items(record)
+        yield from _attachment_items(record, f"{merged}:{line}")
     elif kind == "assistant":
         yield from _assistant_items(record)
     elif kind == "user":
@@ -273,17 +356,20 @@ def _record_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[I
         raise ValueError(f"{merged}:{line} has unknown record type {kind!r}; add it to units.py.")
 
 
-def _attachment_items(record: dict[str, Any]) -> Iterator[Item]:
+def _attachment_items(record: dict[str, Any], where: str) -> Iterator[Item]:
     attachment = record["attachment"]
     if attachment["type"] != "queued_command":
         return
-    text = _text_of(attachment["prompt"])
+    prompt = attachment["prompt"]
+    text = _text_of(prompt)
     origin = (attachment.get("origin") or {}).get("kind")
-    if origin == "human":
-        body = _message_body(attachment["prompt"])
-        yield UserMessage(source=_source(record), body=body, queued=True, images=())
+    # A Telegram message relayed through a channel plugin is the user's own words.
+    if origin in ("human", "channel"):
+        yield from _human_items(record, _message_body(prompt), queued=True)
     elif origin == "task-notification" or text.startswith("<task-notification>"):
         yield _observation(record, "task_notification", text)
+    elif origin is None:
+        yield from _unlabelled_items(record, _message_body(prompt), where, queued=True)
     else:
         yield _observation(record, "system", text)
 
@@ -316,27 +402,74 @@ def _user_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[Ite
     content = record["message"]["content"]
     origin = (record.get("origin") or {}).get("kind")
     if origin == "human":
-        body = _message_body(content)
-        yield UserMessage(source=_source(record), body=body, queued=False, images=())
+        yield from _human_items(record, _message_body(content), queued=False)
         return
     if isinstance(content, list) and any(b["type"] == "tool_result" for b in content):
         for block in content:
             yield _tool_result_item(record, block)
         return
-    text = _text_of(content)
+    raw = _text_of(content)
+    # The record is classified without its reminders. An observation keeps them in its
+    # text; next to anything else they become a system observation of their own, because
+    # a record yields at most one observation (observations are found by uuid).
+    text = strip_system_reminders(raw)
     if record.get("isMeta"):
-        if not text.startswith(_SKIPPED_META_PREFIXES):
+        if origin == "channel":
+            # A Telegram message relayed through a channel plugin is the user's own words.
+            yield from _human_items(record, _message_body(content), queued=False)
+        elif text.startswith(_SKIPPED_META_PREFIXES):
+            yield from _reminder_observation(record, raw)
+        else:
             notification = origin == "task-notification"
-            yield _observation(record, "task_notification" if notification else "system", text)
+            yield _observation(record, "task_notification" if notification else "system", raw)
     elif text in INTERRUPT_MARKERS:
+        yield from _reminder_observation(record, raw)
         yield UserSignal(source=_source(record), signal="interrupt", text=text, tool_use_id=None)
     elif origin == "task-notification":
-        yield _observation(record, "task_notification", text)
-    elif not text.startswith(_LOCAL_COMMAND_PREFIXES):
+        yield _observation(record, "task_notification", raw)
+    elif holds_only_reminders(raw):
+        yield _observation(record, "system", raw)
+    elif origin is None:
+        yield from _unlabelled_items(
+            record, _message_body(content), f"{merged}:{line}", queued=False
+        )
+    else:
         raise ValueError(
             f"{merged}:{line} user record {record['uuid']} (origin {origin!r}) is neither a "
             f"message, a signal nor an observation: {text[:200]!r}"
         )
+
+
+def _unlabelled_items(
+    record: dict[str, Any], raw: str, where: str, *, queued: bool
+) -> Iterator[Item]:
+    """Text without an origin that no record flag explains: the user's, unless wrapped.
+
+    The CLI labels typed text with `origin` only from 2.1.220 on, only in interactive
+    sessions, and not when the text starts with "/" (it is tried as a command first);
+    -p and VS Code sessions never carry it. Text the CLI writes itself is flagged
+    isMeta, isCompactSummary or as a tool result, or is a fixed marker, all handled
+    before this. A leading tag outside the known wrappers raises, because it may be a
+    new harness wrapper rather than typed text.
+    """
+    text = strip_system_reminders(raw)
+    if text.startswith(_LOCAL_COMMAND_PREFIXES):
+        yield from _reminder_observation(record, raw)
+        return
+    if text.startswith(_USER_SHELL_OUTPUT_PREFIX):
+        yield _observation(record, "system", raw)
+        return
+    if record.get("isSidechain"):
+        raise ValueError(
+            f"{where} user record {record['uuid']} is a subagent prompt the main agent "
+            "wrote; cut the main session instead of a subagent transcript."
+        )
+    if _LEADING_TAG.match(text) and not text.startswith(_USER_WRAPPER_PREFIXES):
+        raise ValueError(
+            f"{where} user record {record['uuid']} starts with an unknown tag: "
+            f"{text[:200]!r}; classify the wrapper in units.py."
+        )
+    yield from _human_items(record, raw, queued=queued)
 
 
 def _tool_result_item(record: dict[str, Any], block: dict[str, Any]) -> Item:
@@ -365,6 +498,25 @@ def _observation(
     return Observation(
         source=_source(record), origin=origin, text=text, tool_use_id=None, is_error=False
     )
+
+
+def _reminder_observation(record: dict[str, Any], text: str) -> Iterator[Observation]:
+    """The <system-reminder> blocks of `text`, verbatim, as one system observation."""
+    blocks = _SYSTEM_REMINDER.findall(text)
+    if blocks:
+        yield _observation(record, "system", "\n".join(blocks))
+
+
+def _human_items(record: dict[str, Any], typed: str, *, queued: bool) -> Iterator[Item]:
+    """What the CLI injected into a typed message, then the message the user typed.
+
+    The CLI wrote the reminders, not the user, so they leave the message body but are
+    kept as a system observation.
+    """
+    yield from _reminder_observation(record, typed)
+    if not holds_only_reminders(typed):
+        body = strip_system_reminders(typed)
+        yield UserMessage(source=_source(record), body=body, queued=queued, images=())
 
 
 # Codex keeps two copies of the conversation: `response_item` records are what the
