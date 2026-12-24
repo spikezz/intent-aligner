@@ -185,6 +185,20 @@ _SKIPPED_META_PREFIXES = ("[Image: original ", "<local-command-caveat>")
 # Local slash commands (/login, /rate-limit-options) and their output never reach
 # the model.
 _LOCAL_COMMAND_PREFIXES = ("<command-name>", "<local-command-stdout>")
+# Wrappers the CLI and its bridges put around what the user did or said, kept in the
+# message as written: a skill command with its arguments (the skill text follows as a
+# meta record), a shell command typed after "!", the file opened or the lines selected
+# in VS Code, and the chat header the openclaw bridge puts before a relayed message.
+_USER_WRAPPER_PREFIXES = (
+    "<command-message>",
+    "<bash-input>",
+    "<ide_opened_file>",
+    "<ide_selection>",
+    "<bridge_context>",
+)
+# Output of a shell command the user ran after "!"; the model sees it.
+_USER_SHELL_OUTPUT_PREFIX = "<bash-stdout>"
+_LEADING_TAG = re.compile(r"<[\w-]+[\s>]")
 # Context the CLI injects into user text; the user never typed it.
 _SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
 
@@ -307,14 +321,15 @@ def _message_body(content: str | list[dict[str, Any]]) -> str:
     """The typed text of a message; pasted images sit beside it as image blocks.
 
     The text already holds an "[Image #N]" marker per pasted image, and segment
-    offsets count from the start of this text.
+    offsets count from the start of this text. VS Code puts the IDE wrapper and the
+    typed text in separate blocks; they are joined with a line break.
     """
     if isinstance(content, str):
         return content
     texts: list[str] = [block["text"] for block in content if block["type"] == "text"]
-    if len(texts) != 1:
-        raise ValueError(f"Expected one text block in a user message, got {len(texts)}.")
-    return texts[0]
+    if not texts:
+        raise ValueError("Expected a text block in a user message, got none.")
+    return "\n".join(texts)
 
 
 def _image_sources(record: dict[str, Any]) -> list[str] | None:
@@ -332,7 +347,7 @@ def _record_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[I
     if kind in _STATE_TYPES:
         return
     if kind == "attachment":
-        yield from _attachment_items(record)
+        yield from _attachment_items(record, f"{merged}:{line}")
     elif kind == "assistant":
         yield from _assistant_items(record)
     elif kind == "user":
@@ -341,16 +356,20 @@ def _record_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[I
         raise ValueError(f"{merged}:{line} has unknown record type {kind!r}; add it to units.py.")
 
 
-def _attachment_items(record: dict[str, Any]) -> Iterator[Item]:
+def _attachment_items(record: dict[str, Any], where: str) -> Iterator[Item]:
     attachment = record["attachment"]
     if attachment["type"] != "queued_command":
         return
-    text = _text_of(attachment["prompt"])
+    prompt = attachment["prompt"]
+    text = _text_of(prompt)
     origin = (attachment.get("origin") or {}).get("kind")
-    if origin == "human":
-        yield from _human_items(record, _message_body(attachment["prompt"]), queued=True)
+    # A Telegram message relayed through a channel plugin is the user's own words.
+    if origin in ("human", "channel"):
+        yield from _human_items(record, _message_body(prompt), queued=True)
     elif origin == "task-notification" or text.startswith("<task-notification>"):
         yield _observation(record, "task_notification", text)
+    elif origin is None:
+        yield from _unlabelled_items(record, _message_body(prompt), where, queued=True)
     else:
         yield _observation(record, "system", text)
 
@@ -395,7 +414,10 @@ def _user_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[Ite
     # a record yields at most one observation (observations are found by uuid).
     text = strip_system_reminders(raw)
     if record.get("isMeta"):
-        if text.startswith(_SKIPPED_META_PREFIXES):
+        if origin == "channel":
+            # A Telegram message relayed through a channel plugin is the user's own words.
+            yield from _human_items(record, _message_body(content), queued=False)
+        elif text.startswith(_SKIPPED_META_PREFIXES):
             yield from _reminder_observation(record, raw)
         else:
             notification = origin == "task-notification"
@@ -407,13 +429,47 @@ def _user_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[Ite
         yield _observation(record, "task_notification", raw)
     elif holds_only_reminders(raw):
         yield _observation(record, "system", raw)
-    elif text.startswith(_LOCAL_COMMAND_PREFIXES):
-        yield from _reminder_observation(record, raw)
+    elif origin is None:
+        yield from _unlabelled_items(
+            record, _message_body(content), f"{merged}:{line}", queued=False
+        )
     else:
         raise ValueError(
             f"{merged}:{line} user record {record['uuid']} (origin {origin!r}) is neither a "
             f"message, a signal nor an observation: {text[:200]!r}"
         )
+
+
+def _unlabelled_items(
+    record: dict[str, Any], raw: str, where: str, *, queued: bool
+) -> Iterator[Item]:
+    """Text without an origin that no record flag explains: the user's, unless wrapped.
+
+    The CLI labels typed text with `origin` only from 2.1.220 on, only in interactive
+    sessions, and not when the text starts with "/" (it is tried as a command first);
+    -p and VS Code sessions never carry it. Text the CLI writes itself is flagged
+    isMeta, isCompactSummary or as a tool result, or is a fixed marker, all handled
+    before this. A leading tag outside the known wrappers raises, because it may be a
+    new harness wrapper rather than typed text.
+    """
+    text = strip_system_reminders(raw)
+    if text.startswith(_LOCAL_COMMAND_PREFIXES):
+        yield from _reminder_observation(record, raw)
+        return
+    if text.startswith(_USER_SHELL_OUTPUT_PREFIX):
+        yield _observation(record, "system", raw)
+        return
+    if record.get("isSidechain"):
+        raise ValueError(
+            f"{where} user record {record['uuid']} is a subagent prompt the main agent "
+            "wrote; cut the main session instead of a subagent transcript."
+        )
+    if _LEADING_TAG.match(text) and not text.startswith(_USER_WRAPPER_PREFIXES):
+        raise ValueError(
+            f"{where} user record {record['uuid']} starts with an unknown tag: "
+            f"{text[:200]!r}; classify the wrapper in units.py."
+        )
+    yield from _human_items(record, raw, queued=queued)
 
 
 def _tool_result_item(record: dict[str, Any], block: dict[str, Any]) -> Item:

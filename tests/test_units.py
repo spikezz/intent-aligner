@@ -171,6 +171,117 @@ def test_image_source_without_a_message_raises(tmp_path: Path) -> None:
         list(claude_units(_write(tmp_path, orphan)))
 
 
+def _queued(prompt: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "type": "attachment",
+        "uuid": "a1",
+        "sessionId": "s",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "attachment": {"type": "queued_command", "prompt": prompt, **extra},
+    }
+
+
+# Shapes seen in local sessions from CLI 2.0-2.1.358: -p and VS Code prompts, typed
+# text starting with "/", and the wrappers around a user's action.
+@pytest.mark.parametrize(
+    ("content", "body"),
+    [
+        ("hey", "hey"),
+        ("/notes.md\nread this", "/notes.md\nread this"),
+        (
+            "<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>"
+            "\n<command-args>the plan</command-args>",
+            "<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>"
+            "\n<command-args>the plan</command-args>",
+        ),
+        ("<bash-input>git status</bash-input>", "<bash-input>git status</bash-input>"),
+        (
+            [
+                {"type": "text", "text": "<ide_opened_file>a.py</ide_opened_file>"},
+                {"type": "text", "text": "fix it"},
+            ],
+            "<ide_opened_file>a.py</ide_opened_file>\nfix it",
+        ),
+        (
+            "<bridge_context>\nchat_type: p2p\n</bridge_context>\n\nleona?",
+            "<bridge_context>\nchat_type: p2p\n</bridge_context>\n\nleona?",
+        ),
+    ],
+)
+def test_unlabelled_text_is_the_users(
+    tmp_path: Path, content: str | list[dict[str, Any]], body: str
+) -> None:
+    (item,) = claude_units(_write(tmp_path, _claude_user("u1", content)))
+
+    assert isinstance(item, UserMessage), item
+    assert (item.body, item.queued) == (body, False), item
+
+
+def test_unlabelled_shell_output_is_a_system_observation(tmp_path: Path) -> None:
+    text = "<bash-stdout>On branch main</bash-stdout><bash-stderr></bash-stderr>"
+
+    (item,) = claude_units(_write(tmp_path, _claude_user("u1", text)))
+
+    assert isinstance(item, Observation), item
+    assert (item.origin, item.text) == ("system", text), item
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        _claude_user("u1", "<command-name>/login</command-name>"),
+        _claude_user("u1", "Continue from where you left off.", isMeta=True),
+        _claude_user("u1", "summary", isCompactSummary=True),
+    ],
+)
+def test_unlabelled_cli_text_is_not_a_message(tmp_path: Path, record: dict[str, Any]) -> None:
+    items = list(claude_units(_write(tmp_path, record)))
+
+    assert not any(isinstance(i, UserMessage) for i in items), items
+
+
+def test_an_unknown_leading_tag_raises(tmp_path: Path) -> None:
+    record = _claude_user("u1", "<brand-new-wrapper>x</brand-new-wrapper>")
+
+    with pytest.raises(ValueError, match="unknown tag"):
+        list(claude_units(_write(tmp_path, record)))
+
+
+def test_a_subagent_prompt_raises(tmp_path: Path) -> None:
+    record = _claude_user("u1", "Warmup", isSidechain=True)
+
+    with pytest.raises(ValueError, match="subagent prompt"):
+        list(claude_units(_write(tmp_path, record)))
+
+
+def test_a_telegram_message_is_the_users(tmp_path: Path) -> None:
+    text = '<channel source="plugin:telegram:telegram">hi</channel>'
+    channel = {"kind": "channel", "server": "plugin:telegram:telegram"}
+    path = _write(
+        tmp_path,
+        _claude_user("u1", text, isMeta=True, origin=channel),
+        _queued(text, isMeta=True, origin=channel),
+    )
+
+    first, second = claude_units(path)
+
+    assert isinstance(first, UserMessage) and isinstance(second, UserMessage), (first, second)
+    assert (first.body, first.queued, second.queued) == (text, False, True), (first, second)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "kind"),
+    [
+        ("change the plan", UserMessage),
+        ("<task-notification>done</task-notification>", Observation),
+    ],
+)
+def test_an_unlabelled_queued_message(tmp_path: Path, prompt: str, kind: type) -> None:
+    (item,) = claude_units(_write(tmp_path, _queued(prompt, commandMode="prompt")))
+
+    assert isinstance(item, kind), item
+
+
 @pytest.fixture(scope="module", params=MERGED, ids=lambda p: p.name)
 def cut(request: pytest.FixtureRequest) -> tuple[list[dict[str, Any]], list[units.Item]]:
     path: Path = request.param
@@ -184,13 +295,18 @@ def test_every_human_message_and_tool_block_appears_once(
     cut: tuple[list[dict[str, Any]], list[units.Item]],
 ) -> None:
     records, items = cut
-    human = sum((r.get("origin") or {}).get("kind") == "human" for r in records)
-    queued = sum(
-        r["type"] == "attachment"
-        and r["attachment"]["type"] == "queued_command"
-        and (r["attachment"].get("origin") or {}).get("kind") == "human"
+    # Only labelled messages can be counted from the records: unlabelled text is the
+    # user's or not by the cutter's own rules.
+    labelled = {
+        r["uuid"]
         for r in records
-    )
+        if (r.get("origin") or {}).get("kind") == "human"
+        or (
+            r["type"] == "attachment"
+            and r["attachment"]["type"] == "queued_command"
+            and (r["attachment"].get("origin") or {}).get("kind") == "human"
+        )
+    }
     blocks = Counter(
         b["type"]
         for r in records
@@ -201,8 +317,9 @@ def test_every_human_message_and_tool_block_appears_once(
     rejections = sum(isinstance(x, UserSignal) and x.signal == "rejection" for x in items)
     results = sum(isinstance(x, Observation) and x.origin == "tool_result" for x in items)
 
-    messages = [x for x in items if isinstance(x, UserMessage)]
-    assert (len(messages), sum(x.queued for x in messages)) == (human + queued, queued), kinds
+    sources = Counter(x.source.uuid for x in items if isinstance(x, UserMessage))
+    assert labelled <= sources.keys(), (labelled - sources.keys(), kinds)
+    assert max(sources.values(), default=1) == 1, sources.most_common(3)
     assert kinds["ToolCall"] == blocks["tool_use"], (kinds, blocks)
     assert rejections + results == blocks["tool_result"], (rejections, results, blocks)
 

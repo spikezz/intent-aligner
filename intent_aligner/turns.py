@@ -15,11 +15,13 @@ from intent_aligner.units import holds_only_reminders
 
 
 def human_prompts(merged: Path) -> Iterator[dict[str, Any]]:
-    """Yield the records the user typed or queued, in conversation order.
+    """Yield the user records labelled origin.kind == "human", in conversation order.
 
-    Claude Code tags them origin.kind == "human"; tool results, task notifications
-    and injected meta messages are also type "user" but carry another origin or none.
-    Records holding only <system-reminder> blocks are skipped, as claude_units does.
+    Tool results, task notifications and injected meta messages are also type "user"
+    but carry another origin or none. Sessions written before CLI 2.1.220, by -p or
+    by VS Code label nothing, so they yield nothing here, although claude_units reads
+    their typed text as messages. Records holding only <system-reminder> blocks are
+    skipped, as claude_units does.
     """
     with merged.open(encoding="utf-8") as f:
         for line in f:
