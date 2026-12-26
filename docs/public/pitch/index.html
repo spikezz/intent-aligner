@@ -1,0 +1,1072 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Intent Aligner Pitch</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Noto+Serif+SC:wght@300;400;500&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg: #0f0f0d; --ink: #efe9dd; --muted: #8f897d; --faint: #4a4741;
+  --hair: rgba(239, 233, 221, 0.13); --accent: #e8542f;
+  --serif: "Instrument Serif", "Noto Serif CJK SC", "Noto Serif SC", serif;
+  --cjk: "Noto Serif SC", "Noto Serif CJK SC", "Instrument Serif", serif;
+  --mono: "IBM Plex Mono", "DejaVu Sans Mono", monospace;
+}
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; background: var(--bg); overflow: hidden; }
+body { color: var(--ink); font-family: var(--cjk); -webkit-font-smoothing: antialiased; }
+
+/* Every slide is drawn on one fixed 1920×1080 stage scaled to the window, so it looks the same on any projector. */
+#stage { position: absolute; left: 50%; top: 50%; width: 1920px; height: 1080px; transform-origin: 0 0; }
+.grain { position: absolute; inset: 0; pointer-events: none; opacity: 0.07; mix-blend-mode: overlay; z-index: 5;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"); }
+
+.slide { position: absolute; inset: 0; opacity: 0; visibility: hidden; transition: opacity 0.6s ease, visibility 0s linear 0.6s; }
+.slide.active { opacity: 1; visibility: visible; transition: opacity 0.6s ease; }
+.slide::before { content: ""; position: absolute; inset: 0; pointer-events: none; }
+
+.top { display: flex; justify-content: space-between; align-items: baseline;
+  font: 500 15px/1 var(--mono); letter-spacing: 0.32em; text-transform: uppercase; color: var(--muted); }
+.top .mark { display: flex; gap: 14px; align-items: center; }
+.top .mark i { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); display: inline-block; }
+.kicker { font: 400 17px/1 var(--mono); letter-spacing: 0.28em; color: var(--muted); text-transform: uppercase; }
+.kicker span { color: var(--faint); margin: 0 14px; }
+h1 em { font-style: italic; }
+kbd { font: inherit; color: var(--muted); border: 1px solid var(--faint); border-radius: 3px; padding: 2px 6px; margin: 0 3px; }
+
+/* A statement that takes over the slide on a later step. */
+.scene { position: absolute; left: 120px; right: 120px; pointer-events: none; }
+.scene > * { opacity: 0; transform: translateY(22px); transition: opacity 0.9s ease, transform 1.1s cubic-bezier(.2,.7,.1,1); }
+.scene.on > * { opacity: 1; transform: none; }
+.big .hot { color: var(--accent); }
+
+/* Entrance animations replay each time a slide becomes the current one. */
+.rise { opacity: 0; transform: translateY(16px); }
+.slide.active .rise { animation: rise 1.1s cubic-bezier(.2,.7,.1,1) forwards; }
+@keyframes rise { to { opacity: 1; transform: none; } }
+@keyframes draw { to { stroke-dashoffset: 0; } }
+@keyframes pop { to { opacity: 1; } }
+@keyframes halo { 0% { opacity: 0.7; transform: scale(1); } 100% { opacity: 0; transform: scale(3.2); } }
+
+.deckfoot { position: absolute; right: 120px; bottom: 26px; z-index: 6; display: flex; gap: 26px; align-items: baseline;
+  font: 400 13px/1 var(--mono); letter-spacing: 0.22em; color: var(--faint); text-transform: uppercase; }
+.deckfoot .count { color: var(--muted); }
+
+/* ---------- Slide 1: the vote ---------- */
+#s1 { padding: 88px 120px 80px; display: grid; grid-template-rows: auto 1fr auto auto; }
+#s1::before { background: radial-gradient(1200px 700px at 18% 22%, rgba(239, 233, 221, 0.045), transparent 70%); }
+#s1 .question { align-self: center; padding-top: 36px; }
+#s1 .kicker { margin-bottom: 34px; }
+#s1 h1 { font: 400 136px/0.98 var(--serif); letter-spacing: -0.02em; }
+#s1 h1 .q { color: var(--accent); font-style: italic; }
+#s1 .zh { margin-top: 26px; font: 300 40px/1.3 var(--cjk); letter-spacing: 0.08em; color: var(--muted); }
+#s1 .choices { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--hair); margin-top: 20px; }
+#s1 .choice { position: relative; padding: 40px 64px 40px 0; cursor: pointer; display: grid; grid-template-columns: 128px 1fr; column-gap: 28px; }
+#s1 .choice + .choice { padding-left: 64px; padding-right: 0; border-left: 1px solid var(--hair); }
+#s1 .choice::before { content: ""; position: absolute; top: -1px; left: 0; right: 0; height: 2px;
+  background: var(--accent); transform: scaleX(0); transform-origin: left; transition: transform 0.6s cubic-bezier(.2,.7,.1,1); }
+#s1 .letter { font: italic 400 120px/0.8 var(--serif); color: transparent; -webkit-text-stroke: 1px var(--muted);
+  transition: color 0.4s ease, -webkit-text-stroke-color 0.4s ease; padding-top: 8px; }
+#s1 .title { font: 400 50px/1.1 var(--serif); letter-spacing: -0.005em; }
+#s1 .title em { font-style: italic; }
+#s1 .title-zh { font: 500 26px/1.4 var(--cjk); letter-spacing: 0.12em; margin-top: 14px; }
+#s1 .desc { font: 300 22px/1.75 var(--cjk); color: var(--muted); margin-top: 14px; max-width: 34em; }
+#s1 svg.path { grid-column: 1 / -1; margin-top: 26px; width: 100%; height: 76px; overflow: visible; }
+#s1 .choice:hover .letter { -webkit-text-stroke-color: var(--ink); }
+#s1 .choice.picked::before { transform: scaleX(1); }
+#s1 .choice.picked .letter { color: var(--accent); -webkit-text-stroke-color: var(--accent); }
+/* The cards keep their entrance animation's opacity, so the unpicked one dims through its contents. */
+#s1 .choice > * { transition: opacity 0.5s ease; }
+#s1 .choices.decided .choice:not(.picked) > * { opacity: 0.3; }
+#s1 .foot { display: flex; justify-content: space-between; align-items: baseline; margin-top: 34px; padding-right: 220px;
+  font: 400 15px/1 var(--mono); letter-spacing: 0.22em; color: var(--faint); text-transform: uppercase; }
+#s1 .foot b { font-weight: 500; color: var(--muted); }
+
+/* Both roads end at the same point, so the two answers differ only in whether the way there is kept. */
+#s1 .rail { stroke: var(--faint); stroke-width: 1; stroke-dasharray: 2 7; fill: none; }
+#s1 .road { stroke: var(--ink); stroke-width: 1.4; fill: none; stroke-dasharray: 1400; stroke-dashoffset: 1400; }
+#s1.active .road { animation: draw 2.4s 1.5s cubic-bezier(.45,.05,.2,1) forwards; }
+#s1 .start { fill: var(--bg); stroke: var(--muted); stroke-width: 1.2; }
+#s1 .goal { fill: var(--ink); }
+#s1 .step { fill: var(--bg); stroke: var(--ink); stroke-width: 1.2; opacity: 0; }
+#s1.active .step { animation: pop 0.5s ease forwards; }
+#s1 .tag { font: 400 13px/1 var(--mono); letter-spacing: 0.22em; fill: var(--faint); text-transform: uppercase; }
+#s1 .picked .goal { fill: var(--accent); }
+#s1 .picked .road, #s1 .picked .step { stroke: var(--accent); }
+#s1 .halo { fill: none; stroke: var(--ink); stroke-width: 1; opacity: 0; transform-box: fill-box; transform-origin: center; }
+#s1.active .choice .halo { animation: halo 2.2s 1.2s ease-out 2; }
+
+#s1 .question, #s1 .choices { transition: opacity 0.7s ease, transform 0.9s cubic-bezier(.2,.7,.1,1), filter 0.7s ease; }
+#s1:not([data-step="0"]) .question, #s1:not([data-step="0"]) .choices { opacity: 0; transform: translateY(-24px); filter: blur(6px); pointer-events: none; }
+#s1 .scene { top: 190px; }
+#s1 .scene.on > :nth-child(2) { transition-delay: 0.45s; }
+#s1 .scene.on > :nth-child(3) { transition-delay: 1.2s; }
+#s1 .scene.on > :nth-child(4) { transition-delay: 2.1s; }
+#s1 .scene.on > :nth-child(5) { transition-delay: 3.2s; }
+#s1 .scene .kicker { margin-bottom: 40px; }
+#s1 .lead { font: 300 42px/1.4 var(--cjk); letter-spacing: 0.1em; color: var(--muted); }
+#s1 .big { font: 400 92px/1.2 var(--cjk); letter-spacing: 0.04em; margin-top: 12px; }
+#s1 .why { font: 400 72px/1.2 var(--cjk); letter-spacing: 0.04em; color: var(--accent); margin-top: 14px; }
+#s1 .why em { font: italic 400 54px/1 var(--serif); letter-spacing: 0; color: var(--muted); margin-left: 28px; }
+#s1 .other { margin-top: 56px; padding-top: 44px; border-top: 1px solid var(--hair); width: 1560px; }
+#s1 .other .big { font-size: 68px; }
+#s1 .scene svg.path { margin-top: 40px; height: 76px; width: 760px; display: block; }
+#s1 .scene .goal { fill: var(--accent); }
+#s1 .scene.on .halo { animation: halo 2.4s 4.4s ease-out infinite; }
+
+/* ---------- Slide 2: how swarms are organized ---------- */
+#s2 { padding: 64px 120px 80px; }
+#s2::before { background: radial-gradient(1200px 700px at 82% 18%, rgba(239, 233, 221, 0.04), transparent 70%); }
+#s2 .head { margin-top: 40px; display: flex; justify-content: space-between; align-items: flex-end; }
+#s2 .kicker { margin-bottom: 20px; }
+#s2 h1 { font: 400 78px/1 var(--serif); letter-spacing: -0.015em; }
+#s2 .zh { margin-top: 14px; font: 300 28px/1.3 var(--cjk); letter-spacing: 0.08em; color: var(--muted); }
+#s2 .source { font: 400 13px/1.7 var(--mono); letter-spacing: 0.12em; color: var(--faint); text-align: right; text-transform: uppercase; }
+#s2 .grid { position: relative; margin-top: 34px; display: grid; grid-template-columns: repeat(5, 1fr); border-top: 1px solid var(--hair); }
+#s2 .col { padding: 24px 30px 0 30px; border-left: 1px solid var(--hair); display: flex; flex-direction: column; }
+#s2 .col:first-child { padding-left: 0; border-left: 0; }
+#s2 .col:last-child { padding-right: 0; }
+#s2 .num { font: italic 400 36px/1 var(--serif); color: var(--muted); }
+#s2 .name { font: 400 29px/1.1 var(--serif); margin-top: 10px; white-space: nowrap; }
+#s2 .name em { font-style: italic; }
+#s2 .name-zh { font: 500 20px/1.4 var(--cjk); letter-spacing: 0.1em; margin-top: 4px; }
+#s2 svg.dia { width: 100%; height: 168px; margin: 22px 0 20px; overflow: visible; }
+#s2 .row { border-top: 1px solid var(--hair); padding: 10px 0; }
+#s2 .label { font: 400 12px/1 var(--mono); letter-spacing: 0.24em; color: var(--faint); text-transform: uppercase; margin-bottom: 8px; }
+#s2 .val { font: 300 17px/1.5 var(--cjk); color: var(--muted); }
+#s2 .val.ex { font: 400 14px/1.6 var(--mono); letter-spacing: 0.02em; }
+#s2 .row.up .val { font: 400 22px/1.4 var(--cjk); color: var(--ink); transition: color 0.6s ease; }
+#s2 .row.up .label { transition: color 0.6s ease; }
+
+/* The edges that carry work upward turn red from the second step on. */
+#s2 .n { fill: var(--bg); stroke: var(--ink); stroke-width: 1.3; }
+#s2 .n.solid { fill: var(--ink); }
+#s2 .n.frozen { fill: var(--faint); stroke: var(--faint); }
+#s2 .ctx { fill: none; stroke: var(--faint); stroke-width: 1; stroke-dasharray: 3 4; }
+#s2 .e { stroke: var(--muted); stroke-width: 1.1; fill: none; }
+#s2 .e.peer { stroke: var(--faint); stroke-dasharray: 2 4; }
+#s2 .u { stroke: var(--muted); stroke-width: 1.4; fill: none; transition: stroke 0.6s ease; }
+#s2 .uh { fill: var(--muted); transition: fill 0.6s ease; }
+#s2 .t { font: 400 11px/1 var(--mono); letter-spacing: 0.14em; fill: var(--faint); text-transform: uppercase; }
+#s2 .t.up { transition: fill 0.6s ease; }
+#s2 .task { fill: none; stroke: var(--muted); stroke-width: 1; }
+#s2 .task.done { fill: var(--faint); }
+#s2 .code { font: 400 13px/1 var(--mono); fill: var(--muted); }
+#s2:not([data-step="0"]) .u { stroke: var(--accent); }
+#s2:not([data-step="0"]) .uh, #s2:not([data-step="0"]) .t.up { fill: var(--accent); }
+#s2[data-step="1"] .row.up .val, #s2[data-step="1"] .row.up .label { color: var(--accent); }
+
+#s2 .verdict { position: absolute; left: 120px; right: 120px; bottom: 60px; display: flex; align-items: baseline; gap: 28px;
+  opacity: 0; transform: translateY(12px); transition: opacity 0.8s ease 0.5s, transform 0.9s cubic-bezier(.2,.7,.1,1) 0.5s; }
+#s2 .verdict b { font: italic 400 30px/1 var(--serif); color: var(--accent); }
+#s2 .verdict span { font: 400 26px/1.4 var(--cjk); letter-spacing: 0.06em; }
+#s2[data-step="1"] .verdict { opacity: 1; transform: none; }
+#s2 .head, #s2 .grid { transition: opacity 0.7s ease, filter 0.7s ease; }
+#s2[data-step="2"] .head, #s2[data-step="2"] .grid { opacity: 0.08; filter: blur(5px); }
+#s2[data-step="3"] .head, #s2[data-step="3"] .grid { opacity: 0.02; filter: blur(6px); }
+#s2[data-step="2"] .verdict, #s2[data-step="3"] .verdict { opacity: 0; transition-delay: 0s; }
+#s2 .scene { top: 250px; }
+#s2 .scene.on > :nth-child(2) { transition-delay: 0.4s; }
+#s2 .scene.on > :nth-child(3) { transition-delay: 1.4s; }
+#s2 .scene.on > :nth-child(4) { transition-delay: 2.4s; }
+#s2 .scene .kicker { margin-bottom: 48px; }
+#s2 .cost { top: 200px; }
+#s2 .cost .big { font-size: 96px; }
+#s2 .cost .rows { margin-top: 44px; width: 1560px; border-top: 1px solid var(--hair); }
+#s2 .cost .crow { display: grid; grid-template-columns: 640px 1fr; column-gap: 48px; padding: 26px 0; border-bottom: 1px solid var(--hair); align-items: baseline; }
+#s2 .cost .crow b { font: 500 32px/1.45 var(--cjk); letter-spacing: 0.03em; }
+#s2 .cost .crow span { font: 300 23px/1.65 var(--cjk); color: var(--muted); }
+#s2 .cost .then { margin-top: 44px; font: 400 34px/1.4 var(--cjk); letter-spacing: 0.04em; color: var(--accent); }
+#s2 .scene.on > :nth-child(5) { transition-delay: 3.4s; }
+#s2 .big { font: 400 76px/1.35 var(--cjk); letter-spacing: 0.03em; }
+#s2 .sub { margin-top: 44px; font: 300 34px/1.6 var(--cjk); letter-spacing: 0.05em; color: var(--muted); }
+#s2 .sub .ink { color: var(--ink); }
+#s2 .quote { margin-top: 48px; padding-left: 26px; border-left: 2px solid var(--accent); }
+#s2 .quote q { font: italic 400 40px/1.25 var(--serif); quotes: "“" "”"; }
+#s2 .quote div { margin-top: 12px; font: 400 13px/1 var(--mono); letter-spacing: 0.2em; color: var(--faint); text-transform: uppercase; }
+
+/* ---------- Bridge slide: from the dilemma to the solution ---------- */
+#sq { padding: 64px 120px 80px; }
+#sq::before { background: radial-gradient(1200px 700px at 20% 40%, rgba(239, 233, 221, 0.045), transparent 70%); }
+#sq .ask { position: absolute; left: 120px; top: 300px; transform-origin: 0 0; transition: transform 1s cubic-bezier(.2,.7,.1,1), opacity 0.7s ease, filter 0.7s ease; }
+#sq .ask .kicker { margin-bottom: 44px; }
+#sq .ask .q { font: 400 150px/1.1 var(--cjk); letter-spacing: 0.04em; }
+#sq .ask .q .hot { color: var(--accent); }
+#sq .ask .en { margin-top: 28px; font: italic 400 64px/1 var(--serif); color: var(--muted); transition: opacity 0.6s ease; }
+#sq:not([data-step="0"]) .ask { transform: translateY(-140px) scale(0.5); }
+#sq:not([data-step="0"]) .ask .en { opacity: 0; }
+
+#sq .needs { position: absolute; left: 120px; right: 120px; top: 400px; pointer-events: none; }
+#sq .needs-head, #sq .row { display: grid; grid-template-columns: 1fr 80px 1.35fr; align-items: baseline; }
+#sq .needs-head { font: 400 15px/1 var(--mono); letter-spacing: 0.24em; color: var(--faint); padding-bottom: 18px; border-bottom: 1px solid var(--hair); }
+#sq .row { padding: 34px 0; border-bottom: 1px solid var(--hair); }
+#sq .prob { font: 300 30px/1.5 var(--cjk); color: var(--muted); }
+#sq .arr { font: 400 26px/1 var(--mono); color: var(--accent); text-align: center; }
+#sq .need b { display: block; font: 500 40px/1.2 var(--cjk); letter-spacing: 0.06em; font-weight: 500; }
+#sq .need span { display: block; margin-top: 12px; font: 300 23px/1.6 var(--cjk); color: var(--muted); }
+#sq .needs-head, #sq .row { opacity: 0; transform: translateY(18px); transition: opacity 0.8s ease, transform 1s cubic-bezier(.2,.7,.1,1), filter 0.7s ease; }
+#sq[data-step="1"] .needs-head, #sq[data-step="1"] .row { opacity: 1; transform: none; }
+#sq[data-step="1"] .needs-head { transition-delay: 0.4s; }
+#sq[data-step="1"] .row { transition-delay: calc(0.7s + var(--i) * 0.55s); }
+#sq[data-step="2"] .ask, #sq[data-step="2"] .needs-head, #sq[data-step="2"] .row { opacity: 0.05; filter: blur(5px); }
+#sq[data-step="2"] .needs-head, #sq[data-step="2"] .row { transform: none; }
+
+#sq .scene { top: 250px; }
+#sq .scene.on > :nth-child(2) { transition-delay: 0.4s; }
+#sq .scene.on > :nth-child(3) { transition-delay: 1.2s; }
+#sq .scene.on > :nth-child(4) { transition-delay: 2.2s; }
+#sq .scene .kicker { margin-bottom: 52px; }
+#sq .big { font: 400 120px/1.15 var(--cjk); letter-spacing: 0.03em; }
+#sq .big .name { font: italic 400 150px/1 var(--serif); letter-spacing: -0.01em; margin-left: 12px; }
+#sq .sub .ink { color: var(--ink); }
+#sq .sub { margin-top: 48px; font: 300 36px/1.65 var(--cjk); letter-spacing: 0.04em; color: var(--muted); }
+#sq .next { margin-top: 64px; font: 400 52px/1 var(--serif); color: var(--muted); }
+#sq .next em { font-style: italic; color: var(--ink); }
+#sq .next span { font-family: var(--mono); font-size: 34px; color: var(--accent); margin-left: 18px; }
+
+/* ---------- Slide 3: the shadow pipeline ---------- */
+#s3 { padding: 64px 120px 80px; }
+#s3::before { background: radial-gradient(1100px 600px at 30% 60%, rgba(239, 233, 221, 0.04), transparent 70%); }
+#s3 .head { margin-top: 40px; }
+#s3 .kicker { margin-bottom: 20px; }
+#s3 h1 { font: 400 78px/1 var(--serif); letter-spacing: -0.015em; }
+#s3 .zh { margin-top: 14px; font: 300 28px/1.3 var(--cjk); letter-spacing: 0.08em; color: var(--muted); }
+#s3 svg.flow { display: block; width: 100%; height: 390px; margin-top: 46px; overflow: visible; }
+#s3 .lane { font: 400 13px/1 var(--mono); letter-spacing: 0.24em; fill: var(--muted); text-transform: uppercase; }
+#s3 .lane.zh { font: 400 17px/1 var(--cjk); letter-spacing: 0.08em; fill: var(--faint); text-transform: none; }
+#s3 .tag { font: 400 12px/1 var(--mono); letter-spacing: 0.18em; fill: var(--faint); text-transform: uppercase; }
+#s3 .tag.key { font: 400 15px/1 var(--cjk); letter-spacing: 0.06em; text-transform: none; }
+#s3 .axis { stroke: var(--muted); stroke-width: 1.3; fill: none; stroke-dasharray: 1; stroke-dashoffset: 1; }
+#s3 .axis.sub { stroke: var(--faint); }
+#s3 .axis.shadow { stroke: var(--accent); stroke-width: 1.2; }
+#s3 .band { stroke: var(--hair); stroke-width: 22; }
+#s3 .ev { fill: var(--bg); stroke: var(--ink); stroke-width: 1.4; }
+#s3 .drop { stroke: var(--faint); stroke-width: 1; stroke-dasharray: 2 4; }
+#s3 .rec { fill: var(--muted); }
+#s3 .read { stroke: var(--accent); stroke-width: 1; opacity: 0.55; }
+#s3 .read.sub { stroke-dasharray: 3 4; }
+#s3 .out { fill: var(--accent); }
+#s3 .out.sub { fill: var(--bg); stroke: var(--accent); stroke-width: 1.2; stroke-dasharray: 3 2; }
+#s3 .lag { fill: none; stroke: var(--muted); stroke-width: 1; }
+#s3 .lagt { fill: var(--muted); }
+#s3 .ev, #s3 .drop, #s3 .rec, #s3 .read, #s3 .out:not(.key), #s3 .lag, #s3 .lagt { opacity: 0; }
+#s3.active .ev, #s3.active .drop, #s3.active .rec, #s3.active .out:not(.key), #s3.active .lag, #s3.active .lagt { animation: pop 0.5s var(--d) ease forwards; }
+#s3.active .read { animation: popread 0.5s var(--d) ease forwards; }
+#s3.active .draw { animation: draw 2.6s var(--d) cubic-bezier(.45,.05,.2,1) forwards; }
+@keyframes popread { to { opacity: 0.55; } }
+
+#s3 .lower { position: relative; margin-top: 34px; border-top: 1px solid var(--hair); }
+#s3 .modes, #s3 .notes { display: grid; transition: opacity 0.7s ease, transform 0.9s cubic-bezier(.2,.7,.1,1), filter 0.7s ease; }
+#s3 .modes { grid-template-columns: 1fr 1fr; }
+#s3 .notes { grid-template-columns: repeat(3, 1fr); position: absolute; inset: 0; opacity: 0; transform: translateY(16px); pointer-events: none; }
+#s3 .mode, #s3 .note { padding: 26px 56px 0 0; }
+#s3 .mode + .mode, #s3 .note + .note { padding-left: 56px; border-left: 1px solid var(--hair); }
+#s3 .label { font: 400 15px/1 var(--mono); letter-spacing: 0.26em; color: var(--muted); text-transform: uppercase; }
+#s3 .label span { color: var(--faint); margin: 0 12px; }
+#s3 .note .label { color: var(--accent); font-family: var(--cjk); letter-spacing: 0.12em; font-size: 22px; }
+#s3 .note .label span { color: var(--faint); }
+#s3 .title { font: 400 44px/1.1 var(--serif); margin-top: 16px; }
+#s3 .title em { font-style: italic; }
+#s3 .desc { font: 300 21px/1.7 var(--cjk); color: var(--muted); margin-top: 14px; }
+#s3 .note .desc { margin-top: 0; font-size: 23px; color: var(--ink); opacity: 0.82; max-width: 36em; }
+#s3[data-step="1"] .modes { opacity: 0; transform: translateY(-12px); filter: blur(5px); }
+#s3[data-step="1"] .notes { opacity: 1; transform: none; transition-delay: 0.2s; }
+
+/* ---------- Slide 4: how an intent is extracted ---------- */
+#s4 { padding: 64px 120px 80px; }
+#s4::before { background: radial-gradient(1100px 600px at 70% 70%, rgba(239, 233, 221, 0.04), transparent 70%); }
+#s4 .head { margin-top: 40px; }
+#s4 .kicker { margin-bottom: 20px; }
+#s4 h1 { font: 400 78px/1 var(--serif); letter-spacing: -0.015em; }
+#s4 .zh { margin-top: 14px; font: 300 28px/1.3 var(--cjk); letter-spacing: 0.08em; color: var(--muted); }
+#s4 .stages { margin-top: 56px; display: grid; grid-template-columns: repeat(4, 1fr); border-top: 1px solid var(--hair); }
+#s4 .stage { position: relative; padding: 22px 40px 0 0; }
+#s4 .stage + .stage { padding-left: 40px; border-left: 1px solid var(--hair); }
+#s4 .stage:not(:last-child)::after { content: "→"; position: absolute; right: -9px; top: 22px; font: 400 18px/1 var(--mono); color: var(--faint); background: var(--bg); padding: 0 1px; }
+#s4 .num { font: italic 400 30px/1 var(--serif); color: var(--muted); }
+#s4 .name { font: 400 30px/1.1 var(--serif); margin-top: 10px; }
+#s4 .name em { font-style: italic; }
+#s4 .name-zh { font: 500 20px/1.4 var(--cjk); letter-spacing: 0.1em; margin-top: 6px; }
+#s4 .name-zh span { font: 400 12px/1 var(--mono); letter-spacing: 0.16em; color: var(--accent); margin-left: 14px; }
+#s4 .desc { font: 300 18px/1.65 var(--cjk); color: var(--muted); margin-top: 10px; }
+#s4 .calls-head { margin-top: 64px; font: 500 20px/1 var(--cjk); letter-spacing: 0.1em; display: flex; justify-content: space-between; align-items: baseline; }
+#s4 .calls-head span { font: italic 400 22px/1 var(--serif); letter-spacing: 0; color: var(--muted); }
+#s4 .calls { margin-top: 18px; display: grid; grid-template-columns: repeat(7, 1fr); gap: 14px; }
+#s4 .call { border-top: 2px solid var(--accent); padding: 16px 4px 0 0; }
+#s4 .letter { font: 400 38px/1 var(--serif); }
+#s4 .letter span { font: 500 17px/1 var(--cjk); letter-spacing: 0.1em; margin-left: 10px; color: var(--ink); }
+#s4 .who { margin-top: 10px; font: 400 12px/1.4 var(--mono); letter-spacing: 0.08em; color: var(--faint); }
+#s4 .q { margin-top: 12px; font: 400 20px/1.6 var(--cjk); color: var(--ink); min-height: 5.6em; }
+#s4 .out { margin-top: 8px; font: 400 13px/1.5 var(--mono); color: var(--accent); }
+
+#s4 .head, #s4 .stages, #s4 .calls-head, #s4 .calls { transition: opacity 0.7s ease, filter 0.7s ease; }
+#s4:not([data-step="0"]) .head, #s4:not([data-step="0"]) .stages, #s4:not([data-step="0"]) .calls-head, #s4:not([data-step="0"]) .calls { opacity: 0.03; filter: blur(6px); }
+#s4 .scene { top: 150px; }
+#s4 .scene.on > :nth-child(2) { transition-delay: 0.3s; }
+#s4 .scene.on > :nth-child(3) { transition-delay: 1.1s; }
+#s4 .scene.on > :nth-child(4) { transition-delay: 1.8s; }
+#s4 .scene .kicker { margin-bottom: 34px; }
+
+#s4 .ex { display: grid; grid-template-columns: 1.25fr 1fr; gap: 64px; }
+#s4 .who-line, #s4 .tl { font: 400 13px/1 var(--mono); letter-spacing: 0.22em; color: var(--muted); text-transform: uppercase; }
+#s4 .who-line span { color: var(--accent); margin-left: 14px; }
+#s4 .msg p { margin-top: 18px; font: 400 23px/1.85 var(--cjk); color: var(--ink); }
+#s4 .seg { padding-bottom: 3px; border-bottom: 2px solid var(--accent); box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+#s4 .seg.s2 { border-bottom-color: rgba(232, 84, 47, 0.45); }
+#s4 .seg b { font: 500 13px/1 var(--mono); color: var(--bg); background: var(--accent); border-radius: 2px; padding: 2px 6px; margin-right: 8px; vertical-align: 3px; }
+#s4 .seg i { font-style: normal; color: var(--faint); }
+#s4 .rule { margin-top: 22px; font: 300 18px/1.7 var(--cjk); color: var(--muted); }
+#s4 .intents { display: flex; flex-direction: column; gap: 18px; padding-top: 30px; }
+#s4 .intent { border-left: 2px solid var(--accent); padding-left: 20px; }
+#s4 .intent .id { font: 500 16px/1 var(--mono); color: var(--accent); }
+#s4 .intent .id span { font: 400 13px/1 var(--cjk); letter-spacing: 0.08em; color: var(--muted); margin-left: 14px; }
+#s4 .intent .txt { margin-top: 8px; font: 400 20px/1.6 var(--cjk); }
+#s4 .tool { margin-top: 40px; padding-top: 24px; border-top: 1px solid var(--hair); display: grid; grid-template-columns: 1.25fr auto 1.2fr auto 1fr auto 0.6fr; gap: 22px; align-items: start; }
+#s4 .tool code { display: block; margin-top: 12px; font: 400 15px/1.6 var(--mono); color: var(--muted); }
+#s4 .tv { margin-top: 12px; font: 400 19px/1.6 var(--cjk); }
+#s4 .tv b { font: 500 17px/1 var(--mono); color: var(--accent); }
+#s4 .tn { margin-top: 6px; font: 300 15px/1.6 var(--cjk); color: var(--muted); }
+#s4 .arrow { font: 400 20px/1 var(--mono); color: var(--faint); padding-top: 34px; }
+
+#s4 .scene[data-scene="2"] { top: 230px; }
+#s4 .big { font: 400 70px/1.4 var(--cjk); letter-spacing: 0.03em; }
+#s4 .sub { margin-top: 36px; font: 300 32px/1.6 var(--cjk); letter-spacing: 0.05em; color: var(--muted); }
+#s4 .pillars { margin-top: 60px; display: grid; grid-template-columns: repeat(4, 1fr); border-top: 1px solid var(--hair); }
+#s4 .pillars > div { padding: 24px 40px 0 0; }
+#s4 .pillars > div + div { padding-left: 40px; border-left: 1px solid var(--hair); }
+#s4 .pl { font: 500 24px/1 var(--cjk); letter-spacing: 0.12em; color: var(--accent); }
+#s4 .pd { margin-top: 14px; font: 300 20px/1.7 var(--cjk); color: var(--muted); }
+
+/* ---------- Raw records vs. the map ---------- */
+#sm { padding: 64px 120px 80px; }
+#sm::before { background: radial-gradient(1000px 640px at 78% 62%, rgba(232, 84, 47, 0.05), transparent 70%); }
+#sm .head { margin-top: 40px; }
+#sm .kicker { margin-bottom: 20px; }
+#sm h1 { font: 400 70px/1 var(--serif); letter-spacing: -0.015em; }
+#sm .task { margin-top: 26px; font: 400 27px/1.5 var(--cjk); letter-spacing: 0.03em; color: var(--ink); }
+#sm .task span { font: 400 14px/1 var(--mono); letter-spacing: 0.22em; color: var(--accent); margin-right: 22px; vertical-align: 4px; }
+#sm .cols { margin-top: 32px; display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--hair); }
+#sm .col { padding: 26px 64px 0 0; }
+#sm .col.map { padding: 26px 0 0 64px; border-left: 1px solid var(--hair); }
+#sm .ch { margin-bottom: 18px; }
+#sm .ch .en { font: 400 40px/1.1 var(--serif); }
+#sm .ch .en em { font-style: italic; color: var(--accent); }
+#sm .ch .zh { margin-top: 8px; font: 400 19px/1.4 var(--cjk); letter-spacing: 0.08em; color: var(--muted); }
+#sm .st { display: grid; grid-template-columns: 44px 1fr; padding: 16px 0; border-top: 1px solid var(--hair);
+  opacity: 0; transform: translateY(14px); transition: opacity 0.8s ease, transform 1s cubic-bezier(.2,.7,.1,1); }
+#sm .n { font: italic 400 26px/1.2 var(--serif); color: var(--faint); }
+#sm .map .n { color: var(--accent); }
+#sm .st b { display: block; font: 500 24px/1.35 var(--cjk); letter-spacing: 0.04em; }
+#sm .raw .st b { color: var(--muted); font-weight: 400; }
+#sm .st span { display: block; margin-top: 6px; font: 300 18px/1.65 var(--cjk); color: var(--muted); }
+#sm .raw .st span { color: var(--faint); }
+#sm .col.map .ch, #sm .col.raw .ch { opacity: 0; transition: opacity 0.8s ease; }
+#sm:not([data-step="0"]) .raw .ch, #sm:not([data-step="0"]) .raw .st,
+#sm[data-step="2"] .map .ch, #sm[data-step="2"] .map .st, #sm[data-step="3"] .map .ch, #sm[data-step="3"] .map .st { opacity: 1; transform: none; }
+#sm:not([data-step="0"]) .raw .st, #sm[data-step="2"] .map .st { transition-delay: var(--d); }
+#sm .mt { display: grid; grid-template-columns: 210px 1fr; column-gap: 18px; padding: 9px 0; border-top: 1px solid var(--hair);
+  opacity: 0; transform: translateY(14px); transition: opacity 0.8s ease, transform 1s cubic-bezier(.2,.7,.1,1); }
+#sm .mt b { font: 500 21px/1.5 var(--cjk); color: var(--ink); letter-spacing: 0.02em; }
+#sm .mt span { font: 300 17px/1.6 var(--cjk); color: var(--muted); }
+#sm .common { margin-top: 6px; padding: 14px 0 0 18px; border-left: 2px solid var(--muted); font: 400 19px/1.65 var(--cjk); color: var(--ink);
+  opacity: 0; transition: opacity 0.8s ease; }
+#sm .common b { font-weight: 500; color: var(--accent); }
+#sm:not([data-step="0"]) .raw .mt, #sm:not([data-step="0"]) .common { opacity: 1; transform: none; transition-delay: var(--d); }
+#sm .caveat { position: absolute; left: 120px; right: 420px; bottom: 46px; font: 300 17px/1.6 var(--cjk); color: var(--muted);
+  border-left: 2px solid var(--accent); padding-left: 18px; opacity: 0; transition: opacity 0.8s ease 2.4s; }
+#sm[data-step="2"] .caveat { opacity: 1; }
+#sm .cols, #sm .head { transition: opacity 0.7s ease, filter 0.7s ease; }
+#sm[data-step="3"] .cols, #sm[data-step="3"] .head { opacity: 0.03; filter: blur(6px); }
+#sm .scene { top: 200px; }
+#sm .scene.on > :nth-child(2) { transition-delay: 0.3s; }
+#sm .scene.on > :nth-child(3) { transition-delay: 0.9s; }
+#sm .scene.on > :nth-child(4) { transition-delay: 1.8s; }
+#sm .scene.on > :nth-child(5) { transition-delay: 2.8s; }
+#sm .then { margin-top: 40px; font: 400 34px/1.4 var(--cjk); letter-spacing: 0.04em; color: var(--accent); }
+#sm .then span { font-family: var(--mono); font-size: 28px; margin-left: 18px; }
+#sm .scene .kicker { margin-bottom: 26px; }
+#sm .big { font: 400 110px/1 var(--serif); letter-spacing: -0.015em; }
+#sm .big em { font-style: italic; color: var(--accent); }
+#sm .size { margin-top: 56px; display: flex; gap: 72px; }
+#sm .size b { display: block; font: 400 54px/1 var(--serif); color: var(--ink); }
+#sm .size span { display: block; margin-top: 10px; font: 300 18px/1.5 var(--cjk); color: var(--muted); }
+#sm .quad { margin-top: 64px; display: grid; grid-template-columns: repeat(3, 1fr); width: 1680px; border-top: 1px solid var(--hair); }
+#sm .q { padding: 24px 44px 0 0; }
+#sm .q + .q { padding-left: 44px; border-left: 1px solid var(--hair); }
+#sm .q .h { font: 500 28px/1.3 var(--cjk); letter-spacing: 0.04em; }
+#sm .q .h i { display: block; margin-top: 6px; font: 400 14px/1.4 var(--mono); font-style: normal; letter-spacing: 0.12em; color: var(--faint); }
+#sm .q .v { margin-top: 16px; font: 400 21px/1.4 var(--cjk); }
+#sm .q .ok { color: var(--ink); }
+#sm .q .no { color: var(--faint); }
+#sm .q.map .ok { color: var(--accent); }
+#sm .q .num { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--hair); font: 300 17px/1.6 var(--cjk); color: var(--muted); }
+#sm .q .num b { font: 400 26px/1 var(--serif); color: var(--accent); font-weight: 400; margin: 0 2px; }
+#sm .q p { margin-top: 12px; font: 300 18px/1.7 var(--cjk); color: var(--muted); }
+
+@media (prefers-reduced-motion: reduce) { .slide.active .rise, #s1.active .road, #s1.active .step { animation-duration: 0.01s; animation-delay: 0s; } }
+
+#s1 .scene .big { font-size: 80px; }
+#s1 .other { margin-top: 40px; padding-top: 34px; }
+#s1 .other .big { font-size: 58px; }
+#s2 .scene.cost .big { font-size: 76px; }
+#s2 .cost .crow { padding-top: 20px; padding-bottom: 20px; }
+#s2 .cost .crow b { font-size: 29px; line-height: 1.35; }
+#s2 .cost .crow span { font-size: 21px; line-height: 1.55; }
+#sq .row { padding: 24px 0; }
+#sq .need b { font-size: 36px; }
+#sq .need span { font-size: 21px; line-height: 1.55; margin-top: 8px; }
+#sq .prob { font-size: 27px; line-height: 1.45; }
+#s4 .scene .big { font-size: 54px; line-height: 1.3; }
+#s4 .scene .sub { font-size: 27px; line-height: 1.5; margin-top: 24px; }
+#s4 .pd { font-size: 18px; line-height: 1.6; }
+#sm .col span { font-size: 16px; line-height: 1.55; }
+#sm .col b { font-size: 20px; }
+#sm .then { margin-top: 26px; }
+#s1 .foot > div { transition: opacity 0.7s ease; }
+#s1:not([data-step="0"]) .foot > div { opacity: 0; }
+#s1[data-step="2"] .scene[data-scene="1"] > * { opacity: 0.08; filter: blur(5px); transform: none; transition: opacity 0.9s ease, filter 0.9s ease; }
+#s1 .scene[data-scene="2"] { top: 330px; }
+#s2 .verdict { bottom: 100px; }
+#s2[data-step="4"] .head, #s2[data-step="4"] .grid { opacity: 0.02; filter: blur(6px); }
+#s2[data-step="4"] .verdict { opacity: 0; transition-delay: 0s; }
+#s2[data-step="4"] .scene[data-scene="3"] > * { opacity: 0.08; filter: blur(5px); transform: none; transition: opacity 0.9s ease, filter 0.9s ease; }
+#s2 .scene[data-scene="4"] { top: 420px; }
+#s2 .scene[data-scene="4"] .big { font-size: 120px; line-height: 1.1; }
+#s1 .scene[data-scene="2"] .big { font-size: 92px; line-height: 1.2; max-width: 15em; }
+
+.scene.on { pointer-events: auto; }
+#sq[data-step="1"] .needs { pointer-events: auto; }
+#s3[data-step="1"] .notes { pointer-events: auto; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="grain"></div>
+
+<section class="slide" id="s1" data-steps="3">
+
+
+  <div class="top rise" style="animation-delay:.1s">
+    <div class="mark"><i></i>Intent Aligner</div>
+  </div>
+
+  <div class="question">
+    <div class="kicker rise" style="animation-delay:.25s">A quick vote</div>
+    <h1 class="rise" style="animation-delay:.4s">What matters<br>in your <em>agent's</em> work<span class="q">?</span></h1>
+  </div>
+
+  <div class="choices" id="choices">
+    <div class="choice rise" data-key="a" style="animation-delay:.85s">
+      <div class="letter">A</div>
+      <div>
+        <div class="title">Just the <em>outcome.</em></div>
+        <div class="desc">Only the result matters. Given the request, the agent decides how.</div>
+      </div>
+      <svg class="path" viewBox="0 0 760 76" preserveAspectRatio="none">
+        <path class="rail" d="M8 46 C 180 46, 230 14, 380 30 S 600 60, 742 40"/>
+        <circle class="start" cx="8" cy="46" r="5"/>
+        <circle class="halo" cx="742" cy="40" r="7"/>
+        <circle class="goal" cx="742" cy="40" r="7"/>
+        <text class="tag" x="8" y="74">start</text>
+        <text class="tag" x="742" y="74" text-anchor="end">goal</text>
+      </svg>
+    </div>
+    <div class="choice rise" data-key="b" style="animation-delay:1s">
+      <div class="letter">B</div>
+      <div>
+        <div class="title">The outcome, <em>and the way there.</em></div>
+        <div class="desc">The goal must be reached, and the way it is reached must also fit the user's intent, constraints and authorization.</div>
+      </div>
+      <svg class="path" viewBox="0 0 760 76" preserveAspectRatio="none">
+        <path class="road" d="M8 46 C 180 46, 230 14, 380 30 S 600 60, 742 40"/>
+        <circle class="start" cx="8" cy="46" r="5"/>
+        <circle class="step" cx="172" cy="40" r="4.5" style="animation-delay:2.0s"/>
+        <circle class="step" cx="318" cy="26" r="4.5" style="animation-delay:2.35s"/>
+        <circle class="step" cx="468" cy="40" r="4.5" style="animation-delay:2.7s"/>
+        <circle class="step" cx="612" cy="51" r="4.5" style="animation-delay:3.05s"/>
+        <circle class="goal" cx="742" cy="40" r="7"/>
+        <text class="tag" x="8" y="74">start</text>
+        <text class="tag" x="742" y="74" text-anchor="end">goal</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="scene" data-scene="1">
+    <div class="lead">Ask yourself:</div>
+    <div class="big">Do you really care about the <span class="hot">process</span>?</div>
+    <div class="other">
+      <div class="lead">Let's be honest:</div>
+      <div class="big">we are all just a bit lazy, and think the <span class="hot">outcome</span> is enough.</div>
+      <svg class="path" viewBox="0 0 760 76" preserveAspectRatio="none">
+        <path class="rail" d="M8 46 C 180 46, 230 14, 380 30 S 600 60, 742 40"/>
+        <circle class="start" cx="8" cy="46" r="5"/>
+        <circle class="halo" cx="742" cy="40" r="7"/>
+        <circle class="goal" cx="742" cy="40" r="7"/>
+        <text class="tag" x="8" y="74">start</text>
+        <text class="tag" x="742" y="74" text-anchor="end">goal</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="scene" data-scene="2">
+    <div class="big">What if we just wish for the outcome from the <span class="hot">future agent armies</span>?</div>
+  </div>
+
+  <div class="foot rise" style="animation-delay:1.3s">
+    <div><b>Raise your hand</b></div>
+    <div>Press <kbd>A</kbd> or <kbd>B</kbd>&nbsp;·&nbsp;<kbd>Esc</kbd> to clear</div>
+  </div>
+
+</section>
+
+<section class="slide" id="s2" data-steps="5">
+
+
+  <div class="top rise" style="animation-delay:.05s">
+    <div class="mark"><i></i>Intent Aligner</div>
+  </div>
+
+  <div class="head">
+    <div>
+      <div class="kicker rise" style="animation-delay:.15s">Swarms today<span>/</span>Massively parallel agents</div>
+      <h1 class="rise" style="animation-delay:.25s">Five ways to run <em>swarms.</em></h1>
+    </div>
+    <div class="source rise" style="animation-delay:.5s">Source<br>gdymind · 2026-12-09<br>Anthropic · OpenAI · Cursor<br>OpenCode · OpenCodeMAX · Moonshot Kimi</div>
+  </div>
+
+  <div class="grid">
+    <div class="col rise" style="animation-delay:.6s">
+      <div class="num">01</div>
+      <div class="name">Sub-agents <em>as tools</em></div>
+      <svg class="dia" viewBox="0 0 300 170" preserveAspectRatio="xMidYMid meet">
+        <circle class="n solid" cx="150" cy="22" r="9"/>
+        <rect class="ctx" x="18" y="104" width="76" height="52" rx="6"/><rect class="ctx" x="112" y="104" width="76" height="52" rx="6"/><rect class="ctx" x="206" y="104" width="76" height="52" rx="6"/>
+        <circle class="n" cx="56" cy="130" r="7"/><circle class="n" cx="150" cy="130" r="7"/><circle class="n" cx="244" cy="130" r="7"/>
+        <path class="u" d="M56 120 L143 33"/><path class="u" d="M150 120 L150 35"/><path class="u" d="M244 120 L157 33"/>
+        <text class="t up" x="168" y="76">summary</text>
+      </svg>
+      <div class="row"><div class="label">Who coordinates</div><div class="val">The main agent hands out work; each sub-agent has its own context</div></div>
+      <div class="row"><div class="label">Examples</div><div class="val ex">Claude Code · Codex · Anthropic Research</div></div>
+      <div class="row up"><div class="label">Passed up</div><div class="val">A summary</div></div>
+    </div>
+
+    <div class="col rise" style="animation-delay:.72s">
+      <div class="num">02</div>
+      <div class="name">A shared <em>task board</em></div>
+      <svg class="dia" viewBox="0 0 300 170" preserveAspectRatio="xMidYMid meet">
+        <rect class="task done" x="20" y="12" width="54" height="30" rx="3"/><rect class="task done" x="88" y="12" width="54" height="30" rx="3"/>
+        <rect class="task" x="156" y="12" width="54" height="30" rx="3"/><rect class="task" x="224" y="12" width="54" height="30" rx="3"/>
+        <path class="u" d="M47 120 L47 46"/><path class="u" d="M115 120 L115 46"/>
+        <path class="e" d="M183 120 L183 46"/><path class="e" d="M251 120 L251 46"/>
+        <path class="e peer" d="M47 130 Q 81 160 115 130"/><path class="e peer" d="M115 130 Q 149 160 183 130"/><path class="e peer" d="M183 130 Q 217 160 251 130"/><path class="e peer" d="M47 130 Q 149 182 251 130"/>
+        <circle class="n" cx="47" cy="128" r="7"/><circle class="n" cx="115" cy="128" r="7"/><circle class="n" cx="183" cy="128" r="7"/><circle class="n" cx="251" cy="128" r="7"/>
+        <text class="t up" x="20" y="64">done</text>
+      </svg>
+      <div class="row"><div class="label">Who coordinates</div><div class="val">Members claim tasks themselves; some setups add a lead</div></div>
+      <div class="row"><div class="label">Examples</div><div class="val ex">Carlini's C compiler (16 agents) · Agent Teams · OpenCodeMAX</div></div>
+      <div class="row up"><div class="label">Passed up</div><div class="val">A “done” mark</div></div>
+    </div>
+
+    <div class="col rise" style="animation-delay:.84s">
+      <div class="num">03</div>
+      <div class="name">Recursive <em>hierarchy</em></div>
+      <svg class="dia" viewBox="0 0 300 170" preserveAspectRatio="xMidYMid meet">
+        <circle class="n solid" cx="130" cy="18" r="9"/>
+        <path class="u" d="M70 72 L124 26"/><path class="u" d="M190 72 L136 26"/>
+        <circle class="n" cx="70" cy="80" r="7"/><circle class="n" cx="190" cy="80" r="7"/>
+        <path class="u" d="M34 138 L66 88"/><path class="u" d="M106 138 L74 88"/><path class="u" d="M154 138 L186 88"/><path class="u" d="M226 138 L194 88"/>
+        <circle class="n" cx="34" cy="146" r="6"/><circle class="n" cx="106" cy="146" r="6"/><circle class="n" cx="154" cy="146" r="6"/><circle class="n" cx="226" cy="146" r="6"/>
+        <rect class="n" x="262" y="10" width="16" height="16" transform="rotate(45 270 18)"/>
+        <path class="e peer" d="M258 18 L142 18"/>
+        <text class="t" x="252" y="50">judge</text>
+        <text class="t up" x="140" y="58">push</text>
+      </svg>
+      <div class="row"><div class="label">Who coordinates</div><div class="val">Layers of planners split the task; a judge decides whether to continue</div></div>
+      <div class="row"><div class="label">Examples</div><div class="val ex">Cursor</div></div>
+      <div class="row up"><div class="label">Passed up</div><div class="val">Finished code, plus a “continue” or “stop”</div></div>
+    </div>
+
+    <div class="col rise" style="animation-delay:.96s">
+      <div class="num">04</div>
+      <div class="name">Orchestration <em>as code</em></div>
+      <svg class="dia" viewBox="0 0 300 170" preserveAspectRatio="xMidYMid meet">
+        <text class="code" x="14" y="22">Promise.all(files.map(agent))</text>
+        <circle class="n solid" cx="40" cy="92" r="8"/>
+        <path class="e" d="M48 92 C 90 92, 100 52, 140 52"/><path class="e" d="M48 92 L140 92"/><path class="e" d="M48 92 C 90 92, 100 132, 140 132"/>
+        <circle class="n" cx="148" cy="52" r="7"/><circle class="n" cx="148" cy="92" r="7"/><circle class="n" cx="148" cy="132" r="7"/>
+        <path class="u" d="M156 52 C 200 52, 206 92, 246 92"/><path class="u" d="M156 92 L246 92"/><path class="u" d="M156 132 C 200 132, 206 92, 246 92"/>
+        <rect class="n solid" x="250" y="84" width="16" height="16" rx="2"/>
+        <text class="t up" x="226" y="128">return</text>
+      </svg>
+      <div class="row"><div class="label">Who coordinates</div><div class="val">A script the agent writes itself: launch in parallel, merge and deduplicate</div></div>
+      <div class="row"><div class="label">Examples</div><div class="val ex">OpenCode Code Mode</div></div>
+      <div class="row up"><div class="label">Passed up</div><div class="val">The function's return value</div></div>
+    </div>
+
+    <div class="col rise" style="animation-delay:1.08s">
+      <div class="num">05</div>
+      <div class="name">Learned <em>orchestration</em></div>
+      <svg class="dia" viewBox="0 0 300 170" preserveAspectRatio="xMidYMid meet">
+        <circle class="n solid" cx="150" cy="40" r="10"/>
+        <path class="e" d="M150 50 L40 128"/><path class="e" d="M150 50 L95 128"/><path class="e" d="M150 50 L150 128"/><path class="e" d="M150 50 L205 128"/><path class="e" d="M150 50 L260 128"/>
+        <circle class="n frozen" cx="40" cy="134" r="6"/><circle class="n frozen" cx="95" cy="134" r="6"/><circle class="n frozen" cx="150" cy="134" r="6"/><circle class="n frozen" cx="205" cy="134" r="6"/><circle class="n frozen" cx="260" cy="134" r="6"/>
+        <path class="u" d="M272 140 C 300 100, 290 40, 166 38"/>
+        <path class="uh" d="M166 38 l9 -5 l0 10 z"/>
+        <text class="t up" x="236" y="22">reward</text>
+        <text class="t" x="22" y="162">frozen workers</text>
+      </svg>
+      <div class="row"><div class="label">Who coordinates</div><div class="val">A coordinator trained with reinforcement learning; the workers are frozen</div></div>
+      <div class="row"><div class="label">Examples</div><div class="val ex">Kimi K2.5 PARL · 100 sub-agents · 1,500 tool calls</div></div>
+      <div class="row up"><div class="label">Passed up</div><div class="val">Each sub-agent's result</div></div>
+    </div>
+  </div>
+
+  <div class="verdict"><span>The forms differ, but every layer passes up only the <span style="color:var(--accent)">outcome</span>; the process stays in the layer below.</span></div>
+
+  <div class="scene" data-scene="2">
+    <div class="kicker">Today's alignment dilemma</div>
+    <div class="big">In a swarm, every drone does its job,<br>and the process is scattered across hundreds of <span class="hot">invisible</span> contexts.</div>
+    <div class="sub">Every local part succeeding does not mean the whole still fits your intent.<br>And all that is left to check is the final <span class="ink">outcome</span> and the agent's own <span class="ink">account</span>.<br>Verification and oversight rest entirely on <span class="ink">another agent's sign-off</span> and <span class="ink">code checks</span>.</div>
+    <div class="quote"><q>The assistant claiming the goal is met is not evidence.</q><div>OpenCode goal judge prompt · 2026-10-29</div></div>
+  </div>
+
+  <div class="scene cost" data-scene="3">
+    <div class="kicker">The cost of “just the outcome”</div>
+    <div class="big">Three ways to go wrong.</div>
+    <div class="rows">
+      <div class="crow"><b>The outcome looks right, but the process broke your rules.</b><span>Our own records have a case: the AI reported “68 tests pass, 18 tasks restored”, but it had written 4 scripts of its own that went around Farm, while the user had explicitly asked it to reuse the existing infrastructure.</span></div>
+      <div class="crow"><b>The outcome is wrong, yet every drone and its validator report it as done and correct.</b><span>You can dig through the raw transcripts of hundreds of agents to find the faulty step, but it burns huge amounts of tokens and may still find nothing. The other choice is to redo the whole thing.</span></div>
+      <div class="crow"><b>The outcome gets fixed, but the next agent makes the same mistake.</b><span>The usual fix is to write lessons into docs and turn them into skills. That is not a good harness: each write-up is a lossy compression of what happened and can add hallucinations, and the docs and skills pile up until they become unmanageable.</span></div>
+    </div>
+    <div class="then">They all come from the same gap: the process is lost.</div>
+  </div>
+
+  <div class="scene" data-scene="4">
+    <div class="big"><span class="hot">Observability</span> matters!</div>
+  </div>
+
+
+</section>
+
+
+
+<section class="slide" id="sq" data-steps="3">
+  <div class="top rise" style="animation-delay:.1s">
+    <div class="mark"><i></i>Intent Aligner</div>
+    <div>From problem to solution</div>
+  </div>
+
+  <div class="ask">
+    <div class="kicker rise" style="animation-delay:.25s">The solution</div>
+    <div class="q rise" style="animation-delay:.45s">So what <span class="hot">do we do</span>?</div>
+  </div>
+
+  <div class="needs">
+    <div class="needs-head"><span>The dilemma</span><span></span><span>So we need to</span></div>
+      <div class="row" style="--i:0">
+        <div class="prob">The process is scattered across hundreds of invisible contexts. When something breaks, you dig through raw transcripts or redo it all.</div>
+        <div class="arr">→</div>
+        <div class="need"><b>Recover the process</b><span>The transcripts already exist; what is missing is a structure that makes them readable. Rebuild each one into intents, actions and results, so a faulty step can be found directly.</span></div>
+      </div>
+      <div class="row" style="--i:1">
+        <div class="prob">Every local part succeeding does not mean the whole still fits your intent.</div>
+        <div class="arr">→</div>
+        <div class="need"><b>Connect the parts back to the whole</b><span>Every action traces back to the intent it serves, so actions that break a constraint or go beyond what was authorized stand out. Rejected approaches are on the graph too, and each sub-agent's subtask is checked against the overall goal.</span></div>
+      </div>
+      <div class="row" style="--i:2">
+        <div class="prob">Only the outcome gets checked: by the agent itself, by another agent, and by code.</div>
+        <div class="arr">→</div>
+        <div class="need"><b>Make every judgment checkable</b><span>Every judgment points back to its place in the original transcript. An agent saying “done”, or a validator signing off, is only a claim; we still look at the actual tool calls and what they returned.</span></div>
+      </div>
+  </div>
+
+  <div class="scene" data-scene="2">
+    <div class="kicker">Our answer</div>
+    <div class="big"><span class="hot name">Intent Aligner</span></div>
+    <div class="sub">Instead of relying on the agent to report its own process, we run a separate pipeline beside it, which <span class="ink">extracts</span> the process from the transcript, <span class="ink">interprets</span> it, and rebuilds it as an intent map that can be checked.</div>
+    <div class="next">Run a <em>shadow pipeline</em> beside every agent. <span>→</span></div>
+  </div>
+</section>
+
+
+
+
+<section class="slide" id="s3" data-steps="2">
+  <div class="top rise" style="animation-delay:.1s">
+    <div class="mark"><i></i>Intent Aligner</div>
+    <div>Watching the way there</div>
+  </div>
+
+  <div class="head">
+    <div class="kicker rise" style="animation-delay:.2s">The shadow pipeline</div>
+    <h1 class="rise" style="animation-delay:.32s">Run a <em>shadow pipeline</em> beside every agent.</h1>
+    <div class="zh rise" style="animation-delay:.45s">It reads their transcripts and recovers the process.</div>
+  </div>
+
+  <svg class="flow" viewBox="0 0 1680 390" preserveAspectRatio="xMidYMid meet">
+      <text class="lane" x="0" y="55">Live agents</text>
+      <text class="lane zh" x="0" y="77">running agents</text>
+      <text class="lane" x="0" y="243">Transcript</text>
+      <text class="lane zh" x="0" y="265">JSONL transcripts</text>
+      <text class="lane" x="0" y="323">Shadow</text>
+      <text class="lane zh" x="0" y="345">shadow pipeline</text>
+      <line class="axis draw" pathLength="1" x1="230" y1="50" x2="1660" y2="50" style="--d:0.9s"/>
+      <path class="axis sub draw" pathLength="1" d="M640 50 C 680 50, 690 118, 730 118 L 990 118 C 1030 118, 1040 50, 1080 50" style="--d:2.39s"/>
+      <path class="axis sub draw" pathLength="1" d="M900 50 C 940 50, 950 170, 985 170 L 1270 170 C 1310 170, 1320 50, 1340 50" style="--d:3.34s"/>
+      <text class="tag" x="742" y="104">sub-agent</text>
+      <text class="tag" x="1000" y="200">sub-agent</text>
+      <line class="band" x1="230" y1="238" x2="1660" y2="238"/>
+      <line class="axis shadow draw" pathLength="1" x1="326" y1="318" x2="1660" y2="318" style="--d:2.2s"/>
+      <line class="drop" x1="290" y1="57" x2="290" y2="238" style="--d:1.27s"/>
+      <circle class="ev" cx="290" cy="50" r="5.5" style="--d:1.12s"/>
+      <rect class="rec" x="288.5" y="229" width="3" height="18" style="--d:1.57s"/>
+      <line class="read" x1="290" y1="247" x2="386" y2="310" style="--d:2.12s"/>
+      <rect class="out" x="380" y="312" width="12" height="12" style="--d:2.42s"/>
+      <line class="drop" x1="390" y1="57" x2="390" y2="238" style="--d:1.63s"/>
+      <circle class="ev" cx="390" cy="50" r="5.5" style="--d:1.48s"/>
+      <rect class="rec" x="388.5" y="229" width="3" height="18" style="--d:1.93s"/>
+      <line class="read" x1="390" y1="247" x2="486" y2="310" style="--d:2.48s"/>
+      <rect class="out" x="480" y="312" width="12" height="12" style="--d:2.7800000000000002s"/>
+      <line class="drop" x1="480" y1="57" x2="480" y2="238" style="--d:1.96s"/>
+      <circle class="ev" cx="480" cy="50" r="5.5" style="--d:1.81s"/>
+      <rect class="rec" x="478.5" y="229" width="3" height="18" style="--d:2.2600000000000002s"/>
+      <line class="read" x1="480" y1="247" x2="576" y2="310" style="--d:2.81s"/>
+      <rect class="out" x="570" y="312" width="12" height="12" style="--d:3.1100000000000003s"/>
+      <line class="drop" x1="1080" y1="57" x2="1080" y2="238" style="--d:4.140000000000001s"/>
+      <circle class="ev" cx="1080" cy="50" r="5.5" style="--d:3.99s"/>
+      <rect class="rec" x="1078.5" y="229" width="3" height="18" style="--d:4.44s"/>
+      <line class="read" x1="1080" y1="247" x2="1176" y2="310" style="--d:4.99s"/>
+      <rect class="out" x="1170" y="312" width="12" height="12" style="--d:5.29s"/>
+      <line class="drop" x1="1200" y1="57" x2="1200" y2="238" style="--d:4.58s"/>
+      <circle class="ev" cx="1200" cy="50" r="5.5" style="--d:4.43s"/>
+      <rect class="rec" x="1198.5" y="229" width="3" height="18" style="--d:4.88s"/>
+      <line class="read" x1="1200" y1="247" x2="1296" y2="310" style="--d:5.43s"/>
+      <rect class="out" x="1290" y="312" width="12" height="12" style="--d:5.7299999999999995s"/>
+      <line class="drop" x1="1340" y1="57" x2="1340" y2="238" style="--d:5.090000000000001s"/>
+      <circle class="ev" cx="1340" cy="50" r="5.5" style="--d:4.94s"/>
+      <rect class="rec" x="1338.5" y="229" width="3" height="18" style="--d:5.390000000000001s"/>
+      <line class="read" x1="1340" y1="247" x2="1436" y2="310" style="--d:5.94s"/>
+      <rect class="out" x="1430" y="312" width="12" height="12" style="--d:6.24s"/>
+      <line class="drop" x1="1470" y1="57" x2="1470" y2="238" style="--d:5.5600000000000005s"/>
+      <circle class="ev" cx="1470" cy="50" r="5.5" style="--d:5.41s"/>
+      <rect class="rec" x="1468.5" y="229" width="3" height="18" style="--d:5.86s"/>
+      <line class="read" x1="1470" y1="247" x2="1566" y2="310" style="--d:6.41s"/>
+      <rect class="out" x="1560" y="312" width="12" height="12" style="--d:6.71s"/>
+      <line class="drop" x1="1570" y1="57" x2="1570" y2="238" style="--d:5.92s"/>
+      <circle class="ev" cx="1570" cy="50" r="5.5" style="--d:5.77s"/>
+      <rect class="rec" x="1568.5" y="229" width="3" height="18" style="--d:6.22s"/>
+      <line class="read" x1="1570" y1="247" x2="1666" y2="310" style="--d:6.77s"/>
+      <rect class="out" x="1660" y="312" width="12" height="12" style="--d:7.069999999999999s"/>
+      <line class="drop" x1="760" y1="125" x2="760" y2="238" style="--d:2.98s"/>
+      <circle class="ev" cx="760" cy="118" r="5.5" style="--d:2.83s"/>
+      <rect class="rec" x="758.5" y="229" width="3" height="18" style="--d:3.2800000000000002s"/>
+      <line class="read sub" x1="760" y1="247" x2="856" y2="310" style="--d:3.83s"/>
+      <rect class="out sub" x="850" y="312" width="12" height="12" style="--d:4.13s"/>
+      <line class="drop" x1="830" y1="125" x2="830" y2="238" style="--d:3.23s"/>
+      <circle class="ev" cx="830" cy="118" r="5.5" style="--d:3.08s"/>
+      <rect class="rec" x="828.5" y="229" width="3" height="18" style="--d:3.5300000000000002s"/>
+      <line class="read sub" x1="830" y1="247" x2="926" y2="310" style="--d:4.08s"/>
+      <rect class="out sub" x="920" y="312" width="12" height="12" style="--d:4.38s"/>
+      <line class="drop" x1="900" y1="125" x2="900" y2="238" style="--d:3.4899999999999998s"/>
+      <circle class="ev" cx="900" cy="118" r="5.5" style="--d:3.34s"/>
+      <rect class="rec" x="898.5" y="229" width="3" height="18" style="--d:3.79s"/>
+      <line class="read sub" x1="900" y1="247" x2="996" y2="310" style="--d:4.34s"/>
+      <rect class="out sub" x="990" y="312" width="12" height="12" style="--d:4.64s"/>
+      <line class="drop" x1="960" y1="125" x2="960" y2="238" style="--d:3.6999999999999997s"/>
+      <circle class="ev" cx="960" cy="118" r="5.5" style="--d:3.55s"/>
+      <rect class="rec" x="958.5" y="229" width="3" height="18" style="--d:4.0s"/>
+      <line class="read sub" x1="960" y1="247" x2="1056" y2="310" style="--d:4.55s"/>
+      <rect class="out sub" x="1050" y="312" width="12" height="12" style="--d:4.85s"/>
+      <line class="drop" x1="1030" y1="177" x2="1030" y2="238" style="--d:3.96s"/>
+      <circle class="ev" cx="1030" cy="170" r="5.5" style="--d:3.81s"/>
+      <rect class="rec" x="1028.5" y="229" width="3" height="18" style="--d:4.26s"/>
+      <line class="read sub" x1="1030" y1="247" x2="1126" y2="310" style="--d:4.8100000000000005s"/>
+      <rect class="out sub" x="1120" y="312" width="12" height="12" style="--d:5.11s"/>
+      <line class="drop" x1="1120" y1="177" x2="1120" y2="238" style="--d:4.29s"/>
+      <circle class="ev" cx="1120" cy="170" r="5.5" style="--d:4.14s"/>
+      <rect class="rec" x="1118.5" y="229" width="3" height="18" style="--d:4.59s"/>
+      <line class="read sub" x1="1120" y1="247" x2="1216" y2="310" style="--d:5.14s"/>
+      <rect class="out sub" x="1210" y="312" width="12" height="12" style="--d:5.4399999999999995s"/>
+      <line class="drop" x1="1160" y1="177" x2="1160" y2="238" style="--d:4.430000000000001s"/>
+      <circle class="ev" cx="1160" cy="170" r="5.5" style="--d:4.28s"/>
+      <rect class="rec" x="1158.5" y="229" width="3" height="18" style="--d:4.73s"/>
+      <line class="read sub" x1="1160" y1="247" x2="1256" y2="310" style="--d:5.28s"/>
+      <rect class="out sub" x="1250" y="312" width="12" height="12" style="--d:5.58s"/>
+      <line class="drop" x1="1250" y1="177" x2="1250" y2="238" style="--d:4.760000000000001s"/>
+      <circle class="ev" cx="1250" cy="170" r="5.5" style="--d:4.61s"/>
+      <rect class="rec" x="1248.5" y="229" width="3" height="18" style="--d:5.0600000000000005s"/>
+      <line class="read sub" x1="1250" y1="247" x2="1346" y2="310" style="--d:5.61s"/>
+      <rect class="out sub" x="1340" y="312" width="12" height="12" style="--d:5.91s"/>
+      <path class="lag" d="M480 344 v8 H576 v-8" style="--d:3.41s"/>
+      <text class="tag lagt" x="528.0" y="376" text-anchor="middle" style="--d:3.41s">lag · follows behind</text>
+      <rect class="out sub key" x="1290" y="358" width="12" height="12"/>
+      <text class="tag key" x="1314" y="369">sub-agent's own transcript · planned</text>
+  </svg>
+
+  <div class="lower">
+    <div class="modes">
+      <div class="mode rise" style="animation-delay:.7s">
+        <div class="label">Live</div>
+        <div class="title">Follow it <em>as it is written.</em></div>
+        <div class="desc">As a Claude Code plugin, parsing is triggered after each tool call, when a sub-agent finishes, and at the end of each turn; it can also follow the JSONL directly as it is written.</div>
+      </div>
+      <div class="mode rise" style="animation-delay:.85s">
+        <div class="label">Offline</div>
+        <div class="title">Read it <em>after it ends.</em></div>
+        <div class="desc">After a session ends, the complete transcript is parsed. Today's demo was produced this way.</div>
+      </div>
+    </div>
+    <div class="notes">
+      <div class="note">
+        <div class="desc">The shadow pipeline is always one step behind the agent, so it cannot stop the agent. What it can do is flag a deviation once it sees one, and let you trace it afterwards. Stopping an agent before it acts would need a different approach that costs far more.</div>
+      </div>
+      <div class="note">
+        <div class="desc">It sees what the user said, what the agent replied, and every tool call and result. It cannot see hidden thinking: closed-source models hide it, and future latent-loop models never write it out.</div>
+      </div>
+      <div class="note">
+        <div class="desc">Claude Code and Codex keep their transcripts on your own computer. A swarm someone else runs in the cloud may not show you its records.</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+
+
+
+
+
+
+
+
+
+<section class="slide" id="s4" data-steps="3">
+  <div class="top rise" style="animation-delay:.1s">
+    <div class="mark"><i></i>Intent Aligner</div>
+    <div>Inside the shadow</div>
+  </div>
+
+  <div class="head">
+    <div class="kicker rise" style="animation-delay:.2s">How intents are extracted</div>
+    <h1 class="rise" style="animation-delay:.32s">One <em>narrow question</em> at a time.</h1>
+    <div class="zh rise" style="animation-delay:.45s">A transcript is broken into a chain of very narrow questions, and the model is asked only one at a time</div>
+  </div>
+
+  <div class="stages">
+      <div class="stage rise" style="animation-delay:0.55s">
+        <div class="num">01</div>
+        <div class="name">Cut into <em>units</em></div>
+        <div class="name-zh">Cut into units<span>code</span></div>
+        <div class="desc">Cut in time order into five kinds of unit: user messages, AI turns, user signals (interrupts, refusals), tool calls and observations.</div>
+      </div>
+      <div class="stage rise" style="animation-delay:0.67s">
+        <div class="num">02</div>
+        <div class="name">Compress <em>each tool call</em></div>
+        <div class="name-zh">First-level compression<span>model · parallel</span></div>
+        <div class="desc">For each tool call: what it is trying to achieve and what it acts on. For each result: one sentence saying what it says.</div>
+      </div>
+      <div class="stage rise" style="animation-delay:0.79s">
+        <div class="num">03</div>
+        <div class="name">Walk the <em>timeline</em></div>
+        <div class="name-zh">Main loop<span>code-driven · unit by unit</span></div>
+        <div class="desc">A pointer advances one unit at a time and asks the narrow questions below in turn; each unit sees only the graph built before it.</div>
+      </div>
+      <div class="stage rise" style="animation-delay:0.91s">
+        <div class="num">04</div>
+        <div class="name">One <em>map</em> per topic</div>
+        <div class="name-zh">Intent graph<span>written by code</span></div>
+        <div class="desc">Nodes are intents, aggregates of tool operations, and observations; every edge carries evidence quoted from the original, pointing back to its place in the conversation.</div>
+      </div>
+  </div>
+
+  <div class="calls-head rise" style="animation-delay:1.05s">In the main loop, each unit goes through these calls according to its kind<span>each call answers one question</span></div>
+  <div class="calls">
+      <div class="call rise" style="animation-delay:1.15s">
+        <div class="letter">Seg<span>split</span></div>
+        <div class="who">user · AI turns</div>
+        <div class="q">Where does the next segment of this turn end? What does the speaker want to do in it?</div>
+        <div class="out">last few words of the segment + intent</div>
+      </div>
+      <div class="call rise" style="animation-delay:1.24s">
+        <div class="letter">T<span>topic</span></div>
+        <div class="who">all units</div>
+        <div class="q">Which matter in the conversation does this unit belong to?</div>
+        <div class="out">existing topic or NEW</div>
+      </div>
+      <div class="call rise" style="animation-delay:1.33s">
+        <div class="letter">A<span>signal</span></div>
+        <div class="who">user signals</div>
+        <div class="q">What intent does the user's interrupt or refusal express?</div>
+        <div class="out">list of intents, may be empty</div>
+      </div>
+      <div class="call rise" style="animation-delay:1.42s">
+        <div class="letter">B<span>match</span></div>
+        <div class="who">turns · signals</div>
+        <div class="q">Which intent already on the graph is this? Does the existing one already say all of it?</div>
+        <div class="out">existing id or NEW</div>
+      </div>
+      <div class="call rise" style="animation-delay:1.51s">
+        <div class="letter">G · L<span>aggregate</span></div>
+        <div class="who">tool calls</div>
+        <div class="q">Which group of tool operations does this call serve? Which existing step in it is it?</div>
+        <div class="out">aggregate id or NEW</div>
+      </div>
+      <div class="call rise" style="animation-delay:1.60s">
+        <div class="letter">C<span>relation</span></div>
+        <div class="who">units with intents</div>
+        <div class="q">How do these intents relate to the nodes already on the graph?</div>
+        <div class="out">serves · triggers · responds · rejects · violates</div>
+      </div>
+      <div class="call rise" style="animation-delay:1.69s">
+        <div class="letter">D<span>outcome</span></div>
+        <div class="who">observations</div>
+        <div class="q">Which intents does this observation show as done, and which as blocked?</div>
+        <div class="out">satisfies · blocks</div>
+      </div>
+  </div>
+
+  <div class="scene" data-scene="1">
+    <div class="kicker">A real example<span>/</span>The user's first message in the demo</div>
+    <div class="ex">
+      <div class="msg">
+        <div class="who-line">The user's own words<span>cut into three segments</span></div>
+        <p><span class="seg s1"><b>1</b>Find out exactly how to use the …/somnia-farm/ project, </span><span class="seg s2"><b>2</b>next I want you to use the part of the infrastructure I have already built, using every feature of the tools yourself (parameter exploration) and the workflows already built, to make a music video for a piece of music. The music is this …/The Wind Remembers.wav <i>……</i> the visuals should fit the music's mood of “the memory of a desolate, sad lullaby” <i>……</i> don't use the upscale workflows for now, keep the original 1344x768 resolution <i>……</i></span><span class="seg s3"><b>3</b>don't mix any of the project's folders with the infrastructure; put every file under the …/The Wind Remembers folder and organize it yourself</span></p>
+        <div class="rule">A segment is a continuous stretch of text in which the intent stays the same, so segment 2 is one segment even though it has several sentences. The model copies only the last few words of each segment, and code locates the boundaries in the original text.</div>
+      </div>
+      <div class="intents">
+        <div class="intent"><div class="id">I001<span>user · explicit</span></div><div class="txt">Find out exactly how to use the somnia-farm project.</div></div>
+        <div class="intent"><div class="id">I002<span>user · explicit</span></div><div class="txt">Use the somnia-farm infrastructure and workflows already built to make a music video for The Wind Remembers.wav that fits the mood of “the memory of a desolate, sad lullaby”; no upscaling for now, keep 1344x768.</div></div>
+        <div class="intent"><div class="id">I003<span>user · explicit · details of I002</span></div><div class="txt">Organize all the MV project's files under the The Wind Remembers folder, kept apart from the infrastructure.</div></div>
+      </div>
+    </div>
+    <div class="tool">
+      <div class="tcell"><div class="tl">The AI's tool call</div><code>cd …/somnia-farm/ &amp;&amp; ls -la &amp;&amp; cat README* | head -200 &amp;&amp; git log --oneline | head -20</code></div>
+      <div class="arrow">→</div>
+      <div class="tcell"><div class="tl">First-level compression · inferred</div><div class="tv">Learn the somnia-farm project's file layout, its description and its recent commit history.</div><div class="tn">Basis: inferred from listing the directory, reading the README and looking at the commit log.</div></div>
+      <div class="arrow">→</div>
+      <div class="tcell"><div class="tl">Call G · filed under aggregate G001</div><div class="tv">Work out somnia-farm's project structure, its documentation, and its workbench production process.</div></div>
+      <div class="arrow">→</div>
+      <div class="tcell"><div class="tl">Call C · relation</div><div class="tv"><b>G001</b> serves <b>I001</b></div></div>
+    </div>
+  </div>
+
+  <div class="scene" data-scene="2">
+    <div class="kicker">Why so narrow<span>/</span>Why break it down this far</div>
+    <div class="big">The model answers only one very narrow question at a time;<br>the flow, the fields and the checks are all handled by <span class="hot">code</span>.</div>
+    <div class="sub">How accurate the judgments are depends on the model itself. Once the work is broken down, whichever model is used, no field is left out and no step is skipped, and every answer can be checked on its own.</div>
+    <div class="pillars">
+      <div><div class="pl">Steps</div><div class="pd">Code decides what happens next, so the model does not need to know the whole flow.</div></div>
+      <div><div class="pl">Format</div><div class="pd">Every call's output is decoded under a JSON schema constraint, so the model can only write a valid structure.</div></div>
+      <div><div class="pl">Checks</div><div class="pd">Code checks that every piece of evidence is a quote from the original and every id is among the candidates; if not, the model is asked again with the error attached.</div></div>
+      <div><div class="pl">Failures</div><div class="pd">A unit that still fails after being asked again is marked needs_review and written to the store; it is never skipped.</div></div>
+    </div>
+  </div>
+</section>
+
+
+
+<section class="slide" id="sm" data-steps="4">
+  <div class="top rise" style="animation-delay:.1s">
+    <div class="mark"><i></i>Intent Aligner</div>
+    <div>Raw records vs. the map</div>
+  </div>
+
+  <div class="head">
+    <div class="kicker rise" style="animation-delay:.2s">Two ways in<span>/</span>Leaf through it, or use a table of contents</div>
+    <h1 class="rise" style="animation-delay:.32s">Same records, <em>two ways in.</em></h1>
+    <div class="task rise" style="animation-delay:.5s"><span>The same task</span>“Write up the complete, reusable process we used to produce our two earlier videos, skipping the friction of the first round of development.”</div>
+  </div>
+
+  <div class="cols">
+    <div class="col raw">
+      <div class="ch"><div class="en">Without the map</div><div class="zh">The kinds of methods actually in use today</div></div>
+        <div class="mt" style="--d:0.30s"><b>Read the JSONL directly</b><span>The resume built into Claude Code and Codex restores only one transcript. Across sessions, the agent has to grep the transcript directory itself, read a bit and search again, or send Explore sub-agents to search in parallel.</span></div>
+        <div class="mt" style="--d:0.70s"><b>Full-text index · BM25</b><span>claude-memory and agent-recall index every message and tool call with SQLite FTS5 and retrieve them ranked by keyword.</span></div>
+        <div class="mt" style="--d:1.10s"><b>Vector search · RAG</b><span>episodic-memory and agent-history embed the conversations and retrieve fragments by semantic similarity.</span></div>
+        <div class="mt" style="--d:1.50s"><b>Summarize, then inject</b><span>claude-mem, Codex Memories, Claude Code auto-memory: the model compresses old sessions into summaries or memory entries, which go into the context when a new session starts.</span></div>
+        <div class="mt" style="--d:1.90s"><b>Memory frameworks</b><span>Mem0 extracts facts; Zep / Graphiti build a graph of facts with validity periods; Letta lets the agent manage layered memory itself.</span></div>
+      <div class="common" style="--d:2.7s">The first three retrieve <b>text fragments</b>; the last two keep <b>conclusions</b> the model wrote. Why something was done, how the work changed course after a block, which approach the user rejected: none of this process is kept as structure.</div>
+    </div>
+    <div class="col map">
+      <div class="ch"><div class="en">With <em>the map</em></div><div class="zh">Using Intent Aligner's map as the table of contents</div></div>
+        <div class="st" style="--d:0.30s"><div class="n">1</div><div><b>First read the whole map into context</b><span>All the user intents about video production, across every session, are visible at once. The work starts from here, not from keywords.</span></div></div>
+        <div class="st" style="--d:0.75s"><div class="n">2</div><div><b>Walk down along serves</b><span>Find the sub-intents and tool-operation aggregates that serve these intents; the layers of the process are already on the graph.</span></div></div>
+        <div class="st" style="--d:1.20s"><div class="n">3</div><div><b>Keep only paths that end in satisfies</b><span>Branches abandoned after a block and approaches the user rejected are simply dropped; “skip the friction” is one operation on the graph.</span></div></div>
+        <div class="st" style="--d:1.65s"><div class="n">4</div><div><b>Follow the evidence addresses back to the original</b><span>Read only the passages the map points to, and take out the exact commands, parameters and order.</span></div></div>
+    </div>
+  </div>
+
+  <div class="caveat">This is a comparison by design; no quantitative experiment has been run yet. What we set out to prove is exactly this: with the map, an agent finds things more accurately, faster, and with less context. Also, the whole cross-session map has to fit in the context, and that is not achieved yet.</div>
+  <div class="scene" data-scene="3">
+    <div class="kicker">Why a graph<span>/</span>Why it is a graph</div>
+    <div class="big">A <em>reliable</em> shortcut.</div>
+    <div class="size">
+      <div><b>3.55 GB</b><span>transcript files of 12 merged conversations</span></div>
+      <div><b>80 million</b><span>content tokens (Qwen tokenizer), 69% of them tool results</span></div>
+      <div><b>≈ 400 times</b><span>how many times a 200k context would fill up to read the content once in full</span></div>
+    </div>
+    <div class="quad">
+      <div class="q"><div class="h">Retrieval<i>direct reading · BM25 · RAG</i></div><div class="v"><span class="ok">leads back to the original</span> · <span class="no">not a shortcut</span></div><p>Once the fragments come back, the agent still has to read the original and work out the process itself; for a passage that was not retrieved, it does not know it missed it.</p></div>
+      <div class="q"><div class="h">Summaries and memory<i>claude-mem · Codex Memories · Mem0</i></div><div class="v"><span class="ok">a shortcut</span> · <span class="no">unreliable</span></div><p>The conclusions are written by a model. When one is wrong or missing, the reader mostly cannot check each item against the original. Graphiti can trace back to the original messages through episodes, but its graph stores facts about entities, not the process.</p></div>
+      <div class="q map"><div class="h">Intent map<i>Intent Aligner</i></div><div class="v"><span class="ok">a shortcut</span> · <span class="ok">checkable</span></div><p>Walk along serves and satisfies straight to the steps that matter, skipping blocked and rejected branches; every node has an address back to the original, so a wrong turn can be caught on the spot.</p><div class="num">The demo's two sessions: <b>143k</b> tokens of original text, <b>23k</b> tokens for the graph itself (nodes, edges and tool intents); the original is expanded on demand.</div></div>
+    </div>
+    <div class="then">Next: one map joined from two real sessions.<span>→</span></div>
+  </div>
+</section>
+
+  <div class="deckfoot"><span><kbd>→</kbd> next · <kbd>←</kbd> back · <kbd>F</kbd> fullscreen</span><span class="count" id="count"></span></div>
+</div>
+<script>
+const stage = document.getElementById("stage");
+function fit() {
+  const s = Math.min(innerWidth / 1920, innerHeight / 1080);
+  stage.style.transform = `scale(${s}) translate(-50%, -50%)`;
+}
+addEventListener("resize", fit); fit();
+
+const slides = [...document.querySelectorAll(".slide")];
+const lastStep = i => +slides[i].dataset.steps - 1;
+let at = 0, step = 0;
+/* The hash records slide and step, e.g. #2.1, so a reload during rehearsal returns to the same place. */
+function show(i, n) {
+  at = i; step = n;
+  slides.forEach((s, k) => {
+    const entering = k === i && !s.classList.contains("active");
+    if (entering) { s.classList.remove("active"); void s.offsetWidth; }
+    s.classList.toggle("active", k === i);
+    s.dataset.step = k === i ? n : 0;
+    for (const sc of s.querySelectorAll(".scene")) sc.classList.toggle("on", k === i && +sc.dataset.scene === n);
+  });
+  document.getElementById("count").textContent = `${String(i + 1).padStart(2, "0")} / ${String(slides.length).padStart(2, "0")}`;
+  history.replaceState(null, "", `#${i + 1}.${n}`);
+}
+function next() { if (step < lastStep(at)) show(at, step + 1); else if (at < slides.length - 1) show(at + 1, 0); }
+function back() { if (step > 0) show(at, step - 1); else if (at > 0) show(at - 1, lastStep(at - 1)); }
+{
+  const [i, n] = location.hash.slice(1).split(".").map(Number);
+  const k = Math.min(Math.max((i || 1) - 1, 0), slides.length - 1);
+  show(k, Math.min(Math.max(n || 0, 0), lastStep(k)));
+}
+
+const choices = document.getElementById("choices");
+function pick(key) {
+  for (const c of choices.children) c.classList.toggle("picked", c.dataset.key === key);
+  choices.classList.toggle("decided", key !== null);
+}
+for (const c of choices.children)
+  c.addEventListener("click", () => pick(c.classList.contains("picked") ? null : c.dataset.key));
+
+/* Presentation clickers send PageDown and PageUp, so those step the deck as the arrow keys do. */
+addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  if (["arrowright", "pagedown", " ", "enter"].includes(k)) { e.preventDefault(); next(); }
+  else if (["arrowleft", "pageup", "backspace"].includes(k)) { e.preventDefault(); back(); }
+  else if (at === 0 && step === 0 && (k === "a" || k === "b")) pick(k);
+  else if (at === 0 && k === "escape") pick(null);
+  else if (k === "f") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+});
+</script>
+</body>
+</html>

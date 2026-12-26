@@ -40,7 +40,7 @@ from typing import Any, Literal, cast
 
 import attrs
 from pydantic import BaseModel, ConfigDict, Field
-from tokenizers import Tokenizer
+from tokenizers import CompiledTokenizer, Tokenizer
 
 from intent_aligner.corpus import TOOL_ROOT
 
@@ -73,8 +73,8 @@ TOKENIZER = "Qwen/Qwen3-0.6B"
 
 
 @cache
-def _tokenizer() -> Tokenizer:
-    return Tokenizer.from_pretrained(TOKENIZER)
+def _tokenizer() -> CompiledTokenizer:
+    return Tokenizer.from_pretrained(TOKENIZER).compile()
 
 
 def qwen_tokens(text: str) -> int:
