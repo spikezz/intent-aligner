@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import attrs
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from intent_aligner.jsonl import DamagedLine, read_jsonl
@@ -140,7 +141,6 @@ _IMAGE_SOURCE = "[Image: source: "
 # before its sessions are cut.
 _STATE_TYPES = frozenset(
     {
-        "system",
         "last-prompt",
         "mode",
         "permission-mode",
@@ -179,9 +179,120 @@ _STATE_TYPES = frozenset(
         "data-flow-incomplete",
     }
 )
+# Attachments and system subtypes are closed lists like the record types: each value
+# is classified (cli-tracking.md, "归类") before its sessions are cut. A setting
+# becomes a system observation only when its value changes; an event becomes one in
+# place; a nudge is dropped and counted; state yields nothing. queued_command and
+# opened_file_in_ide relay the user and are handled on their own.
+_SETTING_ATTACHMENTS = frozenset(
+    {
+        "output_style",
+        "output_style_instructions",
+        "environment",
+        "date",
+        "date_change",
+        "instructions",
+        "nested_memory",
+        "session_context",
+        "model",
+        "auto_mode",
+        "auto_mode_exit",
+        "auto_mode_rules",
+        "plan_mode",
+        "plan_mode_exit",
+        "plan_mode_reentry",
+        "command_permissions",
+        "remote_session_change",
+        "skill_listing",
+        "dynamic_skill",
+        "agent_listing_delta",
+        "deferred_tools_delta",
+        "deferred_tools_record",
+        "mcp_instructions_delta",
+        "ultrathink_effort",
+        "session_cron_carry",
+    }
+)
+_EVENT_ATTACHMENTS = frozenset(
+    {
+        "file",
+        "edited_text_file",
+        "compact_file_reference",
+        "task_status",
+        "goal_status",
+        "invoked_skills",
+        "plan_file_reference",
+        "read_truncation_notice",
+        "hook_non_blocking_error",
+        "hook_cancelled",
+        "hook_system_message",
+        "hook_additional_context",
+        "critical_system_reminder",
+    }
+)
+_NUDGE_ATTACHMENTS = frozenset(
+    {
+        "total_tokens_reminder",
+        "task_reminder",
+        "todo_reminder",
+        "silent_turn_reminder",
+        "batching_reminder_sent",
+    }
+)
+_STATE_ATTACHMENTS = frozenset(
+    {
+        "prompt_snapshot",
+        "thinking_drop",
+        "credential_org",
+        "bash_output_audience_note",
+        "companion_intro",
+    }
+)
+# Settings that switch one thing on and off share a slot, so "on" after "off" counts
+# as a change.
+_SETTING_SLOTS = {
+    "date_change": "date",
+    "auto_mode_exit": "auto_mode",
+    "plan_mode_exit": "plan_mode",
+    "plan_mode_reentry": "plan_mode",
+}
+_EVENT_SUBTYPES = frozenset(
+    {
+        "compact_boundary",
+        "scheduled_task_fire",
+        "model_refusal_fallback",
+        "model_refusal_no_fallback",
+        "api_error",
+    }
+)
+# stop_hook_summary: what the Stop hook tells the model arrives as a user record.
+# away_summary is written for the returning user; the model does not see it.
+_STATE_SUBTYPES = frozenset(
+    {
+        "turn_duration",
+        "stop_hook_summary",
+        "bridge_status",
+        "informational",
+        "local_command",
+        "away_summary",
+    }
+)
+# The CLI's own wording for a file the user opened in the IDE, as it appears inline
+# in VS Code sessions.
+_IDE_OPENED_FILE = (
+    "<ide_opened_file>The user opened the file {} in the IDE. This may or may not be "
+    "related to the current task.</ide_opened_file>"
+)
+_GOAL_COMMAND = re.compile(
+    r"<command-name>/goal</command-name>.*?<command-args>(.*?)</command-args>", re.DOTALL
+)
+# Stands in for a /goal objective the harness repeats after the user set it.
+_GOAL_CITATION = "[the user's /goal]"
 # Meta records with no conversation content: the size note after an image Read
-# (the tool result already holds the image) and the caveat before local commands.
-_SKIPPED_META_PREFIXES = ("[Image: original ", "<local-command-caveat>")
+# (the tool result already holds the image), the PDF a Read returned (the tool result
+# already names the file; like images, its content is not read) and the caveat before
+# local commands.
+_SKIPPED_META_PREFIXES = ("[Image: original ", "[document]", "<local-command-caveat>")
 # Local slash commands (/login, /rate-limit-options) and their output never reach
 # the model.
 _LOCAL_COMMAND_PREFIXES = ("<command-name>", "<local-command-stdout>")
@@ -253,14 +364,52 @@ def render_tool_call(name: str, args: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def claude_units(merged: Path) -> Iterator[Item]:
+@attrs.define(slots=True, kw_only=True)
+class _ClaudeState:
+    """What earlier records of a file decide about later ones."""
+
+    nudges: Counter[str]
+    settings: dict[str, str] = attrs.Factory(dict)
+    goals: dict[str, re.Pattern[str]] = attrs.Factory(dict)
+    opened_files: set[str] = attrs.Factory(set)
+
+    def changed_setting(self, slot: str, text: str) -> bool:
+        """Record the value of a setting; whether it differs from the slot's last one."""
+        if self.settings.get(slot) == text:
+            return False
+        self.settings[slot] = text
+        return True
+
+    def new_goal(self, objective: str) -> bool:
+        """Record a /goal objective; whether this is its first appearance in the file."""
+        words = objective.split()
+        key = " ".join(words)
+        if key in self.goals:
+            return False
+        # The harness re-flows the objective when it repeats it (a goal check-in puts
+        # it on one line), so it is matched across any whitespace.
+        self.goals[key] = re.compile(r"\s+".join(map(re.escape, words)))
+        return True
+
+    def cite_goals(self, text: str) -> str:
+        """`text` with every known /goal objective replaced by a citation."""
+        for pattern in self.goals.values():
+            text = pattern.sub(_GOAL_CITATION, text)
+        return text
+
+
+def claude_units(merged: Path, nudges: Counter[str] | None = None) -> Iterator[Item]:
     """Yield the items of a merged Claude conversation in file (= timeline) order.
 
-    A user message is held back until the next item so that the image source
-    records following it can be attached.
+    A user message is held back, together with what the attachments after it yield,
+    until another record yields something, so that the image source records
+    following it can be attached; the CLI writes attachments between the two.
+    Dropped nudge attachments are counted by type into `nudges` when it is given.
     Raises ValueError on a record type or shape this cutter does not know.
     """
+    state = _ClaudeState(nudges=Counter() if nudges is None else nudges)
     pending: UserMessage | None = None
+    held: list[Item] = []
     for entry in read_jsonl(merged):
         if isinstance(entry, DamagedLine):
             raise ValueError(f"{merged}:{entry.line} is damaged; rebuild the merged corpus.")
@@ -280,19 +429,27 @@ def claude_units(merged: Path) -> Iterator[Item]:
                 )
             pending = pending.model_copy(update={"images": (*pending.images, *image_paths)})
             continue
-        items = list(_record_items(record, merged, entry.line))
+        items = list(_record_items(record, f"{merged}:{entry.line}", state))
         if not items:
+            continue
+        message_free = not any(isinstance(item, UserMessage) for item in items)
+        if pending is not None and kind == "attachment" and message_free:
+            held.extend(items)
             continue
         if pending is not None:
             yield pending
-            pending = None
+            yield from held
+            pending, held = None, []
         for item in items:
             if isinstance(item, UserMessage):
                 pending = item
+            elif pending is not None:
+                held.append(item)
             else:
                 yield item
     if pending is not None:
         yield pending
+        yield from held
 
 
 def _source(record: dict[str, Any]) -> Source:
@@ -310,6 +467,8 @@ def _text_of(content: str | list[dict[str, Any]]) -> str:
             parts.append(block["text"])
         elif block["type"] == "image":
             parts.append("[image]")
+        elif block["type"] == "document":
+            parts.append("[document]")
         elif block["type"] == "tool_reference":
             parts.append(f"[tool reference: {block['tool_name']}]")
         else:
@@ -322,10 +481,14 @@ def _message_body(content: str | list[dict[str, Any]]) -> str:
 
     The text already holds an "[Image #N]" marker per pasted image, and segment
     offsets count from the start of this text. VS Code puts the IDE wrapper and the
-    typed text in separate blocks; they are joined with a line break.
+    typed text in separate blocks; they are joined with a line break. An attached PDF
+    is a document block, not read, like an image.
     """
     if isinstance(content, str):
         return content
+    for block in content:
+        if block["type"] not in ("text", "image", "document"):
+            raise ValueError(f"Unknown block type {block['type']!r} in a user message.")
     texts: list[str] = [block["text"] for block in content if block["type"] == "text"]
     if not texts:
         raise ValueError("Expected a text block in a user message, got none.")
@@ -342,24 +505,66 @@ def _image_sources(record: dict[str, Any]) -> list[str] | None:
     return [line.removeprefix(_IMAGE_SOURCE).removesuffix("]") for line in text.splitlines()]
 
 
-def _record_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[Item]:
+def _record_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
+    """The items of one record; the harness's repeats of a /goal objective become a citation."""
+    for item in _record_items_as_written(record, where, state):
+        if isinstance(item, Observation) and item.origin != "tool_result":
+            item = item.model_copy(update={"text": state.cite_goals(item.text)})
+        yield item
+
+
+def _record_items_as_written(
+    record: dict[str, Any], where: str, state: _ClaudeState
+) -> Iterator[Item]:
     kind = record.get("type")
     if kind in _STATE_TYPES:
         return
     if kind == "attachment":
-        yield from _attachment_items(record, f"{merged}:{line}")
+        yield from _attachment_items(record, where, state)
+    elif kind == "system":
+        yield from _system_items(record, where, state)
     elif kind == "assistant":
         yield from _assistant_items(record)
     elif kind == "user":
-        yield from _user_items(record, merged, line)
+        yield from _user_items(record, where, state)
     else:
-        raise ValueError(f"{merged}:{line} has unknown record type {kind!r}; add it to units.py.")
+        raise ValueError(f"{where} has unknown record type {kind!r}; add it to units.py.")
 
 
-def _attachment_items(record: dict[str, Any], where: str) -> Iterator[Item]:
+def _attachment_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
     attachment = record["attachment"]
-    if attachment["type"] != "queued_command":
+    kind = attachment["type"]
+    if kind == "queued_command":
+        yield from _queued_items(record, where, state)
+    elif kind == "opened_file_in_ide":
+        if attachment["filename"] not in state.opened_files:
+            state.opened_files.add(attachment["filename"])
+            text = _IDE_OPENED_FILE.format(attachment["filename"])
+            yield from _human_items(record, text, queued=False)
+    elif kind == "goal_status":
+        yield from _goal_status_items(record, state)
+    elif kind == "deferred_tools_record" and not attachment["entries"]:
+        # Without entries the record only notes tool-input copies or name-only
+        # announcements; letting it fill the slot would repeat the full tool list
+        # at the next record that carries one.
         return
+    elif kind in _SETTING_ATTACHMENTS:
+        slot, text = _setting(attachment)
+        if state.changed_setting(slot, text):
+            yield _observation(record, "system", text)
+    elif kind in _EVENT_ATTACHMENTS:
+        yield _observation(record, "system", _attachment_text(attachment))
+    elif kind in _NUDGE_ATTACHMENTS:
+        state.nudges[kind] += 1
+    elif kind not in _STATE_ATTACHMENTS:
+        raise ValueError(
+            f"{where} has unknown attachment type {kind!r}; classify it in units.py "
+            "(cli-tracking.md, 归类)."
+        )
+
+
+def _queued_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
+    attachment = record["attachment"]
     prompt = attachment["prompt"]
     text = _text_of(prompt)
     origin = (attachment.get("origin") or {}).get("kind")
@@ -369,9 +574,112 @@ def _attachment_items(record: dict[str, Any], where: str) -> Iterator[Item]:
     elif origin == "task-notification" or text.startswith("<task-notification>"):
         yield _observation(record, "task_notification", text)
     elif origin is None:
-        yield from _unlabelled_items(record, _message_body(prompt), where, queued=True)
+        yield from _unlabelled_items(record, _message_body(prompt), where, state, queued=True)
     else:
         yield _observation(record, "system", text)
+
+
+def _goal_status_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[Item]:
+    """The Stop hook's verdict on a /goal; the objective is the user's the first time it appears.
+
+    The CLI writes an unmet sentinel when the goal is set, often just before the /goal
+    command and alone when the command was queued, so the objective can appear here
+    first. The sentinel itself is no verdict.
+    """
+    status = record["attachment"]
+    if state.new_goal(status["condition"]):
+        yield from _human_items(record, status["condition"], queued=False)
+    if status.get("sentinel") and not status["met"]:
+        return
+    verdict = {"met": status["met"], "reason": status.get("reason")}
+    yield _observation(record, "system", render_tool_call("goal_status", _present(verdict)))
+
+
+def _setting(attachment: dict[str, Any]) -> tuple[str, str]:
+    """The slot a setting fills and the text of its value."""
+    kind = attachment["type"]
+    if kind == "date_change":
+        return "date", render_tool_call("date", {"date": attachment["newDate"]})
+    if kind == "nested_memory":
+        return f"{kind}:{attachment['path']}", _attachment_text(attachment)
+    if kind == "dynamic_skill":
+        return f"{kind}:{attachment['skillDir']}", _attachment_text(attachment)
+    return _SETTING_SLOTS.get(kind, kind), _attachment_text(attachment)
+
+
+def _attachment_text(attachment: dict[str, Any]) -> str:
+    """The attachment as "type:" plus its fields, long text unwrapped so it reads as written."""
+    kind = attachment["type"]
+    fields = {key: value for key, value in attachment.items() if key != "type"}
+    if kind == "output_style_instructions":
+        fields = {"style": fields["style"]["name"], "prompt": fields["style"]["prompt"]}
+    elif kind == "instructions":
+        fields["files"] = "\n\n".join(f"{f['path']}\n{f['content']}" for f in fields["files"])
+    elif kind == "nested_memory":
+        fields["content"] = fields["content"]["content"]
+    elif kind == "session_context":
+        fields = {**fields.pop("context"), **fields}
+    elif kind == "environment":
+        fields = {**fields.pop("snapshot"), **fields}
+    elif kind == "file" and fields["content"]["type"] == "text":
+        fields["content"] = fields["content"]["file"]["content"]
+    elif kind == "invoked_skills":
+        fields["skills"] = "\n\n".join(f"{s['name']}\n{s['content']}" for s in fields["skills"])
+    elif kind == "deferred_tools_record":
+        fields = {"entries": fields["entries"]}
+        fields["entries"] = "\n\n".join(
+            f"{e['name']}: {e['description']}" for e in fields["entries"]
+        )
+    elif kind == "mcp_instructions_delta":
+        fields["addedBlocks"] = "\n\n".join(fields["addedBlocks"])
+    elif kind in ("agent_listing_delta", "deferred_tools_delta"):
+        fields["addedLines"] = "\n".join(fields.get("addedLines") or [])
+    elif kind == "hook_additional_context":
+        fields["content"] = "\n".join(fields["content"])
+    return render_tool_call(kind, _present(fields))
+
+
+def _present(fields: dict[str, Any]) -> dict[str, Any]:
+    """The fields that hold a value; False and 0 are values."""
+    return {key: value for key, value in fields.items() if value not in (None, "", [], {})}
+
+
+def _system_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
+    subtype = record.get("subtype")
+    if subtype == "local_command":
+        # Newer CLI versions write a typed slash command as a system record.
+        yield from _goal_command_items(record, record["content"], state)
+    elif subtype in _STATE_SUBTYPES:
+        return
+    elif subtype == "api_error":
+        # The error's shape differs across CLI versions; the HTTP headers carry nothing.
+        error = {key: value for key, value in record["error"].items() if key != "headers"}
+        retry = {"retryAttempt": record.get("retryAttempt"), "maxRetries": record.get("maxRetries")}
+        yield _observation(record, "system", render_tool_call(subtype, _present(error | retry)))
+    elif subtype == "model_refusal_no_fallback":
+        yield _observation(
+            record, "system", record["content"] or record.get("apiRefusalExplanation") or ""
+        )
+    elif subtype in _EVENT_SUBTYPES:
+        yield _observation(record, "system", record["content"])
+    else:
+        raise ValueError(
+            f"{where} has unknown system subtype {subtype!r}; classify it in units.py "
+            "(cli-tracking.md, 归类)."
+        )
+
+
+def _goal_command_items(record: dict[str, Any], raw: str, state: _ClaudeState) -> Iterator[Item]:
+    """A /goal command with an objective is the user's message; other local commands are not.
+
+    /goal runs locally, but its objective reaches the model through the Stop hook for
+    the rest of the session. It is a message only the first time it appears.
+    """
+    goal = _GOAL_COMMAND.search(strip_system_reminders(raw))
+    if goal is not None and goal.group(1).strip() and state.new_goal(goal.group(1)):
+        yield from _human_items(record, raw, queued=False)
+    else:
+        yield from _reminder_observation(record, raw)
 
 
 def _assistant_items(record: dict[str, Any]) -> Iterator[Item]:
@@ -388,6 +696,9 @@ def _assistant_items(record: dict[str, Any]) -> Iterator[Item]:
                 input=block["input"],
                 text=render_tool_call(block["name"], block["input"]),
             )
+        elif block["type"] == "fallback":
+            switch = {"from": block["from"]["model"], "to": block["to"]["model"]}
+            yield _observation(record, "system", render_tool_call("fallback", switch))
         elif block["type"] == "text" and synthetic:
             yield _observation(record, "system", block["text"])
         elif block["type"] == "text":
@@ -396,7 +707,7 @@ def _assistant_items(record: dict[str, Any]) -> Iterator[Item]:
             raise ValueError(f"Unknown assistant block type {block['type']!r} in {record['uuid']}.")
 
 
-def _user_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[Item]:
+def _user_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
     if record.get("isCompactSummary"):
         return
     content = record["message"]["content"]
@@ -430,18 +741,16 @@ def _user_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[Ite
     elif holds_only_reminders(raw):
         yield _observation(record, "system", raw)
     elif origin is None:
-        yield from _unlabelled_items(
-            record, _message_body(content), f"{merged}:{line}", queued=False
-        )
+        yield from _unlabelled_items(record, _message_body(content), where, state, queued=False)
     else:
         raise ValueError(
-            f"{merged}:{line} user record {record['uuid']} (origin {origin!r}) is neither a "
+            f"{where} user record {record['uuid']} (origin {origin!r}) is neither a "
             f"message, a signal nor an observation: {text[:200]!r}"
         )
 
 
 def _unlabelled_items(
-    record: dict[str, Any], raw: str, where: str, *, queued: bool
+    record: dict[str, Any], raw: str, where: str, state: _ClaudeState, *, queued: bool
 ) -> Iterator[Item]:
     """Text without an origin that no record flag explains: the user's, unless wrapped.
 
@@ -454,7 +763,7 @@ def _unlabelled_items(
     """
     text = strip_system_reminders(raw)
     if text.startswith(_LOCAL_COMMAND_PREFIXES):
-        yield from _reminder_observation(record, raw)
+        yield from _goal_command_items(record, raw, state)
         return
     if text.startswith(_USER_SHELL_OUTPUT_PREFIX):
         yield _observation(record, "system", raw)
@@ -753,29 +1062,35 @@ def _codex_output_text(output: str | list[dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
-def conversation_units(merged: Path) -> Iterator[Item]:
-    """The items of a merged conversation, cut by the platform its file name starts with."""
+def conversation_units(merged: Path, nudges: Counter[str] | None = None) -> Iterator[Item]:
+    """The items of a merged conversation, cut by the platform its file name starts with.
+
+    `nudges` counts the Claude nudge attachments dropped on the way; Codex has none.
+    """
     if merged.name.startswith("claude-"):
-        return claude_units(merged)
+        return claude_units(merged, nudges)
     if merged.name.startswith("codex-"):
         return codex_units(merged)
     raise ValueError(f"{merged.name} names no platform; merged files start with claude- or codex-.")
 
 
 def main() -> None:
-    """CLI entry point: write the items of MERGED as JSONL and print counts per kind."""
+    """CLI entry point: write the items of MERGED as JSONL; print counts per kind and dropped nudge."""
     parser = argparse.ArgumentParser(description="Cut a merged conversation into units.")
     parser.add_argument("merged", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
     counts: Counter[str] = Counter()
+    nudges: Counter[str] = Counter()
     with args.out.open("w", encoding="utf-8") as out:
-        for item in conversation_units(args.merged):
+        for item in conversation_units(args.merged, nudges):
             counts[item.kind] += 1
             out.write(item.model_dump_json() + "\n")
     for kind, n in counts.most_common():
         print(f"{n:7,}  {kind}")
+    for kind, n in nudges.most_common():
+        print(f"{n:7,}  dropped {kind}")
 
 
 if __name__ == "__main__":
