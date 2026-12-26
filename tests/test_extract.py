@@ -42,6 +42,7 @@ from intent_aligner.store import (
     Edge,
     EvidenceEntry,
     IntentNode,
+    ObservationNode,
     Stores,
     TopicStore,
     completed,
@@ -50,16 +51,17 @@ from intent_aligner.store import (
     load_store,
     write_evidence,
 )
-from intent_aligner.units import AIText, Item, Observation, UserSignal
+from intent_aligner.units import AIText, Item, Observation, SystemRules, UserSignal
 from intent_aligner.window import (
     PROMPT_BUDGET,
     Count,
     Digests,
+    PushedDigest,
     ResultDigest,
     ToolCompression,
     render_items,
 )
-from tests.test_segment import _whole_rest
+from tests.test_segment import _Script, _whole_rest
 from tests.test_window import TIMELINE, _call, _call_digest, _result, _source, _user
 
 FULL = Digests(
@@ -175,6 +177,7 @@ def _assignments(
     relation: Ask = _no_edges,
     step_relation: Ask = _no_edges,
     outcome: Ask = _no_outcomes,
+    outcome_summary: Ask = _no_outcomes_summary,
     outcome_update: Ask = _unchanged_outcomes,
     round_ask: Ask = _no_round,
     segment: Ask = _not_asked,
@@ -188,14 +191,14 @@ def _assignments(
         relation=relation,
         step_relation=step_relation,
         outcome=outcome,
-        outcome_summary=_no_outcomes_summary,
+        outcome_summary=outcome_summary,
         outcome_update=outcome_update,
         round=round_ask,
         segment=segment,
         expand=NO_EXPANSION,
     )
     stores = stores or Stores(merged_file="merged.jsonl", items=items)
-    segments = {"a1": [], **segments}
+    segments.setdefault("a1", [])
     events = extract_units(items, segments, digests, done or [], [], asks, count, stores, 2)
     return [event for event in events if isinstance(event, Assignment)]
 
@@ -847,7 +850,8 @@ def test_an_observation_can_open_a_topic() -> None:
     )
     items: list[Item] = [notice, _user("u1", "第一条")]
     stores = Stores(merged_file="merged.jsonl", items=items)
-    _assignments(items, {"u1": [_segment(0, 3)]}, FULL, _new_then_first([]), stores=stores)
+    digests = Digests(pushed={"n1": PushedDigest(uuid="n1", summaries=[notice.text])})
+    _assignments(items, {"u1": [_segment(0, 3)]}, digests, _new_then_first([]), stores=stores)
 
     assert [s.kind for s in stores.stores["T001"].spans] == ["user_text"], stores.stores
 
@@ -1355,64 +1359,6 @@ def test_an_aggregates_first_result_is_its_observation_as_summarized() -> None:
     assert got == [("O001", "结果c1"), ("O002", "结果c2")], got
 
 
-def test_call_c_gives_a_picked_pushed_observation_its_node() -> None:
-    notice = Observation(
-        source=_source("n1"), origin="system", text="API 错误", tool_use_id=None, is_error=False
-    )
-    items: list[Item] = [_user("u1", "第一条"), notice, _call("c1")]
-    stores = Stores(merged_file="merged.jsonl", items=items)
-
-    def relation(prompt: str) -> str:
-        if "P1" not in prompt:
-            return '{"edges": []}'
-        edge = {"from": "P1", "to": "G001", "relation": "triggers", "evidence": "API 错误"}
-        return json.dumps({"edges": [edge]})
-
-    _assignments(items, ONE_SEGMENT, FULL, _new_then_first([]), stores=stores, relation=relation)
-
-    node = stores.stores["T001"].meta.graph.nodes["O001"]
-    assert node.type == "observation" and node.label == "概括", node
-    assert _edges(stores) == [("O001", "G001", "triggers", "S002")], _edges(stores)
-    assert list(stores.pending) == [], "a picked observation stops being pending"
-
-
-def test_a_pending_observation_outside_the_window_is_offered_and_quoted_from_its_raw_text() -> None:
-    notice = Observation(
-        source=_source("n1"), origin="system", text="API 错误", tool_use_id=None, is_error=False
-    )
-    items: list[Item] = [
-        _user("u1", "第一条"),
-        notice,
-        _user("u2", "第二条"),
-        _user("u3", "第三条"),
-        _user("u4", "第四条"),
-        _call("c1"),
-    ]
-    segments = {u: [_segment(0, 3)] for u in ("u1", "u2", "u3", "u4")}
-    stores = Stores(merged_file="merged.jsonl", items=items)
-    offered: list[object] = []
-
-    def relation(prompt: str) -> str:
-        candidates = _header(prompt)["candidates"]
-        assert isinstance(candidates, list)
-        picked = [c for c in candidates if isinstance(c, dict) and c["id"] == "P1"]
-        if "第四条" not in prompt or not picked:
-            return '{"edges": []}'
-        window = prompt[prompt.index("<此前的对话>") : prompt.index("</此前的对话>")]
-        assert "API 错误" not in window, window
-        offered.extend(picked)
-        edge = {"from": "P1", "to": "G001", "relation": "triggers", "evidence": "API 错误"}
-        return json.dumps({"edges": [edge]})
-
-    _assignments(items, segments, FULL, _new_then_first([]), stores=stores, relation=relation)
-
-    assert offered == [{"id": "P1", "text": "API 错误"}], offered
-    edge = stores.stores["T001"].meta.graph.edges[0]
-    assert (edge.from_, edge.to, edge.relation) == ("O001", "G001", "triggers"), edge
-    assert stores.resolve(edge.evidence) == "API 错误", edge.evidence
-    assert list(stores.pending) == [], stores.pending
-
-
 def test_a_call_that_joins_an_existing_aggregate_is_asked_only_for_its_step() -> None:
     asked: list[tuple[str, str]] = []
 
@@ -1670,7 +1616,6 @@ def test_replaying_the_assignments_rebuilds_the_same_stores() -> None:
     )
 
     assert replayed.stores == stores.stores
-    assert replayed.pending == stores.pending
 
 
 def test_a_new_topic_does_not_hide_a_failure_from_the_log() -> None:
@@ -1694,6 +1639,60 @@ def test_a_message_without_intents_is_logged_as_a_placeholder() -> None:
 
     assert got[0].placeholder, got
     assert any("placeholder" in line for line in log_lines(got[0])), got
+
+
+def test_a_whole_rule_section_of_facts_is_a_placeholder_without_review() -> None:
+    rule = SystemRules(
+        source=_source("r"), name="Demo.md", heading="Facts", body="# Facts\nOne file."
+    )
+    items: list[Item] = [rule]
+    stores = Stores(merged_file="merged.jsonl", items=items)
+    (record,) = _assignments(
+        items,
+        {},
+        Digests(),
+        _new_then_first([]),
+        stores=stores,
+        segment=_Script('{"intents":[],"segment_end":"One file."}'),
+        registry=_not_asked,
+        relation=_not_asked,
+    )
+    assert record.placeholder and not record.needs_review and record.review_reason is None
+    assert any("rule section" in line and "placeholder" in line for line in log_lines(record))
+    topic = stores.stores["T001"]
+    assert not topic.meta.graph.nodes
+    (span,) = topic.spans
+    assert span.text == rule.body and not span.intents and not span.needs_review
+
+
+def test_a_fact_segment_needs_no_review_but_an_unlocated_rule_segment_does() -> None:
+    rule = SystemRules(source=_source("r"), name="Demo.md", heading="", body="One file. Read it.")
+    items: list[Item] = [rule]
+    stores = Stores(merged_file="merged.jsonl", items=items)
+    segments: dict[str, list[Segment]] = {}
+
+    def cut(prompt: str) -> str:
+        if "<剩余>\nOne file." in prompt:
+            return '{"intents":[],"segment_end":"One file."}'
+        return '{"intents":[],"segment_end":"Missing."}'
+
+    first, last = _assignments(
+        items,
+        segments,
+        Digests(),
+        _new_then_first([]),
+        stores=stores,
+        segment=cut,
+        registry=_not_asked,
+        relation=_not_asked,
+    )
+    assert not first.placeholder and not first.needs_review
+    assert not last.placeholder and last.needs_review
+    assert [s.needs_review for s in segments["r"]] == [False, True]
+    assert [(s.text, s.needs_review) for s in stores.stores["T001"].spans] == [
+        ("One file. ", None),
+        ("Read it.", True),
+    ]
 
 
 def test_a_call_whose_compression_was_capped_keeps_its_intents_for_review() -> None:
@@ -1916,3 +1915,218 @@ def test_pointer_assignments_and_topic_yaml_round_trip_on_resume(tmp_path: Path)
     assert resumed.resolve(tool_intent.evidence) == "Bash"
     entry = json.loads((tmp_path / "evidence.jsonl").read_bytes().splitlines()[0])
     assert entry["evidence"] == [[2, "d", 0, 4]]
+
+
+def _rule_answer(text: str) -> str:
+    intent = StatedIntent(
+        text="常规要求", evidence=text, explicit=True, note="", done_when_said=True
+    )
+    return json.dumps({"intents": [intent.model_dump()], "segment_end": text})
+
+
+def _pushed(uuid: str) -> Observation:
+    return Observation(
+        source=_source(uuid), origin="system", text="raw" * 1000, tool_use_id=None, is_error=False
+    )
+
+
+def test_rules_share_one_topic_per_section_even_when_resuming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = SystemRules(
+        source=_source("a#rule-1"), name="Demo.md", heading="Tests", body="# Tests\nCheck. Verify."
+    )
+    second = SystemRules(
+        source=_source("a#rule-2"), name="Demo.md", heading="Docs", body="# Docs\nWrite."
+    )
+    items: list[Item] = [_pushed("p"), first, second]
+    digests = Digests(pushed={"p": PushedDigest(uuid="p", summaries=["window-only"])})
+    segment = _Script(*map(_rule_answer, ["Check.", "Verify.", "Write."]))
+    topics: list[str] = []
+    matches: list[str] = []
+
+    def registry(prompt: str) -> str:
+        matches.append(prompt)
+        return _all_new(prompt)
+
+    monkeypatch.setitem(NO_EXPANSION, "SEG", _not_asked)
+    segments: dict[str, list[Segment]] = {}
+    stores = Stores(merged_file="merged.jsonl", items=items)
+    records = _assignments(
+        items,
+        segments,
+        digests,
+        _new_then_first(topics),
+        segment=segment,
+        registry=registry,
+        relation=_not_asked,
+        stores=stores,
+    )
+    assert [a.attempts for a in records] == [1, 1, 0, 1]
+    assert [a.topic for a in records] == ["T001"] * 4
+    assert len(topics) == len(segment.prompts) == 3
+    assert first.body in topics[1] and second.body in topics[2]
+    assert [_header(p)["candidates"] for p in matches] == [["I001"], ["I001", "I002"]]
+    for prompt in [*topics[1:], *segment.prompts, *matches]:
+        assert "<此前的对话>" not in prompt and "window-only" not in prompt
+    assert all(not a.intents[0].done_when_said for a in records[1:])
+    topic = stores.stores["T001"]
+    assert not completed(topic.meta.graph)
+    assert [(s.kind, s.source.heading) for s in topic.spans] == [
+        ("system_text", "Tests"),
+        ("system_text", "Tests"),
+        ("system_text", "Docs"),
+    ]
+    assert "".join(s.text for s in topic.spans) == first.body + second.body
+    for node in topic.meta.graph.nodes.values():
+        if isinstance(node, IntentNode):
+            assert node.actor == "system" and not node.done_when_said
+    path = tmp_path / "topic.yaml"
+    path.write_text(dump_store(topic))
+    assert load_store(path) == topic
+    path = tmp_path / "segments.jsonl"
+    path.write_text(
+        MessageSegments(
+            uuid=first.source.uuid, segments=[segments[first.source.uuid][0]]
+        ).model_dump_json()
+        + "\n"
+    )
+    resumed = Stores(merged_file="merged.jsonl", items=items)
+    calls: list[str] = []
+    tail = _assignments(
+        items,
+        load_segments(path),
+        digests,
+        _new_then_first(calls),
+        done=records[:2],
+        segment=_Script(_rule_answer("Verify."), _rule_answer("Write.")),
+        relation=_not_asked,
+        stores=resumed,
+    )
+    assert len(calls) == 1 and second.body in calls[0]
+    assert tail == records[2:] and resumed.stores == stores.stores
+
+
+def test_only_user_and_ai_can_respond_and_rules_never_become_outcomes() -> None:
+    items: list[Item] = [
+        SystemRules(source=_source("r"), name="Demo.md", heading="", body="Check."),
+        _user("u", "第一项"),
+        AIText(source=_source("a"), text="第二项"),
+        _pushed("p"),
+    ]
+    segments = {
+        key: [_segment(0, 3).model_copy(update={"intents": _said(key)})] for key in ("u", "a")
+    }
+    digests = Digests(pushed={"p": PushedDigest(uuid="p", summaries=["visible"])})
+
+    def edge(relation: str, quote: str) -> str:
+        return json.dumps(
+            {"edges": [{"from": "I002", "to": "I001", "relation": relation, "evidence": quote}]}
+        )
+
+    c = _Script(
+        edge("responds", "第一项"),
+        edge("serves", "Check."),
+        edge("serves", "第一项"),
+        _no_edges(""),
+    )
+    d = _Script(
+        '{"outcomes":[{"target":"I001","relation":"satisfies"}],"summary":"bad"}',
+        '{"outcomes":[{"target":"I002","relation":"satisfies"}],"summary":"done"}',
+    )
+    stores = Stores(merged_file="merged.jsonl", items=items)
+    records = _assignments(
+        items,
+        segments,
+        digests,
+        _new_then_first([]),
+        stores=stores,
+        segment=_Script(_rule_answer("Check.")),
+        relation=c,
+        registry=_not_asked,
+        outcome_summary=d,
+    )
+    assert all(not a.needs_review for a in records)
+    assert "系统规则" in c.prompts[1]
+    assert [_header(p)["candidates"] for p in (c.prompts[0], c.prompts[-1], d.prompts[0])] == [
+        ["I001"],
+        ["I001", "I002"],
+        ["I002", "I003"],
+    ]
+    assert "常驻" in c.prompts[0] and "Check." not in c.prompts[0]
+    assert "visible" in d.prompts[0] and "raw" * 100 not in d.prompts[0]
+    graph = stores.stores["T001"].meta.graph
+    assert [(e.relation, e.to) for e in graph.edges] == [("serves", "I001"), ("satisfies", "I002")]
+    assert graph.edges[-1].evidence == (Address(3, "d", 0, 7),)
+    assert completed(graph) == {"I002"}
+    bad = graph.edges[-1].model_copy(update={"to": "I001"})
+    assert not completed(graph.model_copy(update={"edges": [bad]}))
+
+
+def test_pushes_enter_the_graph_immediately_and_can_trigger_an_intent() -> None:
+    items: list[Item] = [
+        _pushed("p"),
+        _pushed("q").model_copy(update={"origin": "task_notification"}),
+        _user("u", "第一项"),
+    ]
+    digests = Digests(
+        pushed={key: PushedDigest(uuid=key, summaries=[key + " notice"]) for key in ("p", "q")}
+    )
+    c = _Script(
+        '{"edges":[{"from":"O001","to":"I001","relation":"triggers","evidence":"p notice"}]}'
+    )
+    stores = Stores(merged_file="merged.jsonl", items=items)
+    records = _assignments(
+        items,
+        {"u": [_segment(0, 3).model_copy(update={"intents": _said("做事")})]},
+        digests,
+        _new_then_first([]),
+        relation=c,
+        stores=stores,
+    )
+    assert [a.observations[0].id for a in records[:2] if not a.edges] == ["O001", "O002"]
+    assert _header(c.prompts[0])["candidates"] == ["O001", "O002"]
+    graph = stores.stores["T001"].meta.graph
+    assert [
+        (n.origin, n.label) for n in graph.nodes.values() if isinstance(n, ObservationNode)
+    ] == [("system", "概括"), ("task_notification", "概括")]
+    assert graph.edges[0].evidence == (Address(0, "d", 0, 8),)
+
+
+def test_failed_push_keeps_only_the_digest_even_when_unassigned() -> None:
+    items: list[Item] = [_pushed("p"), _pushed("q")]
+    digests = Digests(
+        pushed={key: PushedDigest(uuid=key, summaries=["brief"]) for key in ("p", "q")}
+    )
+    stores = Stores(merged_file="merged.jsonl", items=items)
+    t = _Script('{"topic":"NEW","title":"demo"}', *(["{}"] * T_ATTEMPTS))
+    records = _assignments(items, {}, digests, t, outcome_summary=lambda _: "{}", stores=stores)
+    assert [r.topic for r in records] == ["T001", None]
+    for record in records:
+        node = stores.stores[record.topic].meta.graph.nodes[record.observations[0].id]
+        assert isinstance(node, ObservationNode) and node.needs_review and node.label == "brief"
+
+
+def test_empty_system_push_still_has_a_review_node() -> None:
+    items: list[Item] = [_pushed("empty").model_copy(update={"text": ""})]
+    digests = Digests(pushed={"empty": PushedDigest(uuid="empty", summaries=[""])})
+    stores = Stores(merged_file="merged.jsonl", items=items)
+    _assignments(items, {}, digests, _new_then_first([]), stores=stores, outcome_summary=_not_asked)
+    node = stores.topic_nodes("T001")["O001"]
+    assert isinstance(node, ObservationNode) and node.needs_review and node.label == ""
+
+
+def test_expanding_a_short_push_keeps_its_digest_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    items: list[Item] = [_pushed("p").model_copy(update={"text": "notice"}), _user("u", "第一项")]
+    digests = Digests(pushed={"p": PushedDigest(uuid="p", summaries=["notice"])})
+    monkeypatch.setitem(NO_EXPANSION, "C", _Script('{"need":["O001"]}', '{"need":[]}'))
+    c = _Script('{"edges":[{"from":"O001","to":"I001","relation":"triggers","evidence":"notice"}]}')
+    records = _assignments(
+        items,
+        {"u": [_segment(0, 3).model_copy(update={"intents": _said("做事")})]},
+        digests,
+        _new_then_first([]),
+        relation=c,
+    )
+    assert "O001（记录 R0） 的原文" in c.prompts[0]
+    assert records[1].edges[0].evidence == (Address(0, "d", 0, 6),)

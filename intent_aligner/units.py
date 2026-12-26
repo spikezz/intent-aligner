@@ -1,8 +1,8 @@
 """Cut a merged Claude or Codex conversation into processing units, in timeline order.
 
 The unit kinds and processing order are described in docs/public/architecture.md.
-A user_message is one unit here; intent_aligner.segment walks a pointer through
-it. ai_text is context only: injected into input, never processed.
+Segmentation walks a pointer through user messages, AI text and sections of
+standing system rules. Only user and AI speech open conversation rounds.
 
 Usage: python -m intent_aligner.units MERGED.jsonl --out UNITS.jsonl
 """
@@ -12,7 +12,8 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from collections import Counter
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
@@ -21,12 +22,12 @@ from typing import Annotated, Any, Literal
 import attrs
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from intent_aligner.jsonl import DamagedLine, read_jsonl
+from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
 from intent_aligner.seeds import BERLIN
 
 
 class Source(BaseModel):
-    """Where an item comes from: the record's session, uuid and Berlin-local time."""
+    """The session, item key (record UUID with an optional suffix) and Berlin-local time."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -77,6 +78,9 @@ class ToolCall(BaseModel):
     text: str
 
 
+PushedOrigin = Literal["task_notification", "system"]
+
+
 class Observation(BaseModel):
     """What the environment reported; `tool_use_id` is set for tool results."""
 
@@ -84,10 +88,15 @@ class Observation(BaseModel):
 
     kind: Literal["observation"] = "observation"
     source: Source
-    origin: Literal["tool_result", "task_notification", "system"]
+    origin: Literal["tool_result"] | PushedOrigin
     text: str
     tool_use_id: str | None
     is_error: bool
+
+    @property
+    def digest_key(self) -> str:
+        """The tool call id for a result, or the item key for a push."""
+        return self.tool_use_id if self.tool_use_id is not None else self.source.uuid
 
 
 class AIText(BaseModel):
@@ -115,11 +124,35 @@ class AIText(BaseModel):
         return ()
 
 
+class SystemRules(BaseModel):
+    """One verbatim section of standing rules supplied by the harness."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["system_rules"] = "system_rules"
+    source: Source
+    name: str
+    heading: str
+    body: str
+
+    @property
+    def speaker(self) -> Literal["system"]:
+        """The actor that issued these rules."""
+        return "system"
+
+    @property
+    def images(self) -> tuple[()]:
+        """Rule attachments carry no images."""
+        return ()
+
+
+Actor = Literal["user", "ai", "system"]
 Speech = UserMessage | AIText
-SPEAKER_NAMES = {"user": "用户", "ai": "AI"}
+Segmentable = Speech | SystemRules
+SPEAKER_NAMES = {"user": "用户", "ai": "AI", "system": "系统"}
 
 Item = Annotated[
-    UserMessage | UserSignal | ToolCall | Observation | AIText,
+    Segmentable | UserSignal | ToolCall | Observation,
     Field(discriminator="kind"),
 ]
 ITEM_ADAPTER: TypeAdapter[Item] = TypeAdapter(Item)
@@ -179,20 +212,32 @@ _STATE_TYPES = frozenset(
         "data-flow-incomplete",
     }
 )
+
+
 # Attachments and system subtypes are closed lists like the record types: each value
 # is classified (cli-tracking.md, "归类") before its sessions are cut. A setting
 # becomes a system observation only when its value changes; an event becomes one in
-# place; a nudge is dropped and counted; state yields nothing. queued_command and
+# place; only the first nudge of each kind is shown; state yields nothing. queued_command and
 # opened_file_in_ide relay the user and are handled on their own.
+@attrs.frozen(slots=True)
+class _RuleFields:
+    container: str
+    entry_name: str | None
+    body: str
+
+
+_RULE_ATTACHMENTS = {
+    "instructions": _RuleFields("files", "path", "content"),
+    "nested_memory": _RuleFields("content", None, "content"),
+    "output_style_instructions": _RuleFields("style", "name", "prompt"),
+    "invoked_skills": _RuleFields("skills", "name", "content"),
+}
 _SETTING_ATTACHMENTS = frozenset(
     {
         "output_style",
-        "output_style_instructions",
         "environment",
         "date",
         "date_change",
-        "instructions",
-        "nested_memory",
         "session_context",
         "model",
         "auto_mode",
@@ -220,7 +265,6 @@ _EVENT_ATTACHMENTS = frozenset(
         "compact_file_reference",
         "task_status",
         "goal_status",
-        "invoked_skills",
         "plan_file_reference",
         "read_truncation_notice",
         "hook_non_blocking_error",
@@ -366,9 +410,11 @@ def render_tool_call(name: str, args: dict[str, Any]) -> str:
 
 @attrs.define(slots=True, kw_only=True)
 class _ClaudeState:
-    """What earlier records of a file decide about later ones."""
+    """What earlier records of one Claude session decide about later ones."""
 
-    nudges: Counter[str]
+    seen_nudges: set[str] = attrs.Factory(set)
+    repeated_nudges: Counter[str] = attrs.Factory(Counter)
+    rules: set[tuple[str, str]] = attrs.Factory(set)
     settings: dict[str, str] = attrs.Factory(dict)
     goals: dict[str, re.Pattern[str]] = attrs.Factory(dict)
     opened_files: set[str] = attrs.Factory(set)
@@ -404,10 +450,27 @@ def claude_units(merged: Path, nudges: Counter[str] | None = None) -> Iterator[I
     A user message is held back, together with what the attachments after it yield,
     until another record yields something, so that the image source records
     following it can be attached; the CLI writes attachments between the two.
-    Dropped nudge attachments are counted by type into `nudges` when it is given.
+    The first nudge per session and kind is kept. Each later one increments
+    `nudges` for its kind even when its text changes.
     Raises ValueError on a record type or shape this cutter does not know.
     """
-    state = _ClaudeState(nudges=Counter() if nudges is None else nudges)
+    from intent_aligner.parts import part_of
+
+    states = defaultdict[str, _ClaudeState](_ClaudeState)
+    # A slice shares its session's digests. Rebuild the cutter state so repeats
+    # before the slice do not reappear with keys that have no digest.
+    part = part_of(merged)
+    if part is not None and part.first_line > 1:
+        for earlier in read_jsonl(Path(part.source)):
+            if earlier.line >= part.first_line - 1:
+                break
+            if isinstance(earlier, Record) and _image_sources(earlier.data) is None:
+                state = states[earlier.data.get("sessionId", "")]
+                for _ in _record_items(earlier.data, f"{part.source}:{earlier.line}", state):
+                    pass
+        for state in states.values():
+            state.repeated_nudges.clear()
+
     pending: UserMessage | None = None
     held: list[Item] = []
     for entry in read_jsonl(merged):
@@ -429,6 +492,7 @@ def claude_units(merged: Path, nudges: Counter[str] | None = None) -> Iterator[I
                 )
             pending = pending.model_copy(update={"images": (*pending.images, *image_paths)})
             continue
+        state = states[record.get("sessionId", "")]
         items = list(_record_items(record, f"{merged}:{entry.line}", state))
         if not items:
             continue
@@ -450,6 +514,9 @@ def claude_units(merged: Path, nudges: Counter[str] | None = None) -> Iterator[I
     if pending is not None:
         yield pending
         yield from held
+    if nudges is not None:
+        for state in states.values():
+            nudges.update(state.repeated_nudges)
 
 
 def _source(record: dict[str, Any]) -> Source:
@@ -507,9 +574,14 @@ def _image_sources(record: dict[str, Any]) -> list[str] | None:
 
 def _record_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
     """The items of one record; the harness's repeats of a /goal objective become a citation."""
+    pushes = 0
     for item in _record_items_as_written(record, where, state):
         if isinstance(item, Observation) and item.origin != "tool_result":
-            item = item.model_copy(update={"text": state.cite_goals(item.text)})
+            pushes += 1
+            source = item.source
+            if pushes > 1:
+                source = source.model_copy(update={"uuid": f"{source.uuid}#push-{pushes}"})
+            item = item.model_copy(update={"source": source, "text": state.cite_goals(item.text)})
         yield item
 
 
@@ -548,6 +620,8 @@ def _attachment_items(record: dict[str, Any], where: str, state: _ClaudeState) -
         # announcements; letting it fill the slot would repeat the full tool list
         # at the next record that carries one.
         return
+    elif kind in _RULE_ATTACHMENTS:
+        yield from _rule_items(record, attachment, state)
     elif kind in _SETTING_ATTACHMENTS:
         slot, text = _setting(attachment)
         if state.changed_setting(slot, text):
@@ -555,12 +629,142 @@ def _attachment_items(record: dict[str, Any], where: str, state: _ClaudeState) -
     elif kind in _EVENT_ATTACHMENTS:
         yield _observation(record, "system", _attachment_text(attachment))
     elif kind in _NUDGE_ATTACHMENTS:
-        state.nudges[kind] += 1
+        if kind in state.seen_nudges:
+            state.repeated_nudges[kind] += 1
+        else:
+            state.seen_nudges.add(kind)
+            yield _observation(record, "system", _attachment_text(attachment))
     elif kind not in _STATE_ATTACHMENTS:
         raise ValueError(
             f"{where} has unknown attachment type {kind!r}; classify it in units.py "
             "(cli-tracking.md, 归类)."
         )
+
+
+_RULE_LIMIT = 6_000
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+_ATX = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
+_SETEXT = re.compile(r" {0,3}(=+|-+)[ \t]*")
+_HORIZONTAL_RULE = re.compile(r" {0,3}([*_-])(?:[ \t]*\1){2,}[ \t]*")
+
+
+def _headings(lines: list[str]) -> Iterator[tuple[int, int, int, str]]:
+    """Line ranges, levels and titles of headings outside fenced code."""
+    fence = ""
+    index = 0
+    while index < len(lines):
+        start = index
+        line = lines[index].rstrip("\r\n")
+        index += 1
+        marker = _FENCE.fullmatch(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            continue
+        if marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            fence = marker[1]
+            continue
+        atx = _ATX.fullmatch(line)
+        if atx:
+            title = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", atx[2] or "")
+            yield start, index, len(atx[1]), title.strip()
+        elif index < len(lines) and line.strip() and not line.startswith(("    ", "\t")):
+            underline = _SETEXT.fullmatch(lines[index].rstrip("\r\n"))
+            if underline and not _SETEXT.fullmatch(line) and not _HORIZONTAL_RULE.fullmatch(line):
+                index += 1
+                yield start, index, 1 if underline[1][0] == "=" else 2, line.strip()
+
+
+def _has_rule_text(line: str) -> bool:
+    return bool(line.strip()) and not _HORIZONTAL_RULE.fullmatch(line.rstrip())
+
+
+def _rule_chunks(heading: str, prefix: str, content: str, suffix: str) -> Iterator[tuple[str, str]]:
+    """Prefer blank lines and keep some body text on both sides of each cut."""
+    body = prefix + content + suffix
+    start = 0
+    if len(body) > _RULE_LIMIT:
+        blanks = [m.end() for m in re.finditer(r"(?m)^[ \t]*\r?\n", body)]
+        last = len(prefix) + len(content.rstrip()) - 1
+        cursor = 0
+        while len(body) - cursor > _RULE_LIMIT and cursor < last:
+            limit = min(cursor + _RULE_LIMIT, last)
+            index = bisect_right(blanks, limit)
+            blank = blanks[index - 1] if index else 0
+            begin = max(cursor, len(prefix))
+            # A hard cut can land directly before a run of separators.
+            for end in (blank, limit):
+                if end > begin and any(
+                    _has_rule_text(line) for line in body[begin:end].splitlines()
+                ):
+                    yield heading, body[start:end]
+                    start = cursor = end
+                    break
+            else:
+                cursor = limit
+    yield heading, body[start:]
+
+
+def rule_sections(text: str) -> Iterator[tuple[str, str]]:
+    """Keep structural lines with the next body, or the last body at the end.
+
+    An attachment made solely of headings, separators and whitespace has no body.
+    Otherwise the sections concatenate to the original text.
+    """
+    lines = text.splitlines(keepends=True)
+    path: list[tuple[int, str]] = []
+    sections: list[tuple[int, int, int, str]] = []
+    start = content = 0
+
+    def finish(stop: int) -> None:
+        nonlocal start
+        body = [i for i in range(content, stop) if _has_rule_text(lines[i])]
+        if body:
+            heading = " / ".join(name for _, name in path)
+            sections.append((start, body[0], body[-1] + 1, heading))
+            start = stop
+
+    for begin, end, level, title in _headings(lines):
+        finish(begin)
+        while path and path[-1][0] >= level:
+            path.pop()
+        path.append((level, title))
+        content = end
+    finish(len(lines))
+
+    for i, (start, first, end, heading) in enumerate(sections):
+        stop = sections[i + 1][0] if i + 1 < len(sections) else len(lines)
+        yield from _rule_chunks(
+            heading,
+            "".join(lines[start:first]),
+            "".join(lines[first:end]),
+            "".join(lines[end:stop]),
+        )
+
+
+def _rule_items(
+    record: dict[str, Any], attachment: dict[str, Any], state: _ClaudeState
+) -> Iterator[SystemRules]:
+    rule = _RULE_ATTACHMENTS[attachment["type"]]
+    value = attachment.get(rule.container)
+    if not value:
+        return
+    entries = value if isinstance(value, list) else [value]
+    source = _source(record)
+    number = 0
+    for entry in entries:
+        text = entry.get(rule.body)
+        if not text:
+            continue
+        name = entry[rule.entry_name] if rule.entry_name is not None else attachment["path"]
+        for heading, body in rule_sections(text):
+            # Number before deduplication to keep keys independent of earlier records.
+            number += 1
+            if (name, body) in state.rules:
+                continue
+            state.rules.add((name, body))
+            key = source.model_copy(update={"uuid": f"{source.uuid}#rule-{number}"})
+            yield SystemRules(source=key, name=name, heading=heading, body=body)
 
 
 def _queued_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
@@ -600,8 +804,6 @@ def _setting(attachment: dict[str, Any]) -> tuple[str, str]:
     kind = attachment["type"]
     if kind == "date_change":
         return "date", render_tool_call("date", {"date": attachment["newDate"]})
-    if kind == "nested_memory":
-        return f"{kind}:{attachment['path']}", _attachment_text(attachment)
     if kind == "dynamic_skill":
         return f"{kind}:{attachment['skillDir']}", _attachment_text(attachment)
     return _SETTING_SLOTS.get(kind, kind), _attachment_text(attachment)
@@ -611,20 +813,12 @@ def _attachment_text(attachment: dict[str, Any]) -> str:
     """The attachment as "type:" plus its fields, long text unwrapped so it reads as written."""
     kind = attachment["type"]
     fields = {key: value for key, value in attachment.items() if key != "type"}
-    if kind == "output_style_instructions":
-        fields = {"style": fields["style"]["name"], "prompt": fields["style"]["prompt"]}
-    elif kind == "instructions":
-        fields["files"] = "\n\n".join(f"{f['path']}\n{f['content']}" for f in fields["files"])
-    elif kind == "nested_memory":
-        fields["content"] = fields["content"]["content"]
-    elif kind == "session_context":
+    if kind == "session_context":
         fields = {**fields.pop("context"), **fields}
     elif kind == "environment":
         fields = {**fields.pop("snapshot"), **fields}
     elif kind == "file" and fields["content"]["type"] == "text":
         fields["content"] = fields["content"]["file"]["content"]
-    elif kind == "invoked_skills":
-        fields["skills"] = "\n\n".join(f"{s['name']}\n{s['content']}" for s in fields["skills"])
     elif kind == "deferred_tools_record":
         fields = {"entries": fields["entries"]}
         fields["entries"] = "\n\n".join(
@@ -721,8 +915,7 @@ def _user_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iter
         return
     raw = _text_of(content)
     # The record is classified without its reminders. An observation keeps them in its
-    # text; next to anything else they become a system observation of their own, because
-    # a record yields at most one observation (observations are found by uuid).
+    # text; next to anything else they become a system observation of their own.
     text = strip_system_reminders(raw)
     if record.get("isMeta"):
         if origin == "channel":
@@ -801,9 +994,7 @@ def _tool_result_item(record: dict[str, Any], block: dict[str, Any]) -> Item:
     )
 
 
-def _observation(
-    record: dict[str, Any], origin: Literal["task_notification", "system"], text: str
-) -> Observation:
+def _observation(record: dict[str, Any], origin: PushedOrigin, text: str) -> Observation:
     return Observation(
         source=_source(record), origin=origin, text=text, tool_use_id=None, is_error=False
     )
@@ -1065,7 +1256,7 @@ def _codex_output_text(output: str | list[dict[str, Any]]) -> str:
 def conversation_units(merged: Path, nudges: Counter[str] | None = None) -> Iterator[Item]:
     """The items of a merged conversation, cut by the platform its file name starts with.
 
-    `nudges` counts the Claude nudge attachments dropped on the way; Codex has none.
+    `nudges` counts the repeated Claude nudge attachments skipped on the way; Codex has none.
     """
     if merged.name.startswith("claude-"):
         return claude_units(merged, nudges)
@@ -1075,7 +1266,7 @@ def conversation_units(merged: Path, nudges: Counter[str] | None = None) -> Iter
 
 
 def main() -> None:
-    """CLI entry point: write the items of MERGED as JSONL; print counts per kind and dropped nudge."""
+    """CLI entry point: write the items of MERGED as JSONL; print counts per kind and repeated nudge."""
     parser = argparse.ArgumentParser(description="Cut a merged conversation into units.")
     parser.add_argument("merged", type=Path)
     parser.add_argument("--out", type=Path, required=True)
@@ -1090,7 +1281,7 @@ def main() -> None:
     for kind, n in counts.most_common():
         print(f"{n:7,}  {kind}")
     for kind, n in nudges.most_common():
-        print(f"{n:7,}  dropped {kind}")
+        print(f"{n:7,}  repeated {kind}")
 
 
 if __name__ == "__main__":

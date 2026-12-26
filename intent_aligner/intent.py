@@ -1,6 +1,6 @@
 """An intent as the steps that find one write it: text, evidence, and whether it was said.
 
-Segmentation writes the intents of speech segments, call A those of user signals and
+Segmentation writes the intents of speech and rule segments, call A those of user signals and
 level-1 compression those of tool calls; the main loop takes them as they are, so all
 share this model, its JSON schema and the evidence check. What a user or the AI states
 also says whether saying it already did it (StatedIntent).
@@ -57,11 +57,10 @@ class Intent(BaseModel):
 
 
 class StatedIntent(Intent):
-    """An intent a user or the AI stated; `done_when_said` marks one that saying it already did.
+    """An intent stated by a user, the AI or the system; `done_when_said` marks one that saying it already did.
 
     Such an intent is done when registered, because no observation would ever show that
-    something was said. The default is for segments files written before the field existed,
-    whose runs treated every intent as pending.
+    something was said. Standing system rules always keep the default false.
     """
 
     done_when_said: bool = False

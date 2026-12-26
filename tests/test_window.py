@@ -7,7 +7,15 @@ from datetime import UTC, datetime
 import pytest
 
 from intent_aligner.intent import Intent
-from intent_aligner.units import AIText, Item, Observation, Source, ToolCall, UserMessage
+from intent_aligner.units import (
+    AIText,
+    Item,
+    Observation,
+    Source,
+    SystemRules,
+    ToolCall,
+    UserMessage,
+)
 from intent_aligner.window import (
     FOLLOWING_BUDGET,
     FOLLOWING_ITEMS,
@@ -155,3 +163,12 @@ def test_a_window_with_oversize_speech_cannot_be_repaired_by_tool_compression() 
     digests = Digests(calls={"c": _call_digest("c", "测试")})
     with pytest.raises(FixedWindowError):
         window_text(items, 2, 2, digests, [], 30, len, 1)
+
+
+def test_rules_have_no_window_and_never_occupy_a_window_or_following_slot() -> None:
+    rule = SystemRules(source=_source("s"), name="A.md", heading="", body="Never display")
+    timeline: list[Item] = [_user("u", "before"), *([rule] * FOLLOWING_ITEMS), _user("v", "after")]
+    assert window_text(timeline, 1, 1, DIGESTS, [], 0, len, 1) == ""
+    end = len(timeline) - 1
+    assert window_text(timeline, end, end, DIGESTS, [], 100, len, 1) == "【用户】\nbefore"
+    assert render_following(timeline, 0, DIGESTS, len) == "【用户】\nafter"

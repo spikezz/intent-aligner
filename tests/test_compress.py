@@ -12,10 +12,18 @@ import pytest
 from intent_aligner import compress
 from intent_aligner.compress import compress_conversation, summarize_trajectory
 from intent_aligner.llm import TRUNCATED_FEEDBACK, Ask, LLMError, ThinkingCapped, TruncatedReply
-from intent_aligner.units import Item
-from intent_aligner.window import PROMPT_BUDGET, CallDigest, Digest, Digests, ResultDigest
+from intent_aligner.units import Item, Observation
+from intent_aligner.window import (
+    PROMPT_BUDGET,
+    CallDigest,
+    Digest,
+    Digests,
+    ResultDigest,
+    load_digests,
+    render_items,
+)
 from tests.test_segment import _Script
-from tests.test_window import TIMELINE, _call, _call_digest, _result, _user
+from tests.test_window import TIMELINE, _call, _call_digest, _result, _source, _user
 
 
 def test_docstring_examples_hold() -> None:
@@ -55,7 +63,7 @@ def _run(
 def test_each_call_and_result_gets_one_digest() -> None:
     made = list(compress_conversation(TIMELINE, Digests(), _call_answer, _result_answer, len, 4))
 
-    got = sorted((d.kind, d.tool_use_id) for d in made)
+    got = sorted((d.kind, d.tool_use_id) for d in made if isinstance(d, CallDigest | ResultDigest))
     expected = [("call", "c1"), ("call", "c2"), ("result", "c1"), ("result", "c2")]
     assert got == expected, f"{got!r} vs {expected!r}"
 
@@ -236,3 +244,50 @@ def test_capped_answers_that_never_validate_fail_the_job() -> None:
 
     with pytest.raises(LLMError, match="No valid digest for c1"):
         _run([_call("c1")], Digests(), calls, _result_answer)
+
+
+def test_pushes_use_their_own_keys_and_compress_only_above_600(tmp_path: Path) -> None:
+    short = Observation(
+        source=_source("short"),
+        origin="task_notification",
+        text="短" * 600,
+        tool_use_id=None,
+        is_error=False,
+    )
+    long = short.model_copy(
+        update={"source": _source("same"), "origin": "system", "text": "长" * 601}
+    )
+    items: list[Item] = [_call("same"), _result("same"), short, long]
+    ask = _Script(_result_answer(""), '{"summary":"系统消息"}')
+    made = _run(items, Digests(), _call_answer, ask)
+    assert len(ask.prompts) == 2 and long.text in ask.prompts[1]
+    path = tmp_path / "digests.jsonl"
+    path.write_text("".join(d.model_dump_json() + "\n" for d in made))
+    done = load_digests(path)
+    assert done.result(short).summaries == [short.text]
+    assert done.result(long).summaries == ["系统消息"]
+    assert done.result(_result("same")).summaries == ["列出了文件"]
+    assert render_items(items, 3, 4, done, []) == "【系统】\n系统消息"
+    assert not _run(items, done, _Script(), _Script())
+
+
+def test_a_large_notification_uses_the_result_chunker() -> None:
+    notice = Observation(
+        source=_source("n"),
+        origin="task_notification",
+        text="x" * (2 * PROMPT_BUDGET),
+        tool_use_id=None,
+        is_error=False,
+    )
+    digests = Digests()
+    prompts: list[str] = []
+
+    def result(prompt: str) -> str:
+        prompts.append(prompt)
+        return json.dumps({"summary": str(len(prompts))})
+
+    _run([notice], digests, _Script(), result)
+    assert len(prompts) >= 3
+    assert all(len(p) < PROMPT_BUDGET and "任务通知" in p for p in prompts)
+    assert sum(p.count("x") for p in prompts) == len(notice.text)
+    assert digests.result(notice).summaries == [str(i + 1) for i in range(len(prompts))]
