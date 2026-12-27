@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import attrs
 
@@ -20,6 +20,7 @@ class Record:
     line: int
     data: dict[str, Any]
     salvaged: bool
+    part: int = 0
 
 
 @attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
@@ -30,6 +31,7 @@ class DamagedLine:
     chars: int
     head: str
     kind: str
+    part: int = 0
 
     @property
     def notice(self) -> str:
@@ -38,13 +40,28 @@ class DamagedLine:
         return f"A record{detail} is missing here due to damage on line {self.line + 1}."
 
 
+# A torn string must consume the remainder once, including escaped quotes.
+_TOKEN = re.compile(r'"(?:[^"\\]++|\\.)*+"?|[{}\[\]]', re.S)
+_VALUE = re.compile(r'\s*:\s*"([\w-]+)"')
+
+
 def _damage(line: int, fragment: str) -> DamagedLine:
-    match = re.search(r'"type"\s*:\s*"([\w-]+)"', fragment)
-    kind = match[1] if match else ""
-    if kind == "message" or not kind:
-        role = re.search(r'"role"\s*:\s*"(user|assistant)"', fragment)
-        if role:
-            kind = role[1]
+    fragment = _BAD_BYTE.sub("\ufffd", fragment)
+    kind = role = ""
+    depth = 0
+    for token in _TOKEN.finditer(fragment):
+        if token[0] in ("{", "["):
+            depth += 1
+        elif token[0] in ("}", "]"):
+            depth -= 1
+        elif token[0] in ('"type"', '"role"'):
+            match = _VALUE.match(fragment, token.end())
+            if match and token[0] == '"type"' and depth == 1:
+                kind = match[1]
+            if match and token[0] == '"role"' and depth <= 2 and match[1] in ("user", "assistant"):
+                role = match[1]
+    if role and kind in ("", "message"):
+        kind = role
     return DamagedLine(line=line, chars=len(fragment), head=fragment[:_HEAD_CHARS], kind=kind)
 
 
@@ -67,29 +84,19 @@ def journal_objects(path: Path) -> Iterator[dict[str, Any]]:
             data = json.loads(line)
         except (json.JSONDecodeError, UnicodeDecodeError):
             text = line.decode("utf-8", errors="replace").strip()
-            try:
-                first, end = json.JSONDecoder().raw_decode(text)
-                second = _loads(text[end:]) if isinstance(first, dict) else None
-            except ValueError:
-                second = None
-            if second is not None:
-                yield first
-                yield second
-                continue
-            records = _salvage(n, text)
-            recovered = next((r for r in records if isinstance(r, Record)), None)
-            if recovered is None:
+            recovered = [r.data for r in _objects(n, text) if isinstance(r, Record)]
+            if not recovered:
                 raise
-            data = recovered.data
+            yield from recovered
+            continue
         yield data
 
 
 def read_jsonl(path: Path, *, byte_limit: int | None = None) -> Iterator[Record | DamagedLine]:
-    """Yield one item per non-empty line (0-based line numbers).
+    """Yield every complete object in physical line order, with zero-based positions.
 
-    When the disk fills up, both CLIs leave a truncated record and append the next
-    record to the same line (incident 2026-10-21). The trailing complete record is
-    salvaged; the truncated prefix is reported as a DamagedLine before it.
+    Both CLIs can append a record after an interrupted write. Report the damaged
+    prefix before the recovered record so the gap stays in chronological order.
     A byte limit gives multiple passes the same view of an append-only session.
     """
     with path.open("rb") as f:
@@ -104,31 +111,63 @@ def read_jsonl(path: Path, *, byte_limit: int | None = None) -> Iterator[Record 
                 continue
             clean = raw.lstrip(b"\0")
             try:
-                yield Record(
-                    line=line_no, data=_loads(clean.decode("utf-8")), salvaged=clean != raw
-                )
-            except ValueError:  # covers UnicodeDecodeError and JSONDecodeError
-                yield from _salvage(line_no, (clean or raw).decode("utf-8", errors="replace"))
+                text = (clean or raw).decode("utf-8").strip()
+                invalid = False
+            except UnicodeDecodeError:
+                text = (clean or raw).decode("utf-8", errors="surrogateescape").strip()
+                invalid = True
+            yield from _objects(line_no, text, clean != raw, invalid)
 
 
-def _loads(text: str) -> dict[str, Any]:
-    # strict=False: Codex writes raw control characters inside strings.
-    obj = json.loads(text, strict=False)
-    if not isinstance(obj, dict):
-        raise ValueError(f"expected a JSON object, got {type(obj).__name__}")
-    # JSON object keys are always strings.
-    return cast(dict[str, Any], obj)
-
-
-def _salvage(line_no: int, text: str) -> Iterator[Record | DamagedLine]:
-    start = text.find('{"', 1)
-    while start != -1:
+def _objects(
+    line: int, text: str, salvaged: bool = False, invalid: bool = False
+) -> Iterator[Record | DamagedLine]:
+    start = part = 0
+    while start < len(text):
         try:
-            data = _loads(text[start:])
+            data, end = _DECODER.raw_decode(text, start)
+            if not isinstance(data, dict) or (invalid and _BAD_BYTE.search(text, start, end)):
+                raise ValueError("Expected a complete UTF-8 object")
         except ValueError:
-            start = text.find('{"', start + 1)
+            yield from _salvage(line, text[start:], part)
+            return
+        yield Record(line=line, part=part, data=data, salvaged=salvaged or part > 0)
+        part += 1
+        start = end
+        while start < len(text) and text[start].isspace():
+            start += 1
+
+
+_DECODER = json.JSONDecoder(strict=False)
+_BAD_BYTE = re.compile(r"[\udc80-\udcff]")
+
+
+_OPEN = re.compile(r'\{\s*["}]')
+
+
+def _salvage(line: int, text: str, part: int) -> Iterator[Record | DamagedLine]:
+    """Only a contiguous suffix can distinguish complete records from nested fragments."""
+    recovered: list[dict[str, Any]] = []
+    end = start = 0
+    for match in _OPEN.finditer(text, 1):
+        offset = match.start()
+        if offset < end:
             continue
-        yield _damage(line_no, text[:start])
-        yield Record(line=line_no, data=data, salvaged=True)
+        if recovered and text[end:offset].strip():
+            recovered.clear()
+        try:
+            data, stop = _DECODER.raw_decode(text, offset)
+        except ValueError:
+            continue
+        if _BAD_BYTE.search(text, offset, stop):
+            continue
+        if not recovered:
+            start = offset
+        recovered.append(data)
+        end = stop
+    if not recovered or text[end:].strip():
+        yield _damage(line, text)
         return
-    yield _damage(line_no, text)
+    yield _damage(line, text[:start])
+    for index, obj in enumerate(recovered, part):
+        yield Record(line=line, part=index, data=obj, salvaged=True)

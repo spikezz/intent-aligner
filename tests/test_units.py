@@ -66,8 +66,10 @@ def _claude_user(uuid: str, content: str | list[dict[str, Any]], **extra: Any) -
     }
 
 
-def test_system_reminders_move_from_a_human_message_into_an_observation(tmp_path: Path) -> None:
-    text = "fix the bug<system-reminder>\nbe brief\n</system-reminder>\nplease"
+def test_trailing_system_reminder_moves_from_a_human_message_into_an_observation(
+    tmp_path: Path,
+) -> None:
+    text = "fix the bug\nplease<system-reminder>\nbe brief\n</system-reminder>"
     path = _write(tmp_path, _claude_user("u1", text, origin={"kind": "human"}))
 
     reminder, message = claude_units(path)
@@ -139,7 +141,7 @@ def test_new_cli_state_records_are_known(tmp_path: Path) -> None:
 
     items = list(claude_units(path))
 
-    assert [type(i) for i in items] == [UserMessage], items
+    assert [type(i) for i in items] == [Observation, UserMessage], items
 
 
 def test_an_observation_keeps_its_system_reminders(tmp_path: Path) -> None:
@@ -330,7 +332,7 @@ def test_every_attachment_and_subtype_is_classified_once() -> None:
 def test_an_unclassified_attachment_or_subtype_raises(
     tmp_path: Path, record: dict[str, Any]
 ) -> None:
-    with pytest.raises(ValueError, match=r"docs/public/cli-tracking\.md"):
+    with pytest.raises(ValueError, match=r"docs/public/architecture\.md"):
         list(claude_units(_write(tmp_path, record)))
 
 
@@ -349,6 +351,7 @@ def test_a_setting_is_an_observation_only_when_it_changes(tmp_path: Path) -> Non
     assert _texts(list(claude_units(path))) == [
         ("system_rules", "plan_mode:\nplanFilePath: /p.md"),
         ("system_rules", "plan_mode_exit:\nplanFilePath: /p.md"),
+        ("observation", "plan mode active. See rules a1#rule-1."),
         ("observation", "date:\ndate: 2026-01-01"),
         ("observation", "date:\ndate: 2026-01-02"),
     ]
@@ -419,11 +422,14 @@ def test_attachments_between_a_message_and_its_image_source_keep_the_image(
     tmp_path: Path,
 ) -> None:
     image = {"type": "image", "source": {"type": "base64", "data": ""}}
-    source = _claude_user("u2", [{"type": "text", "text": "[Image: source: /a.png]"}], isMeta=True)
+    source = _claude_user(
+        "u2", [{"type": "text", "text": "[Image: source: /a.png]"}], isMeta=True, parentUuid="a1"
+    )
     path = _write(
         tmp_path,
         _claude_user("u1", [{"type": "text", "text": "crop it"}, image], origin={"kind": "human"}),
-        _attachment("critical_system_reminder", "a1", content="stay in scope"),
+        _attachment("critical_system_reminder", "a1", content="stay in scope")
+        | {"parentUuid": "u1"},
         source,
     )
 
@@ -470,13 +476,16 @@ def test_a_goal_is_the_users_and_its_relays_cite_it(
         _attachment("goal_status", "a1", met=False, condition="ship the\nparser", reason="no"),
     )
 
-    # The sentinel and the repeated command add nothing.
-    message, check_in, verdict = claude_units(path)
+    message, repeated, check_in, verdict = claude_units(path)
+    assert isinstance(repeated, UserMessage) and repeated.body == _GOAL
 
     assert isinstance(message, UserMessage) and message.body == _GOAL, message
     assert isinstance(check_in, Observation) and isinstance(verdict, Observation), check_in
     assert check_in.text == "Goal check-in: «[the user's /goal]» is still active.", check_in
-    assert verdict.text == "[Not seen by the AI] goal_status:\nmet: false\nreason: no", verdict
+    assert (
+        verdict.text
+        == "[Not seen by the AI] goal_status:\ncondition: ship the\nparser\nmet: false\nreason: no"
+    ), verdict
 
 
 def test_a_goal_first_seen_in_its_sentinel_is_the_users(tmp_path: Path) -> None:
@@ -494,7 +503,10 @@ def test_a_goal_status_for_an_unseen_goal_states_it_first(tmp_path: Path) -> Non
 
     assert isinstance(message, UserMessage) and message.body == "ship it", message
     assert isinstance(verdict, Observation), verdict
-    assert verdict.text == "[Not seen by the AI] goal_status:\nmet: true\nreason: done", verdict
+    assert (
+        verdict.text
+        == "[Not seen by the AI] goal_status:\ncondition: ship it\nmet: true\nreason: done"
+    ), verdict
 
 
 def test_a_goal_command_without_an_objective_is_not_a_message(tmp_path: Path) -> None:
@@ -839,23 +851,27 @@ def test_rule_sections_keep_the_text_and_ignore_fenced_headings() -> None:
     assert list(rule_sections(text)) == [
         ("", intro),
         ("Parent / Child", section),
-        ("Parent / Sibling", sibling + "# End"),
+        ("Parent / Sibling", sibling),
+        ("End", "# End"),
     ]
 
 
-def test_empty_rule_sections_join_the_next_body_or_the_last_one_at_eof() -> None:
+def test_parent_headings_join_children_and_leaves_stand_alone() -> None:
     first = "\r\n---\r\n# First\r\nCheck.\r\n"
     second = "## Group\n\n* * *\n### Next\nRead.\n"
     tail = "## End\n___\n\nLast\n====\n  - - -\n"
     text = first + second + tail
     sections = list(rule_sections(text))
-    assert sections == [("First", first), ("First / Group / Next", second + tail)]
+    assert sections == [
+        ("First", first),
+        ("First / Group / Next", second),
+        ("First / End", "## End\n___\n\n"),
+        ("Last", "Last\n====\n  - - -\n"),
+    ]
     assert "".join(body for _, body in sections) == text
 
 
-@pytest.mark.parametrize(
-    "text", ["", "  \r\n\t", "# Only", "Title\n---", "***\n\n___\n", "# A\n---\n## B\n"]
-)
+@pytest.mark.parametrize("text", ["", "  \r\n\t", "***\n\n___\n"])
 def test_a_rule_text_without_any_body_yields_nothing(text: str) -> None:
     assert list(rule_sections(text)) == []
 
@@ -870,7 +886,7 @@ def test_long_sections_keep_their_heading_and_prefer_blank_lines() -> None:
     ]
 
 
-@pytest.mark.parametrize("tail", ["# End", "***\n", "   \n"])
+@pytest.mark.parametrize("tail", ["***\n", "   \n"])
 def test_splitting_a_long_section_keeps_trailing_markup_with_text(tail: str) -> None:
     first = "# Rule\n" + "a" * 4_000 + "\n\n"
     last = "b" * (6_000 - len(first) - 2) + "\n\n" + tail
@@ -972,9 +988,7 @@ def test_rule_attachments_only_yield_the_rule_text(
     assert section.speaker == "system" and section.images == ()
 
 
-def test_rule_entries_without_text_produce_neither_sections_nor_observations(
-    tmp_path: Path,
-) -> None:
+def test_an_empty_file_does_not_hide_the_next_rule(tmp_path: Path) -> None:
     path = _write(
         tmp_path,
         _attachment(
@@ -982,10 +996,24 @@ def test_rule_entries_without_text_produce_neither_sections_nor_observations(
             "a",
             files=[{"path": "A.md", "content": ""}, {"path": "B.md", "content": "Read."}],
         ),
-        _attachment("nested_memory", "b", path="C.md", content={"type": "Project"}),
-        _attachment("output_style_instructions", "c", style={"name": "short", "prompt": None}),
-        _attachment("invoked_skills", "d", skills=[{"name": "demo", "content": "  \n"}]),
     )
     (section,) = claude_units(path)
     assert isinstance(section, SystemRules)
     assert (section.source.uuid, section.name, section.body) == ("a#rule-1", "B.md", "Read.")
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        _attachment("nested_memory", "b", path="C.md", content={"type": "Project"}),
+        _attachment("output_style_instructions", "c", style={"name": "short", "prompt": None}),
+        _attachment("invoked_skills", "d", skills=[{"name": "demo", "content": "  \n"}]),
+        _attachment("instructions", files=[{"path": "A.md", "text": "unexpected"}]),
+        _attachment("prompt_snapshot", systemPrompt=[]),
+    ],
+)
+def test_an_entire_rule_attachment_without_wording_raises(
+    tmp_path: Path, row: dict[str, Any]
+) -> None:
+    with pytest.raises(ValueError, match="no wording"):
+        list(claude_units(_write(tmp_path, row)))

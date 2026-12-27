@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 import json
 from collections.abc import Callable, Iterator, Sequence
@@ -13,6 +14,7 @@ import attrs
 
 from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
 
+type Payload = Callable[[dict[str, Any]], dict[str, Any]]
 CopyKey = Callable[[dict[str, Any]], str | None]
 
 
@@ -44,18 +46,27 @@ class MergeResult:
     damage: tuple[SourceDamage, ...]
 
 
-def merge(sources: Sequence[Source], out: Path, copy_key: CopyKey | None) -> MergeResult:
+def merge(
+    sources: Sequence[Source], out: Path, copy_key: CopyKey | None, payload: Payload | None
+) -> MergeResult:
     """Write all records of `sources` to `out`, ordered by timestamp.
 
-    Each file keeps its internal order, and on equal timestamps earlier sources win,
-    so `sources` must list parents before children. A record whose copy_key occurs
-    in an *earlier* source is a fork copy and is dropped; repeats inside one file are
-    genuine and kept. Every record gains a `_merge` provenance field:
-    {session, file, line, salvaged}.
+    Originals are selected in source order before timestamp sorting because clocks
+    can step backwards across a fork.
     """
-    # Decided from a pre-pass, not from emission order: a parent's original can sort
-    # after the child's copy when the parent's timestamps step back.
-    keys_by_source = [_copy_keys(s, copy_key) for s in sources] if copy_key else []
+    originals: dict[str, tuple[bytes, str]] = {}
+    copies: set[tuple[int, int, int]] = set()
+    if copy_key:
+        if payload is None:
+            raise ValueError("A copy key requires a payload comparison.")
+        for index, source in enumerate(sources):
+            for item in source.reader(source.path):
+                if isinstance(item, Record) and (key := copy_key(item.data)) is not None:
+                    where = f"{source.path}:{item.line + 1}" + (
+                        f".{item.part}" if item.part else ""
+                    )
+                    if duplicate(originals, key, item.data, where, payload):
+                        copies.add((index, item.line, item.part))
     damage: list[SourceDamage] = []
     records = copies_dropped = salvaged = 0
 
@@ -68,8 +79,7 @@ def merge(sources: Sequence[Source], out: Path, copy_key: CopyKey | None) -> Mer
                 f.write(json.dumps(marker) + "\n")
                 records += 1
                 continue
-            key = copy_key(record.data) if copy_key else None
-            if key is not None and any(key in keys for keys in keys_by_source[:index]):
+            if (index, record.line, record.part) in copies:
                 copies_dropped += 1
                 continue
             provenance = {
@@ -78,6 +88,8 @@ def merge(sources: Sequence[Source], out: Path, copy_key: CopyKey | None) -> Mer
                 "line": record.line,
                 "salvaged": record.salvaged,
             }
+            if record.part:
+                provenance["part"] = record.part
             f.write(json.dumps({**record.data, "_merge": provenance}, ensure_ascii=False))
             f.write("\n")
             records += 1
@@ -103,9 +115,27 @@ def missing_record(damage: DamagedLine, session: str, file: str, stamp: datetime
     }
 
 
-def _copy_keys(source: Source, copy_key: CopyKey) -> set[str]:
-    keys = (copy_key(item.data) for item in source.reader(source.path) if isinstance(item, Record))
-    return {k for k in keys if k is not None}
+def duplicate(
+    originals: dict[str, tuple[bytes, str]],
+    key: str,
+    row: dict[str, Any],
+    where: str,
+    payload: Payload,
+) -> bool:
+    """Compare canonical JSON so that booleans and numbers remain distinct."""
+    first = originals.get(key)
+    try:
+        data = payload(row)
+    except (ValueError, KeyError) as error:
+        locations = f"{where} and {first[1]}" if first else where
+        raise ValueError(f"{locations} {error}") from error
+    digest = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).digest()
+    if not first:
+        originals[key] = digest, where
+        return False
+    if first[0] != digest:
+        raise ValueError(f"{where} and {first[1]} have conflicting content for {key}.")
+    return True
 
 
 def _keyed(
@@ -123,7 +153,11 @@ def _keyed(
     for item in source.reader(source.path):
         if isinstance(item, DamagedLine):
             damage.append(SourceDamage(label=source.label, damaged=item))
-        stamp = item.data.get("timestamp") if isinstance(item, Record) else None
+        stamp = (
+            (item.data.get("timestamp") or item.data.get("attachment", {}).get("timestamp"))
+            if isinstance(item, Record)
+            else None
+        )
         if not isinstance(stamp, str):
             if current is None:
                 waiting.append(item)

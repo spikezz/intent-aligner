@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from intent_aligner import claude, corpus
-from intent_aligner.claude_schema import unclassified
+from intent_aligner.claude_schema import conversation_payload, unclassified
 from intent_aligner.jsonl import Record, read_jsonl
 from intent_aligner.merge import Source, merge
 from intent_aligner.parts import record_line, write_part
@@ -48,9 +48,18 @@ def _call(name: str, **args: Any) -> Row:
     return _assistant({"type": "tool_use", "id": "tx", "name": name, "input": args})
 
 
-def _result(text: str, **fields: Any) -> Row:
+def _result(text: str, *, is_error: bool = False, **fields: Any) -> Row:
     return _claude_user(
-        "r", [{"type": "tool_result", "tool_use_id": "tx", "content": text}], **fields
+        "r",
+        [
+            {
+                "type": "tool_result",
+                "tool_use_id": "tx",
+                "content": text,
+                "is_error": is_error,
+            }
+        ],
+        **fields,
     )
 
 
@@ -77,7 +86,7 @@ def test_answers_are_verbatim_and_the_result_stays_paired(tmp_path: Path) -> Non
     )
     _, ack, answer = claude_units(_write(tmp_path, _call("AskUserQuestion"), reply))
     assert isinstance(ack, Observation) and ack.tool_use_id == "tx"
-    assert ack.text == "The user answered in the following message."
+    assert ack.text == "rendered answers"
     assert (
         isinstance(answer, UserMessage)
         and answer.body == '问题：A?\n回答：X\n"Y"\n\n问题：B?\n回答：Z'
@@ -98,9 +107,13 @@ _REJECT = (
 )
 
 
-@pytest.mark.parametrize("suffix", ["", "\n\nNote: retry later"])
+@pytest.mark.parametrize(
+    "suffix", ["", "\n\nNote: The user's next message may contain a correction or preference."]
+)
 def test_rejection_words_leave_the_template(tmp_path: Path, suffix: str) -> None:
-    signal, words = claude_units(_write(tmp_path, _result(_REJECT + "wait\nhere" + suffix)))
+    signal, words = claude_units(
+        _write(tmp_path, _result(_REJECT + "wait\nhere" + suffix, is_error=True))
+    )
     assert isinstance(signal, UserSignal) and signal.signal == "rejection"
     assert "wait" not in signal.text and suffix.strip() in signal.text
     assert isinstance(words, UserMessage) and words.body == "wait\nhere"
@@ -108,7 +121,7 @@ def test_rejection_words_leave_the_template(tmp_path: Path, suffix: str) -> None
 
 def test_partial_clarification_only_moves_supplied_answers(tmp_path: Path) -> None:
     template = 'The user wants to clarify these questions.\n- "Color?"\n  Answer: blue\n- "Shape?"\n  (No answer provided)'
-    signal, words = claude_units(_write(tmp_path, _result(_REJECT + template)))
+    signal, words = claude_units(_write(tmp_path, _result(_REJECT + template, is_error=True)))
     assert isinstance(signal, UserSignal) and "blue" not in signal.text
     assert isinstance(words, UserMessage) and words.body == "问题：Color?\n回答：blue"
 
@@ -125,7 +138,7 @@ def test_partial_clarification_only_moves_supplied_answers(tmp_path: Path) -> No
     ],
 )
 def test_interrupt_conditions(tmp_path: Path, text: str, flags: Row, signal: str | None) -> None:
-    (item,) = claude_units(_write(tmp_path, _result(text, **flags)))
+    (item,) = claude_units(_write(tmp_path, _result(text, is_error=True, **flags)))
     if signal:
         assert isinstance(item, UserSignal) and item.signal == signal and item.tool_use_id == "tx"
     else:
@@ -223,8 +236,10 @@ def test_queue_fallback_is_addressable_across_parts(tmp_path: Path, op: str) -> 
     (item,) = claude_units(path)
     assert isinstance(item, UserMessage) and item.queued and item.delivered == (op == "remove")
     assert ("AI 未收到" in round_entry(item, Digests())) == (op != "remove")
-    assert record_line(path, item.source.uuid) == 1
-    part = write_part(path, 1, None, item.source.uuid, tmp_path / "part", None, "test")
+    assert record_line(path, item.source.uuid) == (1 if op == "remove" else 0)
+    part = write_part(
+        path, 1 if op == "remove" else 0, None, item.source.uuid, tmp_path / "part", None, "test"
+    )
     assert list(claude_units(part)) == [item] and record_line(part, item.source.uuid) == 0
 
 
@@ -468,7 +483,12 @@ def test_repeated_summaries_and_read_metadata(tmp_path: Path) -> None:
         _claude_user("n", "[Image: original 1x1]", isMeta=True),
         _claude_user("c", "<local-command-caveat>fixed</local-command-caveat>", isMeta=True),
     )
-    assert list(claude_units(path)) == []
+    assert [i.text for i in claude_units(path) if isinstance(i, Observation)] == [
+        "summary",
+        "plan_file_reference:\nplanContent: plan",
+        "[Image: original 1x1]",
+        "<local-command-caveat>fixed</local-command-caveat>",
+    ]
 
 
 def test_peer_sender_comes_from_origin(tmp_path: Path) -> None:
@@ -569,27 +589,29 @@ def test_prompt_prefix_and_request_shape_share_sections(tmp_path: Path) -> None:
     ]
 
 
-def test_companion_keeps_first_and_counts_changes(tmp_path: Path) -> None:
+def test_companion_keeps_distinct_names(tmp_path: Path) -> None:
     counts: Counter[str] = Counter()
     path = _write(
         tmp_path,
         _attachment("companion_intro", "a", name="A"),
         _attachment("companion_intro", "b", name="B"),
     )
-    (first,) = claude_units(path, counts)
+    first, second = claude_units(path, counts)
     assert isinstance(first, Observation) and "name: A" in first.text
-    assert counts == {"companion_intro": 1}
+    assert isinstance(second, Observation) and "name: B" in second.text and not counts
 
 
-def test_environment_ignores_only_working_directory(tmp_path: Path) -> None:
-    def env(key: str, platform: str) -> Row:
+def test_environment_compares_snapshots_without_directory_or_delta(tmp_path: Path) -> None:
+    def env(key: str, scratchpad: str) -> Row:
         return _attachment(
-            "environment", key, snapshot={"workingDirectory": key, "platform": platform}
-        ) | {"rendered": [{"content": key}]}
+            "environment",
+            key,
+            snapshot={"workingDirectory": key, "cwd": key, "scratchpadDirectory": scratchpad},
+            changes=[key],
+        ) | {"rendered": [{"content": "rendered " + key + " " + scratchpad}]}
 
-    assert _texts(
-        list(claude_units(_write(tmp_path, env("A", "x"), env("B", "x"), env("C", "y"))))
-    ) == [("observation", "A"), ("observation", "C")]
+    events = list(claude_units(_write(tmp_path, env("A", "x"), env("B", "x"), env("C", "y"))))
+    assert _texts(events) == [("observation", "rendered A x"), ("observation", "rendered C y")]
 
 
 def test_file_first_content_and_prior_call_citations(tmp_path: Path) -> None:
@@ -606,10 +628,8 @@ def test_file_first_content_and_prior_call_citations(tmp_path: Path) -> None:
         file("z", "b.md"),
     )
     _, a, b, c = claude_units(path)
-    assert (
-        isinstance(a, Observation) and "a.md" in a.text and "tx" in a.text and "body" not in a.text
-    )
-    assert isinstance(b, Observation) and b.text == "header\nbody"
+    for item in (a, b):
+        assert isinstance(item, Observation) and item.text == "header\nbody"
     assert (
         isinstance(c, Observation) and "b.md" in c.text and "y." in c.text and "body" not in c.text
     )
@@ -650,7 +670,7 @@ def test_goal_verdict_looks_ahead(tmp_path: Path, met: bool) -> None:
     verdict = _attachment("goal_status", condition="build", reason="result", met=met)
     feedback = _claude_user("f", "Stop hook feedback: result", isMeta=True)
     items = list(claude_units(_write(tmp_path, verdict, feedback)))
-    assert sum(isinstance(i, Observation) and "goal_status" in i.text for i in items) == int(met)
+    assert sum(isinstance(i, Observation) and "reason: result" in i.text for i in items) == int(met)
 
 
 def test_notices_hook_errors_and_untimed_state(tmp_path: Path) -> None:
@@ -703,7 +723,12 @@ def test_damage_and_nul_salvage_survive_merge(tmp_path: Path) -> None:
     first = next(read_jsonl(raw))
     assert isinstance(first, Record) and first.salvaged
     merged = tmp_path / "claude-demo.jsonl"
-    result = merge([Source(session_id="s", path=raw, label=raw.name)], merged, claude.copy_key)
+    result = merge(
+        [Source(session_id="s", path=raw, label=raw.name)],
+        merged,
+        claude.copy_key,
+        conversation_payload,
+    )
     assert result.records == 4 and result.salvaged == 2 and len(result.damage) == 2
     items = list(claude_units(raw))
     assert list(claude_units(merged)) == items
@@ -714,13 +739,13 @@ def test_damage_and_nul_salvage_survive_merge(tmp_path: Path) -> None:
         assert record_line(merged, item.source.uuid) == i
 
 
-def test_pending_images_survive_meta_and_local_output(tmp_path: Path) -> None:
+def test_images_follow_parent_across_meta_and_local_output(tmp_path: Path) -> None:
     path = _write(
         tmp_path,
         _attachment("goal_status", condition="draft", met=False, sentinel=True),
         _claude_user("o", "<local-command-stdout>ok</local-command-stdout>"),
         _claude_user("m", "context", isMeta=True),
-        _claude_user("i", "[Image: source: /demo.png]", isMeta=True),
+        _claude_user("i", "[Image: source: /demo.png]", isMeta=True, parentUuid="a1"),
     )
     message, _, _ = claude_units(path)
     assert isinstance(message, UserMessage) and message.images == ("/demo.png",)
@@ -742,7 +767,7 @@ def test_unknown_fields_reported_together_before_first_yield(tmp_path: Path) -> 
         next(claude_units(_write(tmp_path, _claude_user("first", "hello"), user, unknown)))
     assert all(
         k in str(caught.value)
-        for k in [*unclassified(user), *unclassified(unknown), "docs/public/cli-tracking.md"]
+        for k in [*unclassified(user), *unclassified(unknown), "docs/public/architecture.md"]
     )
     assert "block:user:novel.new" in str(caught.value)
 
@@ -790,7 +815,7 @@ def test_changed_wire_argument_is_retained(tmp_path: Path) -> None:
     assert isinstance(call, ToolCall) and "original" in call.text and "normalized" in call.text
 
 
-def test_damage_without_any_surviving_message_still_merges(
+def test_damage_without_any_timestamp_cannot_be_placed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     projects = tmp_path / "projects"
@@ -799,14 +824,11 @@ def test_damage_without_any_surviving_message_still_merges(
     (folder / "broken.jsonl").write_bytes(b'{"type":"assistant",')
     monkeypatch.setattr(claude, "CLAUDE_PROJECTS", projects)
     monkeypatch.setattr(corpus, "TOOL_ROOT", tmp_path)
-    index = corpus.build(
-        [SessionSeed(platform="claude", session="broken", intent_start=datetime(2026, 1, 1))],
-        tmp_path / "corpus",
-    )
-    (notice,) = claude_units(tmp_path / index.conversations[0].merged_file)
-    assert (
-        isinstance(notice, Observation) and "assistant" in notice.text and "missing" in notice.text
-    )
+    with pytest.raises(ValueError, match="No timestamped record"):
+        corpus.build(
+            [SessionSeed(platform="claude", session="broken", intent_start=datetime(2026, 1, 1))],
+            tmp_path / "corpus",
+        )
 
 
 def test_queue_respects_word_boundaries(tmp_path: Path) -> None:
@@ -823,7 +845,12 @@ def test_merged_queue_without_session_field_uses_provenance(tmp_path: Path) -> N
         del row["sessionId"]
     raw = _write(tmp_path, _claude_user("u", "start"), enqueue, removal)
     merged = tmp_path / "claude-merged.jsonl"
-    merge([Source(session_id="s", path=raw, label=raw.name)], merged, claude.copy_key)
+    merge(
+        [Source(session_id="s", path=raw, label=raw.name)],
+        merged,
+        claude.copy_key,
+        conversation_payload,
+    )
     _, message = claude_units(merged)
     assert isinstance(message, UserMessage) and message.body == "hello"
     assert message.source.session == "s" and message.source.uuid == "queue-operation:s:2"
@@ -840,9 +867,7 @@ def test_notes_belong_to_their_questions_and_previews_stay_out(tmp_path: Path) -
     }
     reply = _result("all answers", toolUseResult=result, permissionDecision=_ACCEPT)
     _, obs, user = claude_units(_write(tmp_path, _call("AskUserQuestion"), reply))
-    assert (
-        isinstance(obs, Observation) and obs.text == "The user answered in the following message."
-    )
+    assert isinstance(obs, Observation) and obs.text == "all answers"
     assert isinstance(user, UserMessage)
     assert user.body == (
         "问题：First?\n回答：Yes\n备注：line 1\nline 2\n\n问题：Next?\n回答：No"
@@ -934,14 +959,14 @@ def test_queued_photo_is_matched_with_its_delivery_and_keeps_both_paths(tmp_path
         _queue("enqueue", text),
         _queue("remove"),
         _queued(text, isMeta=True, origin={"kind": "channel"}),
-        _claude_user("path", "[Image: source: /tmp/two.png]", isMeta=True),
+        _claude_user("path", "[Image: source: /tmp/two.png]", isMeta=True, parentUuid="a1"),
     )
     (user,) = claude_units(path)
-    assert isinstance(user, UserMessage) and user.body == "(photo)" and user.queued
+    assert isinstance(user, UserMessage) and user.body == "\n(photo)\n" and user.queued
     assert user.relay == Relay(via="telegram", sender="21", envelope=envelope)
     assert user.images == ("/tmp/image one.png", "/tmp/two.png")
     assert round_entry(user, Digests()) == (
-        "【用户，经 telegram 转达，发送者 21】\n(photo)\n[图片] /tmp/image one.png\n[图片] /tmp/two.png"
+        "【用户，经 telegram 转达，发送者 21】\n\n(photo)\n\n[图片] /tmp/image one.png\n[图片] /tmp/two.png"
     )
 
 
@@ -960,7 +985,7 @@ def test_group_deliveries_split_by_sender_and_match_individual_enqueues(tmp_path
     )
     a, b = claude_units(path)
     assert isinstance(a, UserMessage) and isinstance(b, UserMessage) and a.queued and b.queued
-    assert (a.body, b.body) == ("  hi", "there")
+    assert (a.body, b.body) == ("\n  hi\n", "there")
     assert [speaker_label(i) for i in (a, b)] == [
         "用户，经 telegram 转达，发送者 A",
         "用户，经 telegram 转达，发送者 B",

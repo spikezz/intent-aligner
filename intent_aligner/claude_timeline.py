@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -12,57 +13,51 @@ from typing import Any
 
 import attrs
 
-from intent_aligner.claude_relay import deliveries
-from intent_aligner.claude_schema import unclassified
-from intent_aligner.jsonl import DamagedLine, read_jsonl
-from intent_aligner.merge import missing_record
-from intent_aligner.units import INTERRUPT_MARKERS
+from intent_aligner.claude_queue import Ledger, Position, canonical
+from intent_aligner.claude_schema import conversation_payload, same_json, unclassified
+from intent_aligner.claude_speech import UTTERANCES, Part, parts
+from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
+from intent_aligner.merge import duplicate, missing_record
 
 type Row = dict[str, Any]
 EPOCH = datetime.fromtimestamp(0, UTC)
 
 
-def record_key(record: Row, line: int, session: str) -> str:
+def record_key(record: Row, line: int, session: str, part: int = 0) -> str:
     """Identify a row without a UUID by its original session and physical line."""
     if "uuid" in record:
         return str(record["uuid"])
     provenance = record.get("_merge", {})
-    return f"{record['type']}:{provenance.get('session', session)}:{provenance.get('line', line)}"
+    part = provenance.get("part", part)
+    suffix = f":{part}" if part else ""
+    return f"{record['type']}:{provenance.get('session', session)}:{provenance.get('line', line)}{suffix}"
 
 
-def _normalized(text: str) -> str:
-    peer = re.search(
-        r"<(?:cross-session-message|agent-message)\b[^>]*>(.*?)</(?:cross-session-message|agent-message)>",
-        text,
-        re.S,
-    )
-    return " ".join((peer[1] if peer else text).split())
+@attrs.frozen(kw_only=True)
+class _ToolHistory:
+    """Execution and denial logs can precede their exchange, including across forks."""
 
+    calls: dict[str, Row] = attrs.Factory(dict)
+    results: dict[str, bytes] = attrs.Factory(dict)
 
-def _texts(content: str | list[Row]) -> Iterator[str]:
-    if isinstance(content, str):
-        yield content
-    else:
-        for block in content:
-            if block.get("type") == "text":
-                yield block["text"]
-
-
-def local_command(text: str) -> str | None:
-    """Recover a command name and arguments from CLI markup."""
-    name = re.search(r"<command-name>(.*?)</command-name>", text, re.S)
-    if not name:
-        return None
-    args = re.search(r"<command-args>(.*?)</command-args>", text, re.S)
-    return f"{name[1]} {args[1] if args else ''}".rstrip()
-
-
-@attrs.frozen
-class Queued:
-    """One enqueue, including empty slots needed for positional removals."""
-
-    line: int
-    text: str
+    def unmatched(self, log: Row) -> Row:
+        """A missing proposal and a missing response require independent evidence."""
+        key = log["id"]
+        call = self.calls.get(key)
+        matches = same_json if "message" in log else _logged_input_matches
+        fields: Row = {}
+        if (
+            not call
+            or log["name"] not in ("", call["name"])
+            or not matches(log["input"], call["input"])
+        ):
+            fields.update(name=log["name"], input=log["input"])
+        if (
+            "message" in log
+            and self.results.get(key) != hashlib.sha256(log["message"].encode()).digest()
+        ):
+            fields["message"] = log["message"]
+        return fields
 
 
 @attrs.define
@@ -71,197 +66,263 @@ class Timeline:
 
     first_stamp: str = ""
     last_stamp: str = ""
-    file_pattern: re.Pattern[str] | None = None
-    _files: set[str] = attrs.Factory(set)
-    feedback: list[str] = attrs.Factory(list)
-    system_text: list[str] = attrs.Factory(list)
-    queued_next: set[int] = attrs.Factory(set)
-    skipped: set[int] = attrs.Factory(set)
-    repeated_stops: set[int] = attrs.Factory(set)
-    repeated_ids: set[str] = attrs.Factory(set)
-    commands: dict[int, str] = attrs.Factory(dict)
-    queue: dict[int, list[tuple[str, bool]]] = attrs.Factory(dict)
-    _operations: list[tuple[int, str, str]] = attrs.Factory(list)
-    _delivered: dict[str, list[int]] = attrs.Factory(dict)
-    _previous_user: int | None = None
+    feedback: dict[str, list[str]] = attrs.Factory(dict)
+    _current_goal: str = ""
+    _goal_sources: dict[str, str] = attrs.Factory(dict)
+    _pending_goals: set[str] = attrs.Factory(set)
+    goal_echoes: set[tuple[Position, int]] = attrs.Factory(set)
+    refusals: set[tuple[str, str]] = attrs.Factory(set)
+    queued_next: set[Position] = attrs.Factory(set)
+    skipped: set[Position] = attrs.Factory(set)
+    repeated_stops: set[Position] = attrs.Factory(set)
+    commands: dict[Position, str] = attrs.Factory(dict)
+    tool_logs: dict[Position, list[Row]] = attrs.Factory(dict)
+    ledger: Ledger = attrs.Factory(Ledger)
+    _previous_user: Position | None = None
     _stopped: bool = False
-    _unknown: tuple[int, str] | None = None
-    _attachments: dict[str, list[int]] = attrs.Factory(dict)
+    _unknown: Position | None = None
+    images: dict[str, list[str]] = attrs.Factory(dict)
+    _parents: dict[str, str] = attrs.Factory(dict)
+    _utterances: set[str] = attrs.Factory(set)
+    _sources: list[tuple[Position, str, tuple[str, ...]]] = attrs.Factory(list)
+    words: set[str] = attrs.Factory(set)
 
-    def _seen(self, text: str, line: int, *, attachment: bool = False) -> None:
-        # A delivery can combine separate enqueues. Keep the sender in each matching key.
-        keys = {_normalized(text)}
-        if text.lstrip().startswith("<channel "):
-            keys.update(_normalized(part.raw) for part in deliveries(text))
-        for key in keys:
-            self._delivered.setdefault(key, []).append(line)
-            if attachment:
-                self._attachments.setdefault(key, []).append(line)
-        if text.startswith(("<command-name>", "<command-message>")) and (
-            command := local_command(text)
-        ):
-            self._delivered.setdefault(_normalized(command), []).append(line)
-        if text.startswith("<bash-input>"):
-            command = "! " + text.removeprefix("<bash-input>").partition("</bash-input>")[0]
-            self._delivered.setdefault(_normalized(command), []).append(line)
-        if text.lstrip().startswith("Stop hook feedback"):
-            self.feedback.append(text)
-
-    def _next_delivery(self, q: Queued, line: int, op: str) -> int:
-        index = self._attachments if op == "remove" else self._delivered
-        lines = index.get(_normalized(q.text), [])
-        pos = bisect_right(lines, line)
-        return lines[pos] if pos < len(lines) else 2**63
-
-    def _queue_exits(self) -> Iterator[tuple[int, Queued, bool]]:
-        pending: list[Queued] = []
-        for line, op, text in self._operations:
-            if op == "enqueue":
-                pending.append(Queued(line, text))
-            elif op == "popAll" and not text:
-                for q in pending:
-                    yield line, q, False
-                pending.clear()
-            elif op in ("dequeue", "remove", "popAll"):
-                if not pending:
-                    continue
-                # A stale draft can precede a later submission that was actually delivered.
-                # Prefer explicit text, then the next matching delivery, then FIFO.
-                index = next((i for i, q in enumerate(pending) if text and q.text == text), 0)
-                if op in ("dequeue", "remove") and not text and len(pending) > 1:
-                    index = min(
-                        range(len(pending)), key=lambda i: self._next_delivery(pending[i], line, op)
-                    )
-                    if op == "dequeue" and index:
-                        for stale in pending[:index]:
-                            yield stale.line, stale, False
-                        del pending[:index]
-                        index = 0
-                yield line, pending.pop(index), op == "remove"
-            else:
-                raise ValueError(f"Unknown queue operation {op!r} at line {line}.")
-        for q in pending:
-            yield q.line, q, False
-
-    def visit(self, row: Row, line: int) -> None:
+    def visit(self, row: Row, line: Position, tools: _ToolHistory) -> None:
         """Index deliveries and their duplicates without retaining full transcripts."""
-        if not self.first_stamp and row.get("timestamp"):
-            self.first_stamp = row["timestamp"]
+        if not self.first_stamp:
+            self.first_stamp = row.get("timestamp") or row.get("attachment", {}).get(
+                "timestamp", ""
+            )
+        previous = self._unknown
+        self._unknown = None
+        stopped = self._stopped
         kind = row["type"]
-        if kind == "queue-operation":
-            self._operations.append((line, row["operation"], row.get("content") or ""))
+        if kind == "call-started":
+            self.tool_logs[line] = [
+                {"id": row["toolUseId"], "name": row.get("name", ""), "input": row["input"]}
+            ]
+        elif kind == "declined-call":
+            self.tool_logs[line] = [row["call"]]
+        elif kind == "assistant":
+            for block in row["message"]["content"]:
+                if block["type"] == "tool_use":
+                    tools.calls[block["id"]] = block
+            if row.get("declinedCalls"):
+                self.tool_logs[line] = row["declinedCalls"]
+        elif kind == "queue-operation":
+            self.ledger.operation(line, row)
         elif kind == "attachment":
-            a = row["attachment"]
-            if a["type"] == "file":
-                self._files.add(a["filename"])
-            elif a["type"] == "queued_command":
-                for text in _texts(a["prompt"]):
-                    self._seen(text, line, attachment=True)
-            elif a["type"] == "goal_status":
-                self._seen("/goal " + a["condition"], line)
+            if "uuid" in row and row.get("parentUuid"):
+                self._parents[row["uuid"]] = row["parentUuid"]
+
         elif kind == "user":
             if self._previous_user is not None and row.get("promptSource") == "queued":
                 self.queued_next.add(self._previous_user)
-            for text in _texts(row["message"]["content"]):
-                if self._stopped and text in INTERRUPT_MARKERS:
-                    self.repeated_stops.add(line)
-                self._seen(text, line)
             self._previous_user = line
             self._stopped = row.get("toolCallEnded") == "stopped_during_run"
-        elif kind == "last-prompt":
-            prompt = row.get("lastPrompt") or ""
-            if prompt.startswith("! "):
-                self.commands[line] = prompt
         elif kind == "system":
             text = row.get("content") or ""
-            if row["subtype"] not in ("away_summary", "turn_duration"):
-                self.system_text.extend(s for s in (text, row.get("apiRefusalExplanation")) if s)
-            if row["subtype"] == "local_command":
-                self._seen(text, line)
+            if row["subtype"] in ("model_refusal_fallback", "model_refusal_no_fallback") and (
+                text or row.get("apiRefusalExplanation")
+            ):
+                request = row.get("requestId", "")
+                for value in (text, row.get("apiRefusalExplanation")):
+                    if value:
+                        self.refusals.add((request, "" if request else value))
             if row["subtype"] == "informational":
                 if text.startswith("Unknown command:"):
                     self.commands[line] = text.partition(":")[2].strip()
-                    self._unknown = line, self.commands[line]
+                    self._unknown = line
                 elif text.startswith("Args from unknown skill:"):
                     args = text.partition(":")[2].strip()
-                    if self._unknown and self._unknown[0] == line - 1:
-                        prev, name = self._unknown
-                        self.commands[prev] = f"{name} {args}"
+                    if previous is not None:
+                        self.commands[previous] += " " + args
                         self.skipped.add(line)
                     else:
                         self.commands[line] = args
-                if line in self.commands:
-                    self._seen(self.commands[line], line)
 
-    def finish(self) -> None:
-        """Resolve drafts and shell lines after all possible deliveries are known."""
-        if self._files:
-            paths = map(re.escape, sorted(self._files, key=len, reverse=True))
-            self.file_pattern = re.compile("(?:" + "|".join(paths) + r")(?![\w./-])")
-        seen_shell: set[str] = set()
-        for line, text in list(self.commands.items()):
-            key = _normalized(text)
-            if text.startswith("! "):
-                if key in self._delivered or key in seen_shell:
-                    del self.commands[line]
-                seen_shell.add(key)
-        for line, q, removed in self._queue_exits():
-            key = _normalized(q.text)
-            if not key or (key in self._delivered and self._delivered[key][-1] > q.line):
-                continue
-            for part in deliveries(q.text):
-                lines = self._delivered.get(_normalized(part.raw))
-                if not lines or lines[-1] <= q.line:
-                    self.queue.setdefault(line, []).append((part.raw, removed))
+        if kind in ("attachment", "user", "system"):
+            pieces = parts(row)
+            if (
+                kind == "user"
+                and row.get("parentUuid")
+                and "uuid" in row
+                and pieces
+                and all(p.kind in ("meta", "shell_output", "reminder") for p in pieces)
+            ):
+                self._parents[row["uuid"]] = row["parentUuid"]
+            for index, part in enumerate(pieces):
+                if part.kind == "tool_result":
+                    assert part.block is not None
+                    tools.results[part.block["tool_use_id"]] = hashlib.sha256(
+                        part.body.encode()
+                    ).digest()
+                if part.kind == "goal":
+                    if not part.body.strip():
+                        raise ValueError("Blank goal condition.")
+                    goal = self._current_goal = " ".join(part.body.split())
+                    status = kind == "attachment" and row["attachment"]["type"] == "goal_status"
+                    if (status and goal in self._goal_sources) or (
+                        not status and goal in self._pending_goals
+                    ):
+                        if not status:
+                            self._pending_goals.remove(goal)
+                        self.goal_echoes.add((line, index))
+                        if "uuid" in row:
+                            self._parents[row["uuid"]] = self._goal_sources[goal]
+                        continue
+                    if status:
+                        self._pending_goals.add(goal)
+                    self._goal_sources[goal] = row.get("uuid", "")
+                if part.kind in UTTERANCES or part.kind in (
+                    "peer",
+                    "task_notification",
+                    "scheduled",
+                ):
+                    self.ledger.delivery(line, part, row.get("attachment", {}))
+                    if part.kind in UTTERANCES:
+                        self.words.add(canonical(part))
+                        self.words.add(part.body)
+                        self.words.add(part.raw)
+                        if "uuid" in row:
+                            self._utterances.add(row["uuid"])
+                if part.kind == "image_source":
+                    self._sources.append((line, row.get("parentUuid", ""), part.images))
+                if part.kind == "meta" and part.body.lstrip().startswith("Stop hook feedback"):
+                    self.feedback.setdefault(self._current_goal, []).append(part.body)
+                if part.kind == "interrupt" and stopped:
+                    self.repeated_stops.add(line)
+
+    def finish(self, tools: _ToolHistory) -> None:
+        """Resolve links only within the original session, including slice prefixes."""
+        for position, logs in self.tool_logs.items():
+            self.tool_logs[position] = [tools.unmatched(log) for log in logs]
+        for line, parent, images in self._sources:
+            visited: set[str] = set()
+            while parent not in self._utterances:
+                if parent not in self._parents or parent in visited:
+                    raise ValueError(
+                        f"Image source at {line} follows no user message in its parentUuid chain."
+                    )
+                visited.add(parent)
+                parent = self._parents[parent]
+            self.images.setdefault(parent, []).extend(images)
+        for line, text in self.commands.items():
+            self.ledger.delivery(line, Part(kind="command", body=text, raw=text), {})
+            self.words.add(text)
+        self.ledger.resolve()
+        for fallback in self.ledger.fallback.values():
+            self.words.update(canonical(piece) for piece, _ in fallback if piece.kind in UTTERANCES)
+
+
+def _resolve_prompts(
+    sessions: dict[str, Timeline], prompts: list[tuple[Timeline, Position, str]]
+) -> None:
+    """A merged fork can refer to words kept only in the parent session."""
+    if not prompts:
+        return
+    words = set()
+    clipped = set()
+    for timeline in sessions.values():
+        for text in timeline.words:
+            key = _prompt_key(text)
+            words.add(key)
+            # Only long messages can produce the CLI's ellipsis-marked prompt preview.
+            if len(text.encode("utf-16-le")) >= 400:
+                clipped.add(key)
+    for timeline, line, prompt in prompts:
+        key = _prompt_key(prompt)
+        if not key or key in words:
+            continue
+        if len(key) > 1 and key.endswith("…") and any(w.startswith(key[:-1]) for w in clipped):
+            continue
+        timeline.commands[line] = prompt
+        words.add(key)
+
+
+def _prompt_key(text: str) -> str:
+    text = re.sub(r"^<(ide_selection|ide_opened_file)>.*?</\1>", "", text, flags=re.S)
+    return re.sub(r"\s+|\[Image #\d+\]|</?(?:command-|pasted_content)[^>]*>", "", text)
 
 
 def scan(path: Path, byte_limit: int) -> dict[str, Timeline]:
     """Fail on all unknown shapes and fields together, before emitting any items."""
     sessions = defaultdict[str, Timeline](Timeline)
+    tools = _ToolHistory()
+    prompts: list[tuple[Timeline, Position, str]] = []
+    forwarded: set[tuple[str, bytes]] = set()
     missing: dict[str, None] = {}
-    seen: set[tuple[str, str]] = set()
+    seen: dict[str, tuple[bytes, str]] = {}
     for entry in read_jsonl(path, byte_limit=byte_limit):
         if isinstance(entry, DamagedLine):
             continue
         row = entry.data
-        provenance = row.get("_merge")
-        source_session = path.stem
-        if (
-            isinstance(provenance, dict)
-            and {"session", "file", "line", "salvaged"} <= provenance.keys()
+        where = f"{path}:{entry.line + 1}" + (f".{entry.part}" if entry.part else "")
+        provenance = row.get("_merge", {})
+        if not isinstance(row.get("type"), str) and not (
+            isinstance(provenance, dict) and "missing" in provenance
         ):
-            source_session = provenance["session"]
-            del row["_merge"]
-            if "missing" in provenance and row.keys() == {"timestamp", "uuid"}:
+            missing[f"{where} has no record type"] = None
+        copied = False
+        if "uuid" in row and "type" in row:
+            try:
+                copied = duplicate(seen, row["uuid"], row, where, conversation_payload)
+            except ValueError as error:
+                missing[str(error)] = None
                 continue
-        if not isinstance(row.get("type"), str):
-            missing[f"line {entry.line} has no record type"] = None
-        unknown = unclassified(row)
-        if unknown:
-            missing.update(dict.fromkeys(unknown))
-            continue
-        if "madeBy" in row and row["madeBy"] != "model":
-            raise ValueError(f"{path}:{entry.line} unexpected madeBy, check the author.")
-        session = row.get("sessionId", source_session)
+        else:
+            if problems := unclassified(row):
+                missing.update(dict.fromkeys(f"{where} {problem}" for problem in problems))
+                continue
+            if "missing" in provenance:
+                continue
+        session = row.get("sessionId", provenance.get("session", path.stem))
         timeline = sessions[session]
-        if "uuid" in row:
-            key = (session, row["uuid"])
-            if key in seen:
-                timeline.repeated_ids.add(row["uuid"])
-            seen.add(key)
-        timeline.visit(row, entry.line)
+        position = entry.line, entry.part
+        attachment = row.get("attachment", {})
+        if intent := attachment.get("forwardedIntent"):
+            prompt = json.dumps(attachment["prompt"], sort_keys=True, ensure_ascii=False)
+            identity = intent["lineage"], hashlib.sha256(prompt.encode()).digest()
+            copied = copied or identity in forwarded
+            forwarded.add(identity)
+        if copied:
+            timeline.skipped.add(position)
+            continue
+        if row["type"] == "last-prompt" and row.get("lastPrompt"):
+            prompts.append((timeline, position, row["lastPrompt"]))
+        try:
+            timeline.visit(row, position, tools)
+        except ValueError as error:
+            missing[f"{where} record:{row['type']}: {error}"] = None
     if missing:
         raise ValueError(
-            f"{path} has unclassified Claude data: {', '.join(missing)}. See docs/public/cli-tracking.md."
+            f"{path} has unclassified Claude data: {', '.join(missing)}. See docs/public/architecture.md."
         )
-    for session in sessions.values():
-        session.finish()
+    for timeline in sessions.values():
+        timeline.finish(tools)
+    _resolve_prompts(sessions, prompts)
     return sessions
+
+
+def _logged_input_matches(logged: Row, actual: Row) -> bool:
+    # The execution log can omit default options and shorten string arguments.
+    for key in logged.keys() | actual.keys():
+        if key not in logged or key not in actual:
+            value = logged[key] if key in logged else actual[key]
+            if value is not None and value is not False:
+                return False
+            continue
+        value, argument = logged[key], actual[key]
+        if isinstance(value, str) and isinstance(argument, str) and value in argument:
+            continue
+        if not same_json(value, argument):
+            return False
+    return True
 
 
 def timeline_rows(
     path: Path, sessions: dict[str, Timeline], byte_limit: int, offset: int = 0
-) -> Iterator[tuple[int, Row, Timeline]]:
+) -> Iterator[tuple[Position, Row, Timeline]]:
     """Supply stable provenance for undated state rows, damage and slices."""
     session = next(iter(sessions), path.stem)
     timeline = sessions[session]
@@ -277,11 +338,16 @@ def timeline_rows(
         provenance = row.get("_merge", {})
         session = row.get("sessionId", provenance.get("session", path.stem))
         timeline = sessions[session]
+        position = (line, entry.part if isinstance(entry, Record) else -1)
+        if position in timeline.skipped:
+            continue
+        if "timestamp" not in row and (nested := row.get("attachment", {}).get("timestamp")):
+            row["timestamp"] = nested
         if "timestamp" in row:
             timeline.last_stamp = row["timestamp"]
             stamp = row["timestamp"]
         else:
             row["timestamp"] = timeline.last_stamp or timeline.first_stamp or EPOCH.isoformat()
         row["sessionId"] = session
-        row["uuid"] = record_key(row, line, session)
-        yield line, row, timeline
+        row["uuid"] = record_key(row, line, session, entry.part)
+        yield position, row, timeline
