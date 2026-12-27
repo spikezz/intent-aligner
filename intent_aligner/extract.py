@@ -60,7 +60,7 @@ from typing import Any, Literal
 
 import attrs
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from intent_aligner.compress import (
     ROUND_SYSTEM_PROMPT,
@@ -86,13 +86,9 @@ from intent_aligner.intent import (
 from intent_aligner.llm import (
     CALL_SUBJECT,
     CALLS_FILE,
-    TRUNCATED_FEEDBACK,
     Ask,
     CallLog,
-    ThinkingCapped,
-    TruncatedReply,
     asker,
-    capped_review,
     qwen_tokens,
 )
 from intent_aligner.parts import (
@@ -143,6 +139,7 @@ from intent_aligner.segment import (
     next_segment,
     review_segment,
 )
+from intent_aligner.settle import Reviewable, Settled, append_tail
 from intent_aligner.store import (
     EVIDENCE_FILE,
     STANDING_FILE,
@@ -206,8 +203,6 @@ from intent_aligner.window import (
 T_ATTEMPTS = 2
 CALL_ATTEMPTS = 3
 STANDING_ROOM = 6_000
-# Room kept free for retry feedback, which quotes a pydantic error at most.
-FEEDBACK_ROOM = 500
 NEW = "NEW"
 
 _T_TASK = "判断对话里的一个单元属于哪个 topic"
@@ -684,21 +679,21 @@ class Asks:
     (EXPANSION_PROMPTS).
     """
 
-    topic: Ask
-    signal: Ask
-    registry: Ask
-    rule_registry: Ask
-    aggregate: Ask
-    tool_intent: Ask
-    relation: Ask
-    step_relation: Ask
-    standing: Ask
-    outcome: Ask
-    outcome_summary: Ask
-    outcome_update: Ask
-    round: Ask
-    segment: Ask
-    rule_segment: Ask
+    topic: Reviewable
+    signal: Reviewable
+    registry: Reviewable
+    rule_registry: Reviewable
+    aggregate: Reviewable
+    tool_intent: Reviewable
+    relation: Reviewable
+    step_relation: Reviewable
+    standing: Reviewable
+    outcome: Reviewable
+    outcome_summary: Reviewable
+    outcome_update: Reviewable
+    round: Reviewable
+    segment: Reviewable
+    rule_segment: Reviewable
     expand: Mapping[str, Ask]
 
 
@@ -727,11 +722,10 @@ def extract_units(
 
     Units start at items[start] (parts.unit_start); the items before it are only window context.
 
-    The units run one at a time because each call sees the graphs built before it, so
-    a text item is cut right before its segments run: every segment missing from
-    `segments` is yielded when made, and added to it. `stores` takes every record, the
-    `done` ones replayed first, so it holds the stores as of the last record yielded. A
-    compression is yielded before the record whose prompt needed it.
+    Units run in order so calls can draw on earlier assignments. Each new segment
+    is added to `segments` and yielded just before its unit runs. After replaying
+    `done`, `stores` takes every record up to the last one yielded. A compression
+    is yielded before the record whose prompt needed it.
     Raises ValueError when `done` no longer lines up with the conversation's units.
     """
     compressions = list(compressed)
@@ -788,8 +782,7 @@ def extract_units(
                     record = _relate(step, record, context, window, asks, stores)
                     if stores.standing.graph.nodes:
                         record = _link_rules(step, record, context, window, asks.standing)
-            # A unit built from a capped answer is put up for review like a failed one, but
-            # only a failed one has a review_reason.
+            # Retained answers can finish the unit before it is flagged for human review.
             reviews = window.capped_reviews
             record = record.model_copy(
                 update={
@@ -1005,7 +998,7 @@ def _text_segments(
     ask = asks.rule_segment if isinstance(item, SystemRules) else asks.segment
     while start < len(body):
         window = _Round(in_force=compressions, ask=asks.round)
-        segment = _make_segment(index, item, start, context, window, ask)
+        segment = _make_segment(index, item, start, context, window, ask, known)
         reviews = [*window.capped_reviews, *segment.capped_reviews]
         segment = segment.model_copy(update={"capped_reviews": reviews})
         yield from window.fresh
@@ -1017,14 +1010,19 @@ def _text_segments(
 
 
 def _make_segment(
-    index: int, item: Segmentable, start: int, context: _Context, window: _Round, ask: Ask
+    index: int,
+    item: Segmentable,
+    start: int,
+    context: _Context,
+    window: _Round,
+    ask: Reviewable,
+    earlier: Sequence[Segment],
 ) -> Segment:
     CALL_SUBJECT.set(f"message:{item.source.uuid}:{start}")
-    header = text = ""
     records = _tool_records(index, context) if isinstance(item, Speech) else None
 
     def render(expanded: Mapping[str, int], note: str) -> str:
-        nonlocal header, text
+        header = ""
         if records is not None:
             header = _with_records(
                 header_block({"graphs": _graphs(context.stores, expanded)}),
@@ -1042,21 +1040,24 @@ def _make_segment(
                 rounds,
                 start=start,
                 note=note,
+                earlier=earlier,
             )
 
         text = _within_budget(
             index, index, context, window, fitted, topic_graph=isinstance(item, Speech)
         )
-        return build_prompt(header, text, item, start, "")
+        return append_tail(build_prompt(header, text, item, start, earlier), note)
 
     try:
-        known = set() if records is None else _visible_evidence(context.stores) | records.ids
-        _, reviews, _ = expand(context.expand["SEG"], render, known)
+        expanded: dict[str, int] = {}
+        if records is not None:
+            known = _visible_evidence(context.stores) | records.ids
+            expanded, reviews = expand(context.expand["SEG"], render, known)
+            window.capped_reviews.extend(f"call SEG {review}" for review in reviews)
+        return next_segment(item, start, ask, partial(render, expanded))
     except WindowError as error:
         print(f"needs_review: {error}", file=sys.stderr, flush=True)
-        return review_segment(item, start, 0, str(error))
-    window.capped_reviews.extend(f"call SEG {review}" for review in reviews)
-    return next_segment(header, text, item, start, ask)
+        return review_segment(item, start, error.calls, str(error))
 
 
 @attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
@@ -1084,15 +1085,26 @@ class _Round:
     """The passages in force around one unit; `fresh` are the ones made for it.
 
     `in_force` is the run's own list, so a passage made for one call of a unit is in
-    force for its later calls and for the units after it. `capped_reviews` collect the
-    capped answers the unit's calls and passages kept.
+    force for its later calls and for the units after it. `capped_reviews` collects
+    reasons to review the answers and passages kept for this unit.
     """
 
     in_force: list[ToolCompression]
-    ask: Ask
+    ask: Reviewable
     visible_from: int = 0
     fresh: list[ToolCompression] = attrs.field(factory=list)
     capped_reviews: list[str] = attrs.field(factory=list)
+
+    def decide[Answer](
+        self,
+        call: str,
+        ask: Reviewable,
+        render: Callable[[str], str],
+        parse: Callable[[str], Answer],
+    ) -> Settled[Answer]:
+        result = ask.settle(render, parse, T_ATTEMPTS if call == "T" else CALL_ATTEMPTS)
+        self.capped_reviews.extend(f"call {call}: {reason}" for reason in result.reviews)
+        return result
 
 
 def _within_budget(
@@ -1202,13 +1214,12 @@ def _two_stage(
     system: str,
     head: Callable[[Mapping[str, int]], str],
     tail: str = "",
-) -> tuple[str, list[SourceText]]:
-    """The prompt of call `call`'s second stage, after its first stage expanded the evidence,
+) -> tuple[Callable[[str], str], list[SourceText]]:
+    """The prompt renderer of call `call`'s second stage, after its first stage expanded the evidence,
     and the tool record texts the expansion added to it.
 
     `head` gives the header with the given evidence ids expanded; `system` is the second
-    stage's. The budget counts the longer of the two stages' system prompts and the
-    round note, so one window fits both stages. Raises WindowError like _fitted_prompt.
+    stage's. Fit each prompt with its actual tail and the longer system prompt.
     """
     longer = max(system, EXPANSION_PROMPTS[call], key=context.count)
     records = _tool_records(step.index, context)
@@ -1218,14 +1229,21 @@ def _two_stage(
         current = f"{current}\n\n{tail}"
 
     def render(expanded: Mapping[str, int], note: str) -> str:
-        budgeted = f"{longer}\n\n{note}"
         shown = _with_records(head(expanded), records.shown(expanded)[0])
-        return _fitted_prompt(step, context, budgeted, shown, window, current, topic_graph=True)
+        return _fitted_prompt(
+            step,
+            context,
+            longer,
+            append_tail(shown, note),
+            window,
+            current,
+            topic_graph=True,
+        )
 
     known = _visible_evidence(context.stores) | records.ids
-    expanded, reviews, prompt = expand(context.expand[call], render, known)
+    expanded, reviews = expand(context.expand[call], render, known)
     window.capped_reviews.extend(f"call {call} {review}" for review in reviews)
-    return prompt, records.shown(expanded)[1]
+    return partial(render, expanded), records.shown(expanded)[1]
 
 
 def _assign(
@@ -1234,7 +1252,7 @@ def _assign(
     context: _Context,
     window: _Round,
     call_topics: dict[str, str | None],
-    ask: Ask,
+    ask: Reviewable,
 ) -> Assignment:
     unit = step.unit
     if isinstance(unit, Observation) and unit.tool_use_id is not None:
@@ -1254,12 +1272,6 @@ def _assign(
             },
         )
 
-    try:
-        prompt, _ = _two_stage("T", step, context, window, T_SYSTEM_PROMPT, head)
-    except WindowError as error:
-        return Assignment(
-            unit=ref, topic=None, needs_review=True, review_reason=str(error), attempts=0
-        )
     topics = context.topics
     ids = {topic_id for topic_id, _ in topics}
 
@@ -1271,13 +1283,21 @@ def _assign(
             raise ValueError(f"{answer.topic!r} 不在 topics 列表里，只能回答列表里的编号或 NEW。")
         return answer
 
-    answer, attempts, feedback = _ask_until_valid(ask, prompt, parse, T_ATTEMPTS, window, "T")
+    try:
+        render, _ = _two_stage("T", step, context, window, T_SYSTEM_PROMPT, head)
+        result = window.decide("T", ask, render, parse)
+    except WindowError as error:
+        return Assignment(
+            unit=ref, topic=None, needs_review=True, review_reason=str(error), attempts=error.calls
+        )
+    answer = result.answer
+    attempts = result.calls
     if answer is None:
         return Assignment(
             unit=ref,
             topic=None,
             needs_review=True,
-            review_reason=f"call T gave no valid answer in {T_ATTEMPTS} attempts: {feedback}",
+            review_reason=f"call T gave no valid answer in {T_ATTEMPTS} attempts: {result.failure}",
             attempts=attempts,
         )
     if answer.topic == NEW:
@@ -1286,52 +1306,6 @@ def _assign(
             unit=ref, topic=topic_id, new_title=answer.title.strip(), attempts=attempts
         )
     return Assignment(unit=ref, topic=answer.topic, attempts=attempts)
-
-
-def _ask_until_valid[Answer](
-    ask: Ask,
-    prompt: str,
-    parse: Callable[[str], Answer],
-    attempts: int,
-    window: _Round,
-    call: str,
-) -> tuple[Answer | None, int, str]:
-    """The first reply `parse` accepts, the calls made, and the last feedback.
-
-    `parse` raises ValueError with what is wrong (a pydantic ValidationError when the
-    reply is not the schema); that message goes back to the model with the prompt. A
-    truncated reply counts as a failed call too. A reply whose thinking reached the cap is
-    judged like any other: `parse` accepting it returns it and puts `call` into the
-    window's capped reviews.
-    """
-    feedback = ""
-    made = failures = 0
-    while failures < attempts:
-        made += 1
-        try:
-            return parse(ask(prompt + feedback)), made, ""
-        except ThinkingCapped as error:
-            try:
-                answer = parse(error.text)
-            except ValueError as rejected:
-                failures += 1
-                feedback = _rejection(rejected)
-                continue
-            window.capped_reviews.append(f"call {call}: {capped_review(error)}")
-            return answer, made, ""
-        except TruncatedReply:
-            failures += 1
-            feedback = f"\n\n{TRUNCATED_FEEDBACK}"
-        except ValueError as error:
-            failures += 1
-            feedback = _rejection(error)
-    return None, made, feedback.strip()
-
-
-def _rejection(error: ValueError) -> str:
-    if isinstance(error, ValidationError):
-        return f"\n\n你上一次的回答不是要求的 JSON，请重新回答：{error}"
-    return f"\n\n你上一次的回答有问题，请重新回答：{error}"
 
 
 def _with_intents(
@@ -1370,17 +1344,6 @@ def _with_intents(
         )
     else:
         assert topic is not None
-        try:
-            prompt, _ = _two_stage(
-                "A",
-                step,
-                context,
-                window,
-                A_SYSTEM_PROMPT,
-                lambda expanded: _graph_header(step, context, topic, stores, expanded),
-            )
-        except WindowError as error:
-            return _review(record, str(error))
         signal_text = unit.text
 
         def parse_a(reply: str) -> list[StatedIntent]:
@@ -1393,12 +1356,22 @@ def _with_intents(
                 )
             return found
 
-        answered, _, feedback = _ask_until_valid(
-            asks.signal, prompt, parse_a, CALL_ATTEMPTS, window, "A"
-        )
+        try:
+            render, _ = _two_stage(
+                "A",
+                step,
+                context,
+                window,
+                A_SYSTEM_PROMPT,
+                lambda expanded: _graph_header(step, context, topic, stores, expanded),
+            )
+            result = window.decide("A", asks.signal, render, parse_a)
+        except WindowError as error:
+            return _review(record, str(error))
+        answered = result.answer
         if answered is None:
             return _review(
-                record, f"call A gave no valid answer in {CALL_ATTEMPTS} attempts: {feedback}"
+                record, f"call A gave no valid answer in {CALL_ATTEMPTS} attempts: {result.failure}"
             )
         intents = answered
     if not intents:
@@ -1425,8 +1398,8 @@ def _file_under_aggregates(
     digest: CallDigest,
     context: _Context,
     window: _Round,
-    ask: Ask,
-    ask_match: Ask,
+    ask: Reviewable,
+    ask_match: Reviewable,
     stores: Stores,
 ) -> Assignment:
     """Call G, then call L for each aggregate that has members, then the ids.
@@ -1441,10 +1414,31 @@ def _file_under_aggregates(
     candidates = [
         i for i, n in stores.topic_nodes(topic).items() if n.type == "aggregate" and i not in done
     ]
+    allowed = {*candidates, NEW}
+
+    def parse(reply: str) -> list[_Filed]:
+        got = _GAnswer.model_validate_json(reply).answers
+        errors = []
+        if len(got) != len(intents):
+            errors.append(
+                f"answers 有 {len(got)} 项，但 <本单元的意图> 有 {len(intents)} 个，"
+                "要按顺序给每个意图回答一项。"
+            )
+        wrong = [f.aggregate for f in got if f.aggregate not in allowed]
+        if wrong:
+            errors.append(
+                f"{wrong!r} 不在 candidates 里，aggregate 只能是 candidates 里的编号或 NEW。"
+            )
+        if any(f.aggregate == NEW and not f.title.strip() for f in got):
+            errors.append("aggregate 为 NEW 时 title 不能为空。")
+        if errors:
+            raise ValueError("\n".join(errors))
+        return got
+
     try:
         following = render_following(context.items, step.index, context.digests, context.count)
         tail = f"{_listed(intents)}\n\n<此后的对话>\n{following}\n</此后的对话>"
-        prompt, _ = _two_stage(
+        render, _ = _two_stage(
             "G",
             step,
             context,
@@ -1453,30 +1447,13 @@ def _file_under_aggregates(
             lambda expanded: _graph_header(step, context, topic, stores, expanded, candidates),
             tail,
         )
+        result = window.decide("G", ask, render, parse)
     except WindowError as error:
         return _review(record, str(error))
-    allowed = {*candidates, NEW}
-
-    def parse(reply: str) -> list[_Filed]:
-        got = _GAnswer.model_validate_json(reply).answers
-        if len(got) != len(intents):
-            raise ValueError(
-                f"answers 有 {len(got)} 项，但 <本单元的意图> 有 {len(intents)} 个，"
-                "要按顺序给每个意图回答一项。"
-            )
-        wrong = [f.aggregate for f in got if f.aggregate not in allowed]
-        if wrong:
-            raise ValueError(
-                f"{wrong!r} 不在 candidates 里，aggregate 只能是 candidates 里的编号或 NEW。"
-            )
-        if any(f.aggregate == NEW and not f.title.strip() for f in got):
-            raise ValueError("aggregate 为 NEW 时 title 不能为空。")
-        return got
-
-    answered, _, feedback = _ask_until_valid(ask, prompt, parse, CALL_ATTEMPTS, window, "G")
+    answered = result.answer
     if answered is None:
         return _review(
-            record, f"call G gave no valid answer in {CALL_ATTEMPTS} attempts: {feedback}"
+            record, f"call G gave no valid answer in {CALL_ATTEMPTS} attempts: {result.failure}"
         )
     opened: dict[str, str] = {}
     filed: list[tuple[Intent, str, str | None]] = []
@@ -1530,14 +1507,31 @@ def _match_tool_intents(
     members: dict[str, str],
     context: _Context,
     window: _Round,
-    ask: Ask,
+    ask: Reviewable,
     stores: Stores,
 ) -> list[str] | str:
     """Call L against one aggregate's members: an id or NEW per intent, or why it failed."""
     registered = "\n".join(f"{i}：{text}" for i, text in members.items())
     tail = f"{_listed(intents)}\n\n<已有的底层意图>\n{registered}\n</已有的底层意图>"
+    allowed = {*members, NEW}
+
+    def parse(reply: str) -> list[str]:
+        got = [m.match for m in _LAnswer.model_validate_json(reply).answers]
+        errors = []
+        if len(got) != len(intents):
+            errors.append(
+                f"answers 有 {len(got)} 项，但 <本单元的意图> 有 {len(intents)} 个，"
+                "要按顺序给每个意图回答一项。"
+            )
+        wrong = [m for m in got if m not in allowed]
+        if wrong:
+            errors.append(f"{wrong!r} 不在 candidates 里，match 只能是 candidates 里的编号或 NEW。")
+        if errors:
+            raise ValueError("\n".join(errors))
+        return got
+
     try:
-        prompt, _ = _two_stage(
+        render, _ = _two_stage(
             "L",
             step,
             context,
@@ -1546,27 +1540,12 @@ def _match_tool_intents(
             lambda expanded: _graph_header(step, context, topic, stores, expanded, list(members)),
             tail,
         )
+        result = window.decide("L", ask, render, parse)
     except WindowError as error:
         return str(error)
-    allowed = {*members, NEW}
-
-    def parse(reply: str) -> list[str]:
-        got = [m.match for m in _LAnswer.model_validate_json(reply).answers]
-        if len(got) != len(intents):
-            raise ValueError(
-                f"answers 有 {len(got)} 项，但 <本单元的意图> 有 {len(intents)} 个，"
-                "要按顺序给每个意图回答一项。"
-            )
-        wrong = [m for m in got if m not in allowed]
-        if wrong:
-            raise ValueError(
-                f"{wrong!r} 不在 candidates 里，match 只能是 candidates 里的编号或 NEW。"
-            )
-        return got
-
-    answered, _, feedback = _ask_until_valid(ask, prompt, parse, CALL_ATTEMPTS, window, "L")
+    answered = result.answer
     if answered is None:
-        return f"call L gave no valid answer in {CALL_ATTEMPTS} attempts: {feedback}"
+        return f"call L gave no valid answer in {CALL_ATTEMPTS} attempts: {result.failure}"
     return answered
 
 
@@ -1609,17 +1588,27 @@ def _standing_batches(
         start = low
 
 
+def _earlier_batches(current: str, earlier: list[str]) -> str:
+    if not earlier:
+        return current
+    replies = "\n".join(earlier)
+    return f"{current}\n\n<此前各批的回答>\n{replies}\n</此前各批的回答>\n只回答这一批，规则编号只能用这一批的。"
+
+
 def _parse_matches(reply: str, size: int, candidates: Sequence[str]) -> list[_Match]:
     got = _BAnswer.model_validate_json(reply).answers
+    errors = []
     if len(got) != size:
-        raise ValueError(
+        errors.append(
             f"answers 有 {len(got)} 项，但 <本单元的意图> 有 {size} 个，"
             "要按顺序给每个意图回答一项。"
         )
     allowed = {*candidates, NEW}
     wrong = [m.match for m in got if m.match not in allowed]
     if wrong:
-        raise ValueError(f"{wrong!r} 不在 candidates 里，match 只能是 candidates 里的编号或 NEW。")
+        errors.append(f"{wrong!r} 不在 candidates 里，match 只能是 candidates 里的编号或 NEW。")
+    if errors:
+        raise ValueError("\n".join(errors))
     return got
 
 
@@ -1630,7 +1619,7 @@ def _match_intents(
     intents: list[StatedIntent],
     context: _Context,
     window: _Round,
-    ask: Ask,
+    ask: Reviewable,
     stores: Stores,
 ) -> Assignment:
     """B settles each complete or refining match once. Only unmatched intents go on."""
@@ -1651,6 +1640,7 @@ def _match_intents(
             yield candidates, None
 
     errors = []
+    earlier: list[str] = []
     for candidates, standing in batches():
         pending = [n for n, m in enumerate(matches) if m.match == NEW]
         if not pending:
@@ -1661,12 +1651,24 @@ def _match_intents(
                 text = render_unit(step.unit, context.digests)
                 listed = _listed([intents[n] for n in pending])
                 current = f"<当前单元>\n{text}\n</当前单元>\n\n{listed}"
-                prompt = _fitted_prompt(
-                    step, context, RULE_B_SYSTEM_PROMPT, head, window, current, topic_graph=False
-                )
+
+                def render_rule(
+                    tail: str, header: str = head, body: str = _earlier_batches(current, earlier)
+                ) -> str:
+                    return _fitted_prompt(
+                        step,
+                        context,
+                        RULE_B_SYSTEM_PROMPT,
+                        append_tail(header, tail),
+                        window,
+                        body,
+                        topic_graph=False,
+                    )
+
+                render: Callable[[str], str] = render_rule
             else:
                 assert topic is not None
-                prompt, _ = _two_stage(
+                render, _ = _two_stage(
                     "B",
                     step,
                     context,
@@ -1675,24 +1677,25 @@ def _match_intents(
                     partial(_graph_header, step, context, topic, stores, candidates=candidates),
                     _listed(intents),
                 )
+            result = window.decide(
+                "B", ask, render, partial(_parse_matches, size=len(pending), candidates=candidates)
+            )
         except WindowError as error:
             errors.append(f"call B ({candidates[0]}): {error}")
             continue
-        answered, _, feedback = _ask_until_valid(
-            ask,
-            prompt,
-            partial(_parse_matches, size=len(pending), candidates=candidates),
-            CALL_ATTEMPTS,
-            window,
-            "B",
-        )
+        answered = result.answer
         if answered is None:
             errors.append(
-                f"call B gave no valid answer in {CALL_ATTEMPTS} attempts ({candidates[0]}): {feedback}"
+                f"call B gave no valid answer in {CALL_ATTEMPTS} attempts ({candidates[0]}): {result.failure}"
             )
             continue
         for n, match in zip(pending, answered, strict=True):
             matches[n] = match
+        if standing is not None:
+            earlier = [
+                f"{intent.text}：{m.match if m.match != NEW else '前面各批里没有相同的规则'}"
+                for intent, m in zip(intents, matches, strict=True)
+            ]
     if errors:
         if topic is None:
             omitted = [i.text for i, m in zip(intents, matches, strict=True) if m.match == NEW]
@@ -1815,10 +1818,6 @@ def _relate(
     def head(expanded: Mapping[str, int]) -> str:
         return _graph_header(step, context, topic, stores, expanded, linkable, more)
 
-    try:
-        prompt, expanded_records = _two_stage("C", step, context, window, system, head)
-    except WindowError as error:
-        return _review(record, str(error))
     own_aggregate = {
         i: node.aggregate for i, node in known.items() if isinstance(node, AggregateObservationNode)
     }
@@ -1832,44 +1831,67 @@ def _relate(
     }
     unit_actor = _actor(step.unit) if isinstance(step.unit, TextSegment | UserSignal) else "ai"
     speakers |= {i: unit_actor for i in unit_nodes if i not in speakers}
-    sources = _relation_sources(step, context, window)
-    # The prompt shows expanded records after the current unit, but an excerpt's pieces follow
-    # the conversation's order, so an expanded record must not count as later than the unit.
-    sources = sorted(dict.fromkeys([*sources, *expanded_records]), key=lambda s: (s.item, s.offset))
 
     def parse(reply: str) -> list[Edge]:
+        sources = _relation_sources(step, context, window)
+        # The prompt shows expanded records after the current unit, but an excerpt's pieces follow
+        # the conversation's order, so an expanded record must not count as later than the unit.
+        sources = sorted(
+            dict.fromkeys([*sources, *expanded_records]), key=lambda s: (s.item, s.offset)
+        )
+
         got = [
             edge
             for edge in _CAnswer.model_validate_json(reply).edges
             if len({edge.from_, edge.to} & same_speech) < 2
             and not (edge.relation == "triggers" and edge.to == own_aggregate.get(edge.from_))
         ]
+        errors = []
+        edges = []
         for edge in got:
             ends = (edge.from_, edge.to)
             if not set(ends) & set(unit_nodes) or not set(ends) & allowed:
-                raise ValueError(
+                errors.append(
                     f"{edge.relation} 必须一端在 unit_intents 里，另一端在 candidates 里。"
                 )
+                continue
             start, end, _ = _C_RELATIONS[edge.relation]
             kinds = tuple("observation" if e in observations else "intent" for e in ends)
             if kinds != (start, end):
-                raise ValueError(f"{edge.relation} 的方向必须是 {start} -> {end}，{ends!r} 不是。")
-            if edge.relation == "responds" and speakers[edge.from_] == speakers[edge.to]:
-                raise ValueError(
+                errors.append(f"{edge.relation} 的方向必须是 {start} -> {end}，{ends!r} 不是。")
+            if (
+                edge.relation == "responds"
+                and set(ends) <= speakers.keys()
+                and speakers[edge.from_] == speakers[edge.to]
+            ):
+                errors.append(
                     f"responds 只连用户和 AI 之间的相互回应，{ends!r} 两端都是"
                     f"{SPEAKER_NAMES[speakers[edge.from_]]}一方的。"
                 )
-        return [
-            Edge.model_validate(
-                {**e.model_dump(by_alias=True), "evidence": locate_quote(e.evidence, sources)}
-            )
-            for e in got
-        ]
+            try:
+                edges.append(
+                    Edge.model_validate(
+                        {
+                            **edge.model_dump(by_alias=True),
+                            "evidence": locate_quote(edge.evidence, sources),
+                        }
+                    )
+                )
+            except ValueError as error:
+                errors.append(f"{ends!r}：{error}")
+        if errors:
+            raise ValueError("\n".join(errors))
+        return edges
 
-    answered, _, feedback = _ask_until_valid(ask, prompt, parse, CALL_ATTEMPTS, window, "C")
+    try:
+        render, expanded_records = _two_stage("C", step, context, window, system, head)
+        result = window.decide("C", ask, render, parse)
+    except WindowError as error:
+        return _review(record, str(error))
+    answered = result.answer
     if answered is None:
         return _review(
-            record, f"call C gave no valid answer in {CALL_ATTEMPTS} attempts: {feedback}"
+            record, f"call C gave no valid answer in {CALL_ATTEMPTS} attempts: {result.failure}"
         )
     return record.model_copy(update={"edges": answered})
 
@@ -1877,27 +1899,33 @@ def _relate(
 def _parse_links(
     reply: str, unit_ids: set[str], rules: Sequence[str], sources: Sequence[SourceText]
 ) -> list[Edge]:
+    errors = []
     edges = []
     for link in _SAnswer.model_validate_json(reply).links:
         if link.from_ not in unit_ids or link.to not in rules:
-            raise ValueError(
+            errors.append(
                 f"{link.from_} 必须在 unit_intents 里，{link.to} 必须在这一批 standing 里。"
             )
-        edges.append(
-            Edge.model_validate(
-                {
-                    "from": link.from_,
-                    "to": link.to,
-                    "relation": "serves",
-                    "evidence": locate_quote(link.evidence, sources),
-                }
+        try:
+            edges.append(
+                Edge.model_validate(
+                    {
+                        "from": link.from_,
+                        "to": link.to,
+                        "relation": "serves",
+                        "evidence": locate_quote(link.evidence, sources),
+                    }
+                )
             )
-        )
+        except ValueError as error:
+            errors.append(f"{link.from_} -> {link.to}：{error}")
+    if errors:
+        raise ValueError("\n".join(errors))
     return edges
 
 
 def _link_rules(
-    step: _Step, record: Assignment, context: _Context, window: _Round, ask: Ask
+    step: _Step, record: Assignment, context: _Context, window: _Round, ask: Reviewable
 ) -> Assignment:
     """S has no topic graph to shrink by cutting. Keep the successful batches even on review."""
     assert record.topic is not None
@@ -1906,30 +1934,40 @@ def _link_rules(
     current = f"<当前单元>\n{render_unit(step.unit, context.digests)}\n</当前单元>"
     edges = list(record.edges)
     errors = []
+    earlier: list[str] = []
     for batch, standing in _standing_batches(stores, context.count):
         head = _header(
             step.unit, None, {"unit_intents": list(nodes.values()), "standing": standing}
         )
         first = batch[0]
-        try:
-            prompt = _fitted_prompt(
-                step, context, S_SYSTEM_PROMPT, head, window, current, topic_graph=False
+
+        def render(tail: str, header: str = head) -> str:
+            return _fitted_prompt(
+                step,
+                context,
+                S_SYSTEM_PROMPT,
+                append_tail(header, tail),
+                window,
+                _earlier_batches(current, earlier),
+                topic_graph=False,
             )
+
+        def parse(reply: str, rules: Sequence[str] = batch) -> list[Edge]:
+            return _parse_links(reply, set(nodes), rules, _relation_sources(step, context, window))
+
+        try:
+            result = window.decide("S", ask, render, parse)
         except WindowError as error:
             errors.append(f"call S ({first}): {error}")
             continue
-        parse = partial(
-            _parse_links,
-            unit_ids=set(nodes),
-            rules=batch,
-            sources=_relation_sources(step, context, window),
-        )
-        answered, _, feedback = _ask_until_valid(ask, prompt, parse, CALL_ATTEMPTS, window, "S")
+        answered = result.answer
         if answered is None:
             errors.append(
-                f"call S gave no valid answer in {CALL_ATTEMPTS} attempts ({first}): {feedback}"
+                f"call S gave no valid answer in {CALL_ATTEMPTS} attempts ({first}): {result.failure}"
             )
         else:
+            assert result.reply is not None
+            earlier.append(result.reply)
             edges.extend(answered)
     if errors:
         record = _review(record, "\n".join(filter(None, [record.review_reason, *errors])))
@@ -1938,14 +1976,17 @@ def _link_rules(
 
 def _parse_outcomes(reply: str, candidates: Sequence[str], needs_summary: bool) -> _DAnswer:
     answer = _DAnswer.model_validate_json(reply)
+    errors = []
     for index, outcome in enumerate(answer.outcomes, start=1):
         if outcome.target not in candidates:
-            raise ValueError(f"outcomes 第 {index} 项的 target 不在 candidates 里。")
+            errors.append(f"outcomes 第 {index} 项的 target 不在 candidates 里。")
     targets = [o.target for o in answer.outcomes]
     if len(targets) != len(set(targets)):
-        raise ValueError("每个目标只能出现一次。")
+        errors.append("每个目标只能出现一次。")
     if needs_summary and not answer.summary.strip():
-        raise ValueError("summary 不能为空。")
+        errors.append("summary 不能为空。")
+    if errors:
+        raise ValueError("\n".join(errors))
     return answer
 
 
@@ -2019,14 +2060,14 @@ def _observe(
 
     def judge(
         system: str,
-        ask: Ask,
+        ask: Reviewable,
         needs_summary: bool,
         more: dict[str, object],
     ) -> _DAnswer | str:
         """The answer of call D, or why there is none."""
         try:
             extra = {"relations": ["satisfies", "blocks"], **more}
-            prompt, _ = _two_stage(
+            render, _ = _two_stage(
                 "D",
                 step,
                 context,
@@ -2036,19 +2077,14 @@ def _observe(
                     step, context, topic, stores, expanded, candidates, extra
                 ),
             )
+            result = window.decide(
+                "D", ask, render, lambda r: _parse_outcomes(r, candidates, needs_summary)
+            )
         except WindowError as error:
             return str(error)
-        answered, _, feedback = _ask_until_valid(
-            ask,
-            prompt,
-            lambda r: _parse_outcomes(r, candidates, needs_summary),
-            CALL_ATTEMPTS,
-            window,
-            "D",
-        )
-        if answered is None:
-            return f"call D gave no valid answer in {CALL_ATTEMPTS} attempts: {feedback}"
-        return answered
+        if result.answer is None:
+            return f"call D gave no valid answer in {CALL_ATTEMPTS} attempts: {result.failure}"
+        return result.answer
 
     if unit.tool_use_id is None:
         judged = judge(D_SUMMARY_SYSTEM_PROMPT, asks.outcome_summary, True, {})
@@ -2233,7 +2269,10 @@ def _prompt(
     """
     items, digests, count = context.items, context.digests, context.count
     item = items[step.index]
-    room = PROMPT_BUDGET - count(system) - count(head) - count(current) - FEEDBACK_ROOM
+    fixed = f"{current}\n\n{head}"
+    if not isinstance(item, SystemRules):
+        fixed = f"<此前的对话>\n\n</此前的对话>\n\n{fixed}"
+    room = PROMPT_BUDGET - count(system) - count(fixed)
     window = window_text(
         items, _round_low(step), step.index, digests, in_force, room, count, rounds
     )
@@ -2320,7 +2359,9 @@ def log_lines(assignment: Assignment) -> list[str]:
     place = "standing" if unit.kind == "system_segment" else assignment.topic or "unassigned"
     if assignment.review_reason is not None:
         lines.append(f"needs_review in {place}: {where}: {assignment.review_reason}")
-    lines.extend(f"capped in {place}: {where}: {r}" for r in assignment.capped_reviews)
+    for reason in assignment.capped_reviews:
+        status = "capped" if "thinking reached" in reason else "needs_review"
+        lines.append(f"{status} in {place}: {where}: {reason}")
     return lines
 
 
@@ -2379,7 +2420,7 @@ def _run_part(args: argparse.Namespace, merged: Path, out: Path, segments: Path)
     compressions_path = out / "tool_compressions.jsonl"
     calls = CallLog(path=out / CALLS_FILE)
 
-    def ask(name: str, system: str, schema: dict[str, Any]) -> Ask:
+    def send_to(name: str, system: str, schema: dict[str, Any]) -> Ask:
         send = asker(
             args.backend,
             args.model,
@@ -2400,6 +2441,7 @@ def _run_part(args: argparse.Namespace, merged: Path, out: Path, segments: Path)
 
         return logged
 
+    ask = partial(Reviewable.bind, send_to)
     asks = Asks(
         segment=ask("segment", SEGMENT_SYSTEM_PROMPT, SEGMENT_SCHEMA),
         rule_segment=ask("rule_segment", RULE_SEGMENT_SYSTEM_PROMPT, SEGMENT_SCHEMA),
@@ -2417,7 +2459,7 @@ def _run_part(args: argparse.Namespace, merged: Path, out: Path, segments: Path)
         outcome_update=ask("outcome_update", D_UPDATE_SYSTEM_PROMPT, D_SUMMARY_SCHEMA),
         round=ask("round", ROUND_SYSTEM_PROMPT, SUMMARY_SCHEMA),
         expand={
-            call: ask(f"expand_{call}", prompt, NEED_SCHEMA)
+            call: send_to(f"expand_{call}", prompt, NEED_SCHEMA)
             for call, prompt in EXPANSION_PROMPTS.items()
         },
     )

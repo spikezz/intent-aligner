@@ -81,7 +81,7 @@ class CallDigest(BaseModel):
 class ResultDigest(BaseModel):
     """A tool result compressed to one sentence per chunk it was cut into.
 
-    `review_reason` is set as on CallDigest, when a chunk used a capped answer.
+    `review_reason` is set as on CallDigest, when a chunk needs review.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -164,7 +164,11 @@ def load_digests(path: Path, *, snapshot: bool = False) -> Digests:
 
 
 class WindowError(ValueError):
-    """Even the one-round window does not fit; the unit needs review."""
+    """Keep the requests made and any answer in force when the window stopped fitting."""
+
+    calls: int = 0
+    answer: object | None = None
+    reviews: tuple[str, ...] = ()
 
 
 class FixedWindowError(WindowError):

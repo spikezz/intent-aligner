@@ -31,7 +31,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import cache
@@ -149,7 +150,11 @@ class LLMError(RuntimeError):
 
 
 class TruncatedReply(LLMError):
-    """The model ran out of room before finishing; callers count it as one failed attempt."""
+    """Only the answer written before the cut is available to the next attempt."""
+
+    def __init__(self, message: str, transcript: Path | None = None, *, text: str = "") -> None:
+        super().__init__(message, transcript)
+        self.text = text
 
 
 class ThinkingCapped(LLMError):
@@ -161,11 +166,7 @@ class ThinkingCapped(LLMError):
 
 
 def capped_review(error: ThinkingCapped) -> str:
-    """The review reason of a kept answer whose thinking reached the cap.
-
-    A capped answer that passes validation is kept rather than asked again, because a
-    fresh sample of a prompt that capped once mostly caps again and may answer worse.
-    """
+    """A valid capped reply participates in the usual rounds and warrants human review."""
     return (
         f"the thinking reached the {HIVE_THINKING_BUDGET:,}-token cap; "
         f"the capped answer is kept, see {error.transcript}"
@@ -232,6 +233,18 @@ def producer_identity(pid: int) -> str | None:
         return None
 
 
+class CallTurn(BaseModel):
+    """Where the request belongs, even when refitting changes the entire window."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    question: str
+    number: int
+    attempt: int
+    tail_length: int
+    feedback_length: int
+
+
 class CallStarted(BaseModel):
     """The line a call writes before its request, so a live replay can show it as running.
 
@@ -244,6 +257,7 @@ class CallStarted(BaseModel):
 
     event: Literal["started"] = "started"
     call_id: str
+    turn: CallTurn | None = None
     ask: str
     subject: str
     started: datetime
@@ -253,24 +267,29 @@ class CallStarted(BaseModel):
     transcript: str | None
 
 
+Decision = Literal["answer", "confirmed", "revised", "rejected"]
+
+
 class CallRecord(BaseModel):
     """One endpoint call of a pipeline command, as a line of its calls.jsonl.
 
-    `ask` is the asker's role in the command (e.g. "topic", "call"). A retry is a
-    separate record; its prompt in the transcript is the first prompt plus the feedback.
-    `transcript` is None only
-    when the backend failed before writing one.
+    `ask` identifies the role and schema. Each attempt has its own record.
+    `error` describes transport or generation failures. The parser supplies
+    `decision` and, on rejection, `failure`. The fitted prompt is in the transcript.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     call_id: str
+    turn: CallTurn | None = None
     ask: str
     subject: str
     started: datetime
     ended: datetime
     transcript: str | None
     error: str | None = None
+    decision: Decision | None = None
+    failure: str | None = None
 
 
 @attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
@@ -284,6 +303,47 @@ class CallLog:
         """Append one record as a line."""
         with self.lock, self.path.open("a", encoding="utf-8") as f:
             f.write(record.model_dump_json() + "\n")
+
+
+@attrs.define(slots=True, kw_only=True)
+class Validation:
+    """Hold the finish line until the caller has checked this reply."""
+
+    turn: CallTurn
+    decision: Decision | None = None
+    failure: str | None = None
+    pending: tuple[CallLog, CallRecord] | None = None
+
+
+_VALIDATION: ContextVar[Validation | None] = ContextVar("validation", default=None)
+
+
+def current_turn() -> CallTurn:
+    """The round and attempt of the reply being validated."""
+    check = _VALIDATION.get()
+    assert check is not None
+    return check.turn
+
+
+@contextmanager
+def validating(turn: CallTurn) -> Iterator[Validation]:
+    check = Validation(turn=turn)
+    token = _VALIDATION.set(check)
+    try:
+        yield check
+    except BaseException as error:
+        if not isinstance(error, Exception):
+            check.pending = None
+        raise
+    finally:
+        _VALIDATION.reset(token)
+        if check.pending is not None:
+            log, record = check.pending
+            log.write(
+                record.model_copy(
+                    update={"turn": turn, "decision": check.decision, "failure": check.failure}
+                )
+            )
 
 
 def asker(
@@ -318,8 +378,10 @@ def asker(
         started = datetime.now(UTC)
         call_id = call.id
         pid = os.getpid()
+        check = _VALIDATION.get()
         log.write(
             CallStarted(
+                turn=check.turn if check else None,
                 call_id=call_id,
                 ask=name,
                 subject=subject,
@@ -330,6 +392,22 @@ def asker(
                 transcript=str(hive_transcript(LLM_HOME, call_id)) if backend == "hive" else None,
             )
         )
+
+        def finish(transcript: Path | None, failure: str | None = None) -> None:
+            record = CallRecord(
+                call_id=call_id,
+                ask=name,
+                subject=subject,
+                started=started,
+                ended=datetime.now(UTC),
+                transcript=str(transcript) if transcript else None,
+                error=failure,
+            )
+            if check is None:
+                log.write(record)
+            else:
+                check.pending = log, record
+
         try:
             reply = complete(call)
             if refuse_capped and reply.thinking_capped:
@@ -339,33 +417,10 @@ def asker(
                     reply.text,
                     reply.transcript,
                 )
-        # Whatever the failure, the call needs its finish line, or the replay shows it running.
         except Exception as error:
-            transcript = (
-                str(error.transcript) if isinstance(error, LLMError) and error.transcript else None
-            )
-            log.write(
-                CallRecord(
-                    call_id=call_id,
-                    ask=name,
-                    subject=subject,
-                    started=started,
-                    ended=datetime.now(UTC),
-                    transcript=transcript,
-                    error=str(error),
-                )
-            )
+            finish(error.transcript if isinstance(error, LLMError) else None, str(error))
             raise
-        log.write(
-            CallRecord(
-                call_id=call_id,
-                ask=name,
-                subject=subject,
-                started=started,
-                ended=datetime.now(UTC),
-                transcript=str(reply.transcript),
-            )
-        )
+        finish(reply.transcript)
         return reply.text
 
     return ask
@@ -590,6 +645,7 @@ def _hive_complete(call: LLMCall, home: Path) -> LLMReply:
         raise TruncatedReply(
             f"{call.model} stopped with 'length', so the reply is incomplete; see {transcript}.",
             transcript,
+            text=(choice.get("message") or {}).get("content") or "",
         )
     if choice["finish_reason"] != "stop":
         raise LLMError(

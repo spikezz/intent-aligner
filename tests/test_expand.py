@@ -5,16 +5,18 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from intent_aligner.evidence import Address, Pointers
-from intent_aligner.expand import expand, round_note
-from intent_aligner.llm import ThinkingCapped
+from intent_aligner.expand import expand
+from intent_aligner.llm import TRUNCATED_FEEDBACK, Ask, ThinkingCapped, TruncatedReply
+from intent_aligner.settle import append_tail
 from intent_aligner.store import Edge, Graph, IntentNode, graph_with_status
+from tests.test_segment import _Script
 
 
 def _render(expanded: Mapping[str, int], note: str) -> str:
-    return json.dumps(dict(expanded))
+    return append_tail(json.dumps(dict(expanded)), note)
 
 
-def _scripted(*needs: list[str]) -> tuple[list[str], object]:
+def _scripted(*needs: list[str]) -> tuple[list[str], Ask]:
     prompts: list[str] = []
     replies = iter(needs)
 
@@ -27,74 +29,73 @@ def _scripted(*needs: list[str]) -> tuple[list[str], object]:
 
 def test_a_graph_without_edges_asks_no_round() -> None:
     prompts, ask = _scripted()
-    expanded, reviews, last = expand(ask, _render, set())  # type: ignore[arg-type]
-    assert (prompts, expanded, reviews, last) == ([], {}, [], "{}"), (
-        prompts,
-        expanded,
-        reviews,
-        last,
-    )
+    assert expand(ask, _render, set()) == ({}, [])
+    assert not prompts
 
 
-def test_each_round_shows_what_the_rounds_before_expanded_until_one_asks_for_nothing() -> None:
-    prompts, ask = _scripted(["E001", "E002"], ["E003"], [])
-
-    expanded, reviews, last = expand(ask, _render, {"E001", "E002", "E003"})  # type: ignore[arg-type]
-
-    assert expanded == {"E001": 1, "E002": 1, "E003": 2}, expanded
-    assert reviews == [], reviews
-    assert last == '{"E001": 1, "E002": 1, "E003": 2}', last
-    assert prompts == [
-        f"{{}}\n\n{round_note(1, [])}",
-        f'{{"E001": 1, "E002": 1}}\n\n{round_note(2, ["E001", "E002"])}',
-        f'{{"E001": 1, "E002": 1, "E003": 2}}\n\n{round_note(3, ["E003"])}',
-    ], prompts
-    assert round_note(1, []) == "这是第 1 轮。上一轮展开的编号：无。", round_note(1, [])
+def test_all_known_ids_expanded_stops_immediately() -> None:
+    prompts, ask = _scripted(["E001", "E002"], ["E003"])
+    expanded, reviews = expand(ask, _render, {"E001", "E002", "E003"})
+    assert expanded == {"E001": 1, "E002": 1, "E003": 2}
+    assert not reviews
+    assert prompts[0] == "{}\n\n这是第 1 轮。上一轮展开的编号：无。"
+    assert "上一轮展开的编号：E001、E002。" in prompts[1]
+    assert '{"need": ["E001", "E002"]}' in prompts[1]
 
 
-def test_a_round_asking_only_for_unknown_or_expanded_ids_ends_the_rounds() -> None:
-    prompts, ask = _scripted(["E001", "E009"], ["E001", "E404"])
+def test_two_rounds_without_new_ids_and_reasons_for_refused_ids() -> None:
+    first = ' { "need" : ["E001","E404","I001"] } '
+    ask = _Script(first, '{"need":["E001"]}', '{"need":[]}')
+    assert expand(ask, _render, {"E001", "E002"}) == ({"E001": 1}, [])
+    assert first in ask.prompts[1]
+    assert "E404：编号不存在" in ask.prompts[1]
+    assert "I001：这个调用不能展开这种编号" in ask.prompts[1]
+    assert "E001：已经展开" in ask.prompts[2]
 
-    expanded, _, _ = expand(ask, _render, {"E001", "E002"})  # type: ignore[arg-type]
 
-    assert expanded == {"E001": 1}, expanded
-    assert len(prompts) == 2, prompts
-    assert prompts[1].endswith(round_note(2, ["E001"])), prompts[1]
+def test_repeated_ids_in_one_request_are_only_processed_once() -> None:
+    first = '{"need":["E001","E001","E404","E404"]}'
+    ask = _Script(first, '{"need":["E001","E001"]}', '{"need":[]}')
+    assert expand(ask, _render, {"E001", "E002"}) == ({"E001": 1}, [])
+    assert first in ask.prompts[1]
+    assert "已经展开" not in ask.prompts[1]
+    assert ask.prompts[1].count("E404：编号不存在") == 1
+    assert ask.prompts[2].count("E001：已经展开") == 1
+
+
+def test_request_for_a_new_id_resets_the_count() -> None:
+    prompts, ask = _scripted([], ["E001"], [], [])
+    assert expand(ask, _render, {"E001", "E002"}) == ({"E001": 2}, [])
+    assert len(prompts) == 4
 
 
 def test_a_round_without_a_valid_reply_ends_the_rounds_with_a_review() -> None:
-    def ask(prompt: str) -> str:
-        return "不是 JSON"
-
-    expanded, reviews, _ = expand(ask, _render, {"E001"})
-
-    assert expanded == {}, expanded
-    assert len(reviews) == 1 and reviews[0].startswith("expansion round 1 gave no valid"), reviews
+    expanded, reviews = expand(lambda _: "不是 JSON", _render, {"E001"})
+    assert expanded == {}
+    assert len(reviews) == 1 and reviews[0].startswith("expansion round 1 gave no valid")
 
 
 def test_a_capped_round_is_kept_with_a_review() -> None:
-    def ask(prompt: str) -> str:
-        if prompt.endswith(round_note(1, [])):
-            raise ThinkingCapped("capped", json.dumps({"need": ["E001"]}), Path("capped.jsonl"))
-        return json.dumps({"need": []})
-
-    expanded, reviews, _ = expand(ask, _render, {"E001"})
-
-    assert expanded == {"E001": 1}, expanded
-    assert len(reviews) == 1 and reviews[0].startswith("expansion round 1:"), reviews
+    ask = _Script(ThinkingCapped("capped", '{"need":["E001"]}', Path("capped.jsonl")))
+    expanded, reviews = expand(ask, _render, {"E001"})
+    assert expanded == {"E001": 1}
+    assert len(reviews) == 1 and reviews[0].startswith("expansion round 1:")
 
 
-def test_each_round_is_fitted_with_room_for_its_own_note() -> None:
-    _, ask = _scripted(["E001"], [])
+def test_each_attempt_is_fitted_with_the_whole_note() -> None:
     notes: list[str] = []
 
     def render(expanded: Mapping[str, int], note: str) -> str:
         notes.append(note)
-        return "prompt"
+        return append_tail("prompt", note)
 
-    expand(ask, render, {"E001"})  # type: ignore[arg-type]
-
-    assert notes == [round_note(1, []), round_note(2, ["E001"])], notes
+    ask = _Script('{"need":[]}', "not json", TruncatedReply("cut", text='{"need":'), '{"need":[]}')
+    assert expand(ask, render, {"E001"}) == ({}, [])
+    assert ask.prompts == ["prompt\n\n" + note for note in notes]
+    assert "not json" in notes[2] and notes[2].startswith(notes[1])
+    assert (
+        TRUNCATED_FEEDBACK in notes[3] and '{"need":' in notes[3] and notes[3].startswith(notes[1])
+    )
 
 
 def test_an_expanded_edge_shows_its_excerpt_and_round_and_the_rest_show_ids() -> None:

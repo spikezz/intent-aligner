@@ -226,8 +226,9 @@ def test_codex_slice_uses_the_cutters_source_keys(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("kind", ["user", "ai"])
+@pytest.mark.parametrize("during_review", [False, True])
 def test_cut_in_first_seg_continues_in_the_next_part(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, during_review: bool
 ) -> None:
     import sys
 
@@ -253,7 +254,11 @@ def test_cut_in_first_seg_continues_in_the_next_part(
     _offline_answers(monkeypatch)
 
     def count(text: str) -> int:
-        if "<剩余>\nCut." in text and "I001" in text:
+        if (
+            "<剩余>\nCut." in text
+            and "I001" in text
+            and (not during_review or "<目前的回答>" in text)
+        ):
             return PROMPT_BUDGET
         return len(text)
 
@@ -320,7 +325,7 @@ def test_codex_damage_keeps_the_session_key_through_a_second_cut(tmp_path: Path)
     from intent_aligner.compress import compress_conversation
     from intent_aligner.units import Observation
     from intent_aligner.window import Digests, render_items
-    from tests.test_segment import _Script
+    from tests.test_segment import _reviewed, _Script
     from tests.test_units import _codex_user, _write
 
     merged = _write(
@@ -332,7 +337,7 @@ def test_codex_damage_keeps_the_session_key_through_a_second_cut(tmp_path: Path)
     lost = items[2]
     assert isinstance(lost, Observation)
     digests = Digests()
-    list(compress_conversation(items, digests, _Script(), _Script(), len, 1))
+    list(compress_conversation(items, digests, _reviewed(_Script()), _reviewed(_Script()), len, 1))
     first = write_part(merged, 1, None, "m1", tmp_path / "first", None, "cut")
     previous = list(conversation_units(first))
     line = record_line(first, previous[1].source.uuid)

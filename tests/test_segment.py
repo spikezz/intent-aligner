@@ -6,6 +6,7 @@ import doctest
 import json
 import re
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ from intent_aligner.segment import (
     locate_end,
     next_segment,
 )
+from intent_aligner.settle import Reviewable, append_tail
 from intent_aligner.units import Source, UserMessage
 
 # Synthetic text: paths, wording and boundaries are unrelated to any real session.
@@ -102,11 +104,21 @@ def _answer(end: str, evidence: str | None = None, *, explicit: bool = True, not
     return json.dumps({"intents": [intent], "segment_end": end}, ensure_ascii=False)
 
 
+def _confirm(prompt: str) -> str:
+    assert "<目前的回答>" in prompt
+    return '{"problems":[],"answer":null}'
+
+
+def _reviewed(ask: Ask) -> Reviewable:
+    return Reviewable(ask=ask, review=_confirm)
+
+
 def segment_message(window: str, message: UserMessage, ask: Ask) -> list[Segment]:
     segments: list[Segment] = []
     while not segments or segments[-1].end < len(message.body):
         start = segments[-1].end if segments else 0
-        segments.append(next_segment("<header/>", window, message, start, ask))
+        base = segment.build_prompt("<header/>", window, message, start, segments)
+        segments.append(next_segment(message, start, _reviewed(ask), partial(append_tail, base)))
     return segments
 
 
@@ -118,6 +130,8 @@ def test_segments_tile_the_body() -> None:
         (0, len(PART_ONE + PART_TWO)),
         (len(PART_ONE + PART_TWO), len(BODY)),
     ], segments
+    earlier = script.prompts[1].split("<已处理各段的意图>\n")[1].split("\n</已处理各段的意图>")[0]
+    assert json.loads(earlier) == [[segments[0].intents[0].model_dump()]]
     assert "<已处理>\n请阅读" in script.prompts[1], "the second call must see the first segment"
 
 
@@ -140,21 +154,21 @@ def test_ambiguous_anchor_switches_to_copy_from_start() -> None:
     segments = segment_message("", _message(body), script)
 
     assert [s.text for s in segments] == ["先改A，然后测试，", "再改B，然后测试，"], segments
-    assert segments[0].attempts == 2, segments[0]
+    assert segments[0].attempts == 4, segments[0]
     assert segment.FROM_START_RULE in script.prompts[1], script.prompts[1]
 
 
 def test_bad_json_is_retried() -> None:
     segments = segment_message("", _message("好的。"), _Script("not json", _answer("好的。")))
 
-    assert segments[0].attempts == 2, segments
+    assert segments[0].attempts == 4, segments
 
 
 def test_a_truncated_reply_is_retried() -> None:
     script = _Script(TruncatedReply("length"), _answer("好的。"))
     segments = segment_message("", _message("好的。"), script)
 
-    assert segments[0].attempts == 2, segments
+    assert segments[0].attempts == 4, segments
     assert TRUNCATED_FEEDBACK in script.prompts[1], script.prompts[1]
 
 
@@ -162,7 +176,7 @@ def test_evidence_outside_the_segment_is_retried() -> None:
     script = _Script(_answer("好的。", evidence="就这样"), _answer("好的。"), _answer("就这样。"))
     segments = segment_message("", _message("好的。就这样。"), script)
 
-    assert segments[0].attempts == 2, segments[0]
+    assert segments[0].attempts == 4, segments[0]
     assert "不是这一段的原文摘录" in script.prompts[1], script.prompts[1]
 
 
@@ -170,7 +184,7 @@ def test_evidence_may_skip_the_middle_with_an_ellipsis() -> None:
     script = _Script(_answer("就这样。", evidence="好的…就这样"))
     segments = segment_message("", _message("好的。就这样。"), script)
 
-    assert segments[0].attempts == 1, segments[0]
+    assert segments[0].attempts == 3, segments[0]
 
 
 def test_an_inferred_intent_without_grounds_is_retried() -> None:
@@ -180,7 +194,7 @@ def test_an_inferred_intent_without_grounds_is_retried() -> None:
     )
     segments = segment_message("", _message("继续"), script)
 
-    assert segments[0].attempts == 2, segments[0]
+    assert segments[0].attempts == 4, segments[0]
     assert segments[0].intents[0].note == "此前 AI 在排查 blocked 任务", segments[0]
     assert "note 必须写推断依据" in script.prompts[1], script.prompts[1]
 
@@ -189,12 +203,12 @@ def _capped(answer: str) -> ThinkingCapped:
     return ThinkingCapped("capped", answer, Path("capped.jsonl"))
 
 
-def test_a_capped_segment_that_places_itself_is_kept_for_review_without_asking_again() -> None:
+def test_a_capped_segment_that_places_itself_is_kept_for_review_and_checked() -> None:
     script = _Script(_capped(_answer("好的。")))
     segments = segment_message("", _message("好的。"), script)
 
     assert (segments[0].text, segments[0].needs_review) == ("好的。", False), segments[0]
-    assert (segments[0].attempts, len(segments[0].capped_reviews)) == (1, 1), segments[0]
+    assert (segments[0].attempts, len(segments[0].capped_reviews)) == (3, 1), segments[0]
     assert segments[0].intents, segments[0]
 
 
@@ -202,8 +216,8 @@ def test_a_capped_segment_that_does_not_parse_is_asked_again_with_its_error() ->
     script = _Script(_capped("不是 JSON"), _answer("好的。"))
     segments = segment_message("", _message("好的。"), script)
 
-    assert "回答不符合要求" in script.prompts[1], script.prompts[1]
-    assert (segments[0].attempts, segments[0].capped_reviews) == (2, []), segments[0]
+    assert "回答没有通过检查" in script.prompts[1], script.prompts[1]
+    assert (segments[0].attempts, segments[0].capped_reviews) == (4, []), segments[0]
 
 
 def test_unlocatable_segment_takes_the_rest_for_review() -> None:
@@ -225,8 +239,8 @@ def _whole_rest(prompt: str) -> str:
 def test_blank_anchor_cannot_stall_even_after_ambiguity(anchor: str) -> None:
     bad = {"intents": [], "segment_end": anchor}
     script = _Script(_answer("a"), json.dumps(bad), _answer("aa"))
-    result = next_segment("", "", _message("aa"), 0, script)
-    assert (result.end, result.attempts) == (2, 3)
+    result = next_segment(_message("aa"), 0, _reviewed(script), lambda tail: tail)
+    assert (result.end, result.attempts) == (2, 5)
     assert "segment_end" in script.prompts[-1]
     with pytest.raises(AnchorError):
         locate_end(anchor + "ab", 0, anchor, from_start=True)
