@@ -189,9 +189,10 @@ html:fullscreen #bench { flex: 1; height: auto !important; resize: none; }
   </details>
   <section class="box" id="gbox">
     <div class="head"><span class="ftitle" id="gtitle"></span><button id="relayout" class="relayout">重新自动排版</button><button id="fullscreen" class="relayout"></button></div>
-    <div class="legend"><span>实线框和实线边：已经写入存储</span> · <span>本单元的改动在提交的那一帧才画出</span> · <span>粗框：这次调用 header 里的候选</span> · <span>虚线大框：一个 topic，框内左边是一条边都没有的节点</span> · <span>“当前单元的意图”框：header 里还没有登记进图谱的内容</span> · <span style="color:#168254">绿色虚线：这次调用的回答</span> · <span style="color:var(--warn)">橙色边：这次调用展开了依据</span> · <span style="color:var(--I)">I 用户的意图</span> · <span style="color:var(--A)">I AI 的意图</span> · <span style="color:var(--S)">I 系统意图（常驻）</span> · <span style="color:var(--G)">G 工具调用的聚合</span> · <span style="color:var(--O)">O 观测</span> · <span style="color:var(--O)">红色点线 validates：聚合的观测检验这个聚合的意图所带的预期</span></div>
+    <div class="legend"><span>实线框和实线边：已经写入存储</span> · <span>已采纳的 S 回答立即显示连接</span> · <span>粗框：这次调用 header 里的候选</span> · <span>虚线大框：一个 topic，框内左边是一条边都没有的节点</span> · <span>“当前单元的意图”框：header 里还没有登记进图谱的内容</span> · <span style="color:#168254">绿色虚线：这次调用的回答</span> · <span style="color:var(--warn)">橙色边：这次调用展开了依据</span> · <span style="color:var(--I)">I 用户的意图</span> · <span style="color:var(--A)">I AI 的意图</span> · <span style="color:var(--S)">R 系统意图（常驻）</span> · <span style="color:var(--G)">G 工具调用的聚合</span> · <span style="color:var(--O)">O 观测</span> · <span style="color:var(--O)">红色点线 validates：聚合的观测检验这个聚合的意图所带的预期</span></div>
     <div id="benchwrap"><div id="bench"></div><canvas id="minimap" hidden></canvas><div id="cammode" hidden>自由镜头 · 按 F 跟随</div></div>
     <p id="gnote"></p>
+    <details><summary>全部常驻规则</summary><ul id="standing"></ul></details>
   </section>
   <section class="box" id="callbox">
     <div class="head"><span class="badge" id="badge"></span><span class="ftitle" id="ftitle"></span><span id="verdict"></span></div>
@@ -237,14 +238,14 @@ const listen = (target,type,handler,options={}) => target.addEventListener(type,
 const STAGES = ["L1", "SEG", "LOOP"];
 const STAGE_NAMES = {L1: "第一层压缩（思考、工具调用和观测）", SEG: "切分发言与规则", LOOP: "逐单元抽取"};
 const STAGE_COLORS = {L1: "var(--l1)", SEG: "var(--seg)", LOOP: "var(--loop)"};
-const ASK_NAMES = {call: "压缩工具调用", result: "压缩思考或观测", round: "概括最旧的工具记录", segment: "切分", topic: "T 归入 topic",
-  signal: "A 信号意图", registry: "B 登记意图", aggregate: "G 归入聚合", tool_intent: "L 底层意图", relation: "C 连边", step_relation: "C 连边（聚合的又一步）",
+const ASK_NAMES = {call: "压缩工具调用", result: "压缩思考或观测", round: "概括最旧的工具记录", segment: "切分", rule_segment: "切分规则", topic: "T 归入 topic",
+  signal: "A 信号意图", registry: "B 登记意图", rule_registry: "B 登记常驻规则", aggregate: "G 归入聚合", tool_intent: "L 底层意图", relation: "C 连边", step_relation: "C 连边（聚合的又一步）", standing: "S 连接常驻规则",
   outcome: "D 观察结果", outcome_summary: "D 观察结果（摘要）", outcome_update: "D 更新聚合的观测",
   ...Object.fromEntries(["SEG", "T", "A", "B", "G", "L", "C", "D"].map(c => [`expand_${c}`, `${c === "SEG" ? "切分" : c} 第一阶段：展开证据`]))};
-const LETTER = {topic: "T", signal: "A", registry: "B", aggregate: "G", tool_intent: "L", relation: "C", step_relation: "C", outcome: "D", outcome_summary: "D", outcome_update: "D", round: "压",
+const LETTER = {topic: "T", signal: "A", registry: "B", rule_registry: "B", aggregate: "G", tool_intent: "L", relation: "C", step_relation: "C", standing: "S", outcome: "D", outcome_summary: "D", outcome_update: "D", round: "压",
   ...Object.fromEntries(["T", "A", "B", "G", "L", "C", "D"].map(c => [`expand_${c}`, c]))};
 const STOPS = [["L1", "第一层压缩"], ["SEG", "切分"], ["T", "T 归 topic"], ["A", "A 信号意图"], ["B", "B 登记意图"],
-  ["G", "G 归聚合"], ["L", "L 底层意图"], ["C", "C 连边"], ["D", "D 观察结果"]];
+  ["G", "G 归聚合"], ["L", "L 底层意图"], ["C", "C 连边"], ["S", "S 连接常驻规则"], ["D", "D 观察结果"]];
 const STOP_NAMES = Object.fromEntries(STOPS);
 const VERDICT_NAMES = {accepted: "已接受", rejected: "被驳回", failed: "失败", running: "正在运行", interrupted: "已中断", unavailable: "回答记录缺失"};
 const calls = PAGE.calls, jobs = PAGE.jobs;
@@ -265,8 +266,7 @@ function time(iso) { return iso ? new Date(iso).toLocaleTimeString("zh-CN", {hou
 function limitOf(c) { if (c.ask.startsWith("expand_")) return PAGE.attempts.expand; if (c.ask === "round") return PAGE.attempts.L1; return c.ask === "topic" ? PAGE.attempts.topic : PAGE.attempts[c.stage]; }
 function unitOf(id) { return id.startsWith("unit:") ? +id.split(":")[1] : -1; }
 function reviewOf(job) {
-  if (job?.record?.assignment?.review_reason) return job.record.assignment.review_reason;
-  return job?.record?.needs_review ? "切分没有定位到段落结尾，剩下的文本成为一段，意图为空。" : null;
+  return job?.record?.assignment?.review_reason ?? job?.record?.review_reason ?? null;
 }
 /* A unit built from a capped answer finished and is marked needs_review too, but it has no
    review_reason; it is kept apart from failed units, which stopped without intents. */
@@ -846,6 +846,7 @@ function drawHead(f, job) {
     $("fmeta").textContent = "这个单元没有调用模型，记录直接由代码写出。";
     $("freason").innerHTML = `<div class="reason skip">${esc(a?.review_reason ? "代码把它标成 needs_review：" + a.review_reason
       : a?.placeholder ? (a.unit.kind === "system_segment" ? "整节规则没有意图，已保留占位记录。" : "整次发言没有意图，已保留占位记录。")
+      : a?.unit.kind === "system_segment" ? "这一段写入常驻规则库。"
       : a?.topic ? `它的 topic ${a.topic} 由代码直接确定，没有需要模型判断的内容。` : "它不属于任何 topic，代码直接写下空记录。")}</div>`;
   }
   $("freason").insertAdjacentHTML("afterbegin", reviewBanner(job, current));
@@ -858,7 +859,7 @@ function unitHtml(c, job) {
   if (!job) return "";
   if (job.stage === "LOOP") {
     const topic = job.record?.assignment?.topic;
-    return `<div class="kv">当前单元 ${esc(job.id)} · topic ${topic ? esc(topic + "：" + (PAGE.topics[topic] ?? "")) : "无"}</div><pre>${esc(job.text)}</pre>`;
+    return `<div class="kv">当前单元 ${esc(job.id)} · ${job.record?.assignment?.unit.kind === "system_segment" ? "常驻规则" : "topic " + (topic ? esc(topic + "：" + (PAGE.topics[topic] ?? "")) : "无")}</div><pre>${esc(job.text)}</pre>`;
   }
   if (job.stage === "SEG" && job.record?.end != null) {
     const [a, b] = [job.record.start, job.record.end];
@@ -980,16 +981,16 @@ function animate(isCall) {
 
 /* ---------- the topic graph each unit builds on ---------- */
 const keyOf = e => JSON.stringify([e.from, e.to, e.relation]);
-function graphAfter(units, topic) {
-  const s = {nodes: {}, edges: []};
+function graphsAfter(units) {
+  const graphs = {standing: {nodes: {...PAGE.standing.nodes}, edges: [...PAGE.standing.edges]}};
   for (const g of PAGE.graphs.slice(0, units)) {
-    if (!g || (g.topic ?? "未归属") !== topic) continue;
+    const s = graphs[g.topic ?? "未归属"] ??= {nodes: {}, edges: []};
     for (const id of g.removed) delete s.nodes[id];
     Object.assign(s.nodes, g.nodes);
     const gone = new Set(g.removed_edges.map(keyOf));
     s.edges = s.edges.filter(e => !gone.has(keyOf(e))).concat(g.edges);
   }
-  return s;
+  return graphs;
 }
 function lastTopic(units) {
   for (let k = Math.min(units, PAGE.graphs.length) - 1; k >= 0; k--) if (PAGE.graphs[k]?.topic) return PAGE.graphs[k].topic;
@@ -1121,8 +1122,11 @@ function layoutBox(kids, topic) {
   orphans.forEach((n, i) => n.position({x: left + Math.floor(i / rows) * (cellW + ORPHAN_COL_GAP) + cellW / 2, y: box.y1 + (i % rows) * rowH + rowH / 2}));
   return null;
 }
+function dragKey(n) {
+  const box = n.data("parent");
+  return box?.startsWith("topic:") ? box.slice(6) : shownTopic;
+}
 function layoutGraph() {
-  const own = dragged[shownTopic] ?? {};
   /* Removing data does not make Cytoscape restyle, so an edge that bowed under the last focus would keep its curve. */
   cy.edges().removeData("bow").updateStyle();
   let centre = null, top = 0, right = 0, callBottom = null;
@@ -1145,7 +1149,10 @@ function layoutGraph() {
   const stackH = callBoxes.reduce((h, kids) => h + kids.boundingBox().h + BOX_GAP, -BOX_GAP);
   let y = callBottom === null ? 0 : callBottom - stackH;
   for (const kids of callBoxes) y += place(kids, right + BOX_GAP, y).h + BOX_GAP;
-  cy.nodes().forEach(n => { if (own[n.id()]) n.position(own[n.id()]); });
+  cy.nodes().forEach(n => {
+    const at = dragged[dragKey(n)];
+    if (at?.[n.id()]) n.position(at[n.id()]);
+  });
   /* A fixed floor on the zoom leaves a large topic too big to see whole, so the floor follows the graph: zooming out
      goes on to half the zoom that fits it, or MIN_ZOOM for a graph small enough to fit there. */
   const all = cy.elements().boundingBox(), fit = Math.min(cy.width() / all.w, cy.height() / all.h);
@@ -1182,7 +1189,7 @@ function ensureGraph() {
   cy.on("dragfree", "node", e => {
     const n = e.target; if (n.isParent()) return;
     record();
-    (dragged[shownTopic] ??= {})[n.id()] = {...n.position()}; saveDragged();
+    (dragged[dragKey(n)] ??= {})[n.id()] = {...n.position()}; saveDragged();
   });
   cy.on("tap", "node, edge", e => {
     const el = e.target;
@@ -1213,7 +1220,7 @@ function ensureGraph() {
     if (onArrow(e) || !n.data("parent")?.startsWith("topic:")) return;
     if (!n.connectedEdges().length) { focusOn(n); return; }
     record();
-    focus[n.data("parent").slice(6)] = n.id(); delete dragged[shownTopic]; saveFocus(); saveDragged();
+    focus[dragKey(n)] = n.id(); delete dragged[dragKey(n)]; saveFocus(); saveDragged();
     layoutGraph();
     focusOn(n); lookAt(n);
   });
@@ -1232,7 +1239,10 @@ function ensureGraph() {
     fullscreenLabel(); syncFullscreenBoxes(); cameraKey = ""; followCamera(); });
   $("relayout").onclick = () => {
     record();
-    delete dragged[shownTopic]; cy.nodes(":parent").forEach(p => { if (p.id().startsWith("topic:")) delete focus[p.id().slice(6)]; });
+    delete dragged[shownTopic];
+    for (const p of cy.nodes(":parent")) if (p.id().startsWith("topic:")) {
+      delete dragged[p.id().slice(6)]; delete focus[p.id().slice(6)];
+    }
     saveDragged(); saveFocus(); layoutGraph();
     if (!freeCamera && cy.elements(".focus").length) { cameraKey = ""; followCamera(); } else cy.fit(undefined, 24);
   };
@@ -1289,8 +1299,31 @@ listen(document,"click", e => {
   $("gbox").scrollIntoView({block: "nearest", behavior: "smooth"});
 });
 
-/* The graph a frame shows: the record topic's graph rebuilt from assignments.jsonl, the rest of this call's
-   header (other topics, the unit's intents not yet in the graph), and the reply. */
+/* The map follows committed units. S can connect a rule before the last batch commits. */
+function acceptedLinks(call, index, change) {
+  if (call?.ask !== "standing") return [];
+  const saved = change && new Set(change.edges.map(keyOf));
+  const links = new Map();
+  for (const i of callsOf[call.subject]) {
+    if (i > index) break;
+    const c = calls[i];
+    /* A restarted unit runs C again before asking S for its first batch. */
+    if (c.ask !== "standing") {
+      if (!saved) links.clear();
+      continue;
+    }
+    if (c.verdict !== "accepted") continue;
+    let reply;
+    try { reply = JSON.parse(c.reply); } catch { continue; }
+    if (!Array.isArray(reply?.links)) continue;
+    for (const link of reply.links) {
+      const edge = {...link, relation: "serves", quote: link.evidence};
+      const key = keyOf(edge);
+      if (!saved || saved.has(key)) links.set(key, edge);
+    }
+  }
+  return [...links.values()];
+}
 function promptLines(prompt, tag) {
   return (prompt?.match(new RegExp(`<${tag}>\\n([\\s\\S]*?)</${tag}>`))?.[1] ?? "").split("\n").filter(Boolean);
 }
@@ -1299,10 +1332,18 @@ function frameGraph(record, header, reply, call, job) {
   const refused = verdict !== "accepted";
   const elements = [], present = new Set(), groups = new Set();
   const titles = new Map((header?.topics ?? []).map(t => [t.id, t.title]));
-  const candidates = new Set(header?.candidates ?? []);
-  const sent = new Map(), graphs = {...header?.graphs, ...header?.other_graphs};
-  if (header?.graph) graphs[header.current_topic] = header.graph;
-  for (const g of Object.values(graphs)) for (const e of g.edges ?? []) sent.set(keyOf(e), e);
+  const candidates = new Set(header?.candidates ?? Object.keys(header?.standing?.nodes ?? {}));
+  const sent = new Map(), supplied = {...header?.graphs, ...header?.other_graphs};
+  if (header?.graph) supplied[header.current_topic] = header.graph;
+  for (const g of Object.values(supplied)) for (const e of g.edges ?? []) sent.set(keyOf(e), e);
+  const {standing, ...graphs} = record.graphs;
+  /* During a live call the header can already name a graph missing from the checkpoint. */
+  for (const [topic, g] of Object.entries(supplied)) graphs[topic] ??= g;
+  const links = Object.values(graphs).flatMap(g => g.edges).concat(record.links);
+  const reached = connectedRules(standing, links);
+  const hidden = showStanding(standing, reached);
+  graphs.standing = {nodes: Object.fromEntries(Object.entries(standing.nodes).filter(([id]) => reached.has(id))),
+    edges: standing.edges.filter(e => reached.has(e.from))};
   function group(id, label) {
     if (groups.has(id)) return;
     elements.push({group: "nodes", data: {id, label, full: label}}); groups.add(id);
@@ -1335,7 +1376,7 @@ function frameGraph(record, header, reply, call, job) {
       classes: [classes, round !== undefined && !classes.includes("answer") ? "expanded" : "",
         classes.includes("answer") || record.freshEdges.has(keyOf(e)) ? "focus" : ""].join(" ")});
   }
-  function graphNodes(topic, nodes, edges, extra) {
+  function graphNodes(topic, nodes, edges) {
     const done = new Set(edges.filter(e => e.relation === "satisfies").map(e => e.to));
     const isDone = (id, n) => n.actor !== "system" && (n.status ? n.status === "已完成" : n.done_when_said || done.has(id));
     const status = (id, n) => n.actor === "system" ? " · 常驻" :
@@ -1344,10 +1385,10 @@ function frameGraph(record, header, reply, call, job) {
     /* An empty compound node collapses to a small box that the layout lays over its neighbours. A topic a call has
        just opened has no nodes until its unit commits, and the topic answer already names it. */
     if (!Object.keys(nodes).length) return;
-    group("topic:" + topic, `${topic} ${PAGE.topics[topic] ?? titles.get(topic) ?? ""}`);
+    group("topic:" + topic, topic === "standing" ? "常驻规则" : `${topic} ${PAGE.topics[topic] ?? titles.get(topic) ?? ""}`);
     for (const [id, n] of Object.entries(nodes))
       node(id, nameOf(id, n), n.label, nodeDetails(n), "topic:" + topic,
-        [extra(id), candidates.has(id) ? "hot" : "", isDone(id, n) ? "done" : ""].join(" "), cssVar("--" + kindOf(n)), kindOf(n));
+        [candidates.has(id) ? "hot" : "", isDone(id, n) ? "done" : ""].join(" "), cssVar("--" + kindOf(n)), kindOf(n));
   }
   /* An aggregate's observation names its aggregate in a field, not through an edge; the page draws that tie
      as the observation validating the expectation the aggregate's intent carries. */
@@ -1356,8 +1397,7 @@ function frameGraph(record, header, reply, call, job) {
       elements.push({group: "edges", data: {id: "owner:" + id, source: id, target: n.aggregate, label: "validates", evidence: ""}, classes: "owner"});
   }
 
-  if (record.topic) graphNodes(record.topic, record.nodes, record.edges, () => "");
-  for (const [topic, g] of Object.entries(graphs)) if (topic !== record.topic) graphNodes(topic, g.nodes ?? {}, g.edges ?? [], () => "");
+  for (const [topic, g] of Object.entries(graphs)) graphNodes(topic, g.nodes, g.edges);
   for (const [i, n] of (header?.unit_intents ?? []).entries()) if (!present.has(n.id)) {
     group("group:unit", "当前单元的意图（还没有登记进图谱）");
     node(n.id ?? "unit-intent:" + i, n.id ?? `意图 ${i + 1}`, n.text, JSON.stringify(n, null, 2), "group:unit", "pending", cssVar("--signal"));
@@ -1365,15 +1405,16 @@ function frameGraph(record, header, reply, call, job) {
   /* Calls B, G and L take the intents they answer, in order, from the prompt's <本单元的意图> instead of the header,
      and call L may answer one of the tool intents listed in <已有的底层意图>. */
   const asked = promptLines(prompt, "本单元的意图").map(line => line.match(/^(\d+)\. (.*?)(?:（依据：(.*)）)?$/)).filter(Boolean);
-  /* B and L answering NEW register the intent itself, so the answer is marked on the intent's own box. */
-  const registered = k => {
+  /* Rule B may still find a match in the next batch. */
+  const answeredNew = k => {
     const n = reply && !Array.isArray(reply.need) && ask !== "aggregate" ? reply.answers?.[k - 1] : null;
     return n && (n.match ?? n.aggregate) === "NEW";
   };
   for (const [, k, text, source] of asked) {
     group("group:asked", "本单元的意图（这次调用按顺序逐条回答）");
-    node("asked:" + k, `意图 ${k}` + (registered(+k) ? (ask === "tool_intent" ? " → 新的底层意图" : " → 新的意图") : ""), text,
-      source ? `${text}\n依据：${source}` : text, "group:asked", registered(+k) ? "answer" : "", cssVar("--signal"));
+    const action = ask === "tool_intent" ? "新的底层意图" : job.actor === "system" ? "本批无匹配" : "新的意图";
+    node("asked:" + k, `意图 ${k}` + (answeredNew(+k) ? " → " + action : ""), text,
+      source ? `${text}\n依据：${source}` : text, "group:asked", answeredNew(+k) ? "answer" : "", cssVar("--signal"));
   }
   for (const [, id, text] of promptLines(prompt, "已有的底层意图").map(line => line.match(/^([A-Z]\d+)：(.*)$/)).filter(Boolean)) {
     group("group:known", "已有的底层意图（意图可以和其中一个相同）");
@@ -1382,12 +1423,11 @@ function frameGraph(record, header, reply, call, job) {
   const requested = new Set(Array.isArray(reply?.need) ? reply.need : []);
   /* A first-stage reply asks for the evidence behind edges already drawn, so the edge itself is marked, not doubled. */
   const asking = (e, evidence) => requested.has(evidence) ? edge(e, "answer", `${e.relation}\n请求看依据原文 ${evidence}`) : edge(e);
-  for (const e of record.edges) asking(e, sent.get(keyOf(e))?.evidence);
-  owners(record.nodes);
-  for (const [topic, g] of Object.entries(graphs)) if (topic !== record.topic) {
-    for (const e of g.edges ?? []) asking(e, e.evidence);
-    owners(g.nodes ?? {});
+  for (const g of Object.values(graphs)) {
+    for (const e of g.edges) asking(e, sent.get(keyOf(e))?.evidence);
+    owners(g.nodes);
   }
+  for (const e of record.links) edge(e, "answer");
 
   let answers = 0;
   function answerNode(name, text, obj) {
@@ -1396,7 +1436,7 @@ function frameGraph(record, header, reply, call, job) {
     node(id, name, text, JSON.stringify(obj, null, 2), "group:answer", "answer", "#168254");
     return id;
   }
-  if (reply && header && !Array.isArray(reply.need)) {
+  if (reply && (header || ask === "rule_segment") && !Array.isArray(reply.need)) {
     if (ask === "topic") answerNode("归入的 topic", reply.topic === "NEW" ? `新建 topic：${reply.title}`
       : `归入已有的 ${reply.topic}：${PAGE.topics[reply.topic] ?? titles.get(reply.topic) ?? ""}`, reply);
     const said = n => job.actor === "system" ? "（系统常驻规则）" : n.done_when_said === true ? "（说完时已经做成）" : n.done_when_said === false ? "（说完时还没做成，要等之后有人去做）" : "";
@@ -1406,17 +1446,21 @@ function frameGraph(record, header, reply, call, job) {
        under). Each answer is an edge from its intent; intents given the same new aggregate title share one new box. */
     const created = new Map();
     for (const [i, n] of (reply.answers ?? []).entries()) {
-      if (registered(i + 1) && present.has(`asked:${i + 1}`)) continue;
+      if (answeredNew(i + 1) && present.has(`asked:${i + 1}`)) continue;
       const target = n.match ?? n.aggregate, from = present.has(`asked:${i + 1}`) ? `asked:${i + 1}` : answerNode(`第 ${i + 1} 项`, "", n);
+      const relation = target === "NEW" ? "新建" : ask === "aggregate" ? "归入" : n.complete === false ? "细化" : "相同";
       let to = target;
       if (target === "NEW") {
         const key = n.title || "#" + i;
         if (!created.has(key)) created.set(key, answerNode(ask === "aggregate" ? "新建聚合" : "新建", n.title || "", n));
         to = created.get(key);
-      } else if (!present.has(target)) to = answerNode("回答", `${ask === "aggregate" ? "归入" : "和"} ${target}${ask === "aggregate" ? "" : " 相同"}`, n);
-      edge({from, to, relation: target === "NEW" ? "新建" : ask === "aggregate" ? "归入" : "相同"}, "answer");
+      } else if (!present.has(target)) to = answerNode("回答", target, n);
+      edge({from, to, relation}, "answer");
     }
     for (const e of reply.edges ?? []) edge(e, "answer");
+    if (refused && Array.isArray(reply.links)) for (const e of reply.links) {
+      if (e?.from && e?.to) edge({...e, relation: "serves"}, "answer refused");
+    }
     if (reply.summary || reply.outcomes?.length || reply.cleared?.length) {
       /* On the frame that commits the unit its observation is drawn already, so call D's answer starts at that node. */
       const assignment = job.record.assignment;
@@ -1427,8 +1471,8 @@ function frameGraph(record, header, reply, call, job) {
       for (const target of reply.cleared ?? []) edge({from: id, to: target, relation: "撤销"}, "answer");
     }
   }
-  if (refused) for (const x of elements) if (/\banswer\b/.test(x.classes ?? "")) x.classes += " refused";
-  return {elements, answered: elements.some(x => x.classes?.includes("answer"))};
+  if (refused && ask !== "standing") for (const x of elements) if (/\banswer\b/.test(x.classes ?? "")) x.classes += " refused";
+  return {elements, hidden, answered: elements.some(x => x.classes?.includes("answer"))};
 }
 
 function drawBench(f, job) {
@@ -1442,31 +1486,23 @@ function drawBench(f, job) {
     try { reply = JSON.parse(c.reply); } catch { /* Non-JSON replies have no graph output. */ }
   }
   const k = job?.stage === "LOOP" ? unitOf(job.id) : -1, g = k >= 0 ? PAGE.graphs[k] : null, unitsDone = c ? c.committed_before : k;
-  /* The unit's record is drawn only on the frame that commits it: before that its topic and ids are what the calls on
-     screen are still deciding. Until then a frame shows the topic the header names, else the one the last committed
-     unit went to. */
+  /* Before commit, a new unit can still change its topic and its ids. */
   const committed = !c || callsOf[c.subject].at(-1) === f.i;
   const committedTopic = committed && g ? g.topic ?? "未归属" : null;
   const own = committedTopic ?? header?.current_topic;
   const topic = own ?? lastTopic(unitsDone);
-  const base = topic ? graphAfter(unitsDone, topic) : {nodes: {}, edges: []};
   const changes = committedTopic && (Object.keys(g.nodes).length || g.edges.length || g.removed.length || g.removed_edges.length) ? g : null;
-  const nodes = {...base.nodes}, fresh = new Set(), freshEdges = new Set((changes?.edges ?? []).map(keyOf));
-  let edges = base.edges;
-  if (changes) {
-    for (const id of changes.removed) delete nodes[id];
-    for (const [id, n] of Object.entries(changes.nodes)) { nodes[id] = n; fresh.add(id); }
-    const gone = new Set(changes.removed_edges.map(keyOf));
-    edges = edges.filter(e => !gone.has(keyOf(e))).concat(changes.edges);
-  }
-  const {elements, answered} = frameGraph({topic, nodes, edges, fresh, freshEdges}, header, reply, c, job);
-  const expanded = expandedEdges(header).length;
+  const graphs = graphsAfter(committedTopic ? k + 1 : Math.max(0, unitsDone));
+  const fresh = new Set(Object.keys(changes?.nodes ?? {})), freshEdges = new Set((changes?.edges ?? []).map(keyOf));
+  const {elements, hidden, answered} = frameGraph({graphs, fresh, freshEdges, links: acceptedLinks(c, f.i, g)}, header, reply, c, job);
+  const expanded = elements.filter(e => e.classes?.includes("expanded")).length;
   const state = changes ? "本单元的改动已提交"
+    : c?.ask === "standing" ? "已显示本单元采纳的规则连接"
     : k >= 0 && !g ? "这个单元还没有落盘，显示它开始前的图谱"
     : k >= 0 && !committed ? "本单元的改动在提交的那一帧画出，现在显示它开始前的图谱"
-    : own ? "本单元不改动图谱" : topic ? `${topic} 到这一帧为止的图谱` : "还没有 topic";
-  $("gtitle").textContent = `图谱（${Object.keys(nodes).length} 个节点，${edges.length} 条边，${state}` +
-    `${expanded ? `，橙色的 ${expanded} 条边是这次调用展开了依据的` : ""}${!answered ? "" : c.verdict === "accepted" ? "，绿色虚线是这次调用的回答" : `，红色虚线是这次调用${VERDICT_NAMES[c.verdict]}的回答`}）`;
+    : own ? "本单元不改动图谱" : "到这一帧为止的图谱";
+  $("gtitle").textContent = `图谱${graphCounts(elements, hidden)} · ${state}` +
+    `${expanded ? `，橙色的 ${expanded} 条边是这次调用展开了依据的` : ""}${!answered ? "" : c.verdict === "accepted" ? "，绿色虚线是这次调用的回答" : `，红色虚线是这次调用${VERDICT_NAMES[c.verdict]}的回答`}`;
   /* A node opening or closing changes its height, which needs a new layout, so the open state is part of the shape. */
   const shape = JSON.stringify(elements.map(x => x.data.id + "@" + (x.data.parent ?? "") + (/\bopen\b/.test(x.classes ?? "") ? "@open" : "")).sort());
   if (shape === shownGraph && topic === shownTopic) {
@@ -1670,7 +1706,8 @@ function drawMinimap() {
   }
   g.globalAlpha = 1; g.font = "bold 9px system-ui, sans-serif"; g.textAlign = "center"; g.textBaseline = "middle";
   if (cameraStops.length > 1) cameraStops.forEach((ids, i) => {
-    const b = elementsOf(ids).boundingBox(), x = ox + (b.x1 + b.w / 2) * scale, y = oy + (b.y1 + b.h / 2) * scale;
+    const stop = elementsOf(ids); if (!stop.length) return;
+    const b = stop.boundingBox(), x = ox + (b.x1 + b.w / 2) * scale, y = oy + (b.y1 + b.h / 2) * scale;
     g.beginPath(); g.arc(x, y, 6, 0, 2 * Math.PI);
     g.fillStyle = i === currentStop ? ink : cssVar("--panel"); g.fill(); g.strokeStyle = ink; g.lineWidth = 1.2; g.stroke();
     g.fillStyle = i === currentStop ? cssVar("--panel") : ink; g.fillText(String(i + 1), x, y + 0.5);
@@ -1742,8 +1779,8 @@ function graphSize(v) {
 /* A superseded call is left out: its question was asked again and answered, and only that answer's size counts. */
 const tokRows = calls.flatMap((c, i) => {
   if (c.tokens === null || c.superseded) return [];
-  const h = headerOf(c), graph = h !== null && ("graph" in h || "graphs" in h), t = c.tokens;
-  return [{c, i, graph, size: graph ? graphSize([h.graph, h.graphs, h.other_graphs]) : 0, ...t, context: t.prompt + t.thinking + t.answer}];
+  const h = headerOf(c), graph = h !== null && ("graph" in h || "graphs" in h || "standing" in h), t = c.tokens;
+  return [{c, i, graph, size: graph ? graphSize([h.graph, h.graphs, h.other_graphs, h.standing]) : 0, ...t, context: t.prompt + t.thinking + t.answer}];
 });
 /* A run whose calls were sent under different caps draws only the highest; each call is still judged against its own. */
 const sentBudgets = tokRows.map(r => r.c.thinking_budget).filter(b => b !== null);

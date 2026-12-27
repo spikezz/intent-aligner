@@ -56,7 +56,9 @@ header h1 { font-size: 17px; margin: 0 0 4px; }
 </div>
 <div class="wrap">
   <section class="box"><div id="ftitle"></div><div id="fnote"></div></section>
-  <section class="box"><div id="bench"></div><div id="gnote"></div></section>
+  <section class="box"><strong id="gtitle"></strong><div id="bench"></div><div id="gnote"></div>
+    <details><summary>全部常驻规则</summary><ul id="standing"></ul></details>
+  </section>
   <section class="box" id="seam" hidden></section>
 </div>
 <script>/*GRAPH_LIBRARIES*/</script>
@@ -68,7 +70,7 @@ const cssVar = name => getComputedStyle(document.documentElement).getPropertyVal
 const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const BLOCKS = [["earlier", "已经拼好的地图"], ["later", "要接进来的块"]];
 const LINES = 4, LINE_PX = 15, PAD = 8, BLOCK_GAP = 220, TOPIC_GAP = 120, FADE_MS = 700, PLAY_MS = 2000;
-const GRAPH_HELP = "点一个节点或一条边，在这里看它的全文。双击一个有边的节点，它所在的 topic 会以它为中心重新排版；“重新排版”按钮恢复按出现顺序分列的默认排版。Ctrl+Z 撤销上一次拖动或重排，Ctrl+Shift+Z 重做。";
+const GRAPH_HELP = "点一个节点或一条边，在这里看它的全文。双击一个有边的节点，它所在的框会以它为中心重新排版；“重新排版”按钮恢复按出现顺序分列的默认排版。Ctrl+Z 撤销上一次拖动或重排，Ctrl+Shift+Z 重做。";
 
 $("blocks").innerHTML = BLOCKS.map(([key, name]) => {
   const b = PAGE[key];
@@ -88,25 +90,59 @@ function clip(text) {
   if (lines.length > LINES) { lines.length = LINES; lines[LINES - 1] = lines[LINES - 1].slice(0, -1) + "…"; }
   return lines;
 }
-function blockElements(key, name) {
-  const block = PAGE[key], at = id => `${key}:${id}`, elements = [];
-  elements.push({group: "nodes", data: {id: key, label: `${name} · 第 ${block.first_item}–${block.last_item} 项`}, classes: "block " + key});
-  for (const [topic, g] of Object.entries(block.topics)) {
-    const box = at("topic:" + topic);
-    elements.push({group: "nodes", data: {id: box, parent: key, label: `${topic} ${g.title}`, full: `${name}的 ${topic}：${g.title}`}, classes: "topic " + key});
-    for (const [id, n] of Object.entries(g.nodes)) {
-      const kind = kindOf(n), title = nodeKindName(n), lines = clip(n.label ?? "");
-      const other = key === "earlier" ? PAGE.later : PAGE.earlier;
-      const candidates = n.type === "intent" ? other.intent_candidates[n.actor] : null;
-      const matches = candidates ? "\n另一块的同角色候选 " + (candidates.join("、") || "无") : "";
-      elements.push({group: "nodes", data: {id: at(id), parent: box, kind, color: cssVar("--" + kind),
-        label: `${id} · ${title}\n${lines.join("\n")}`, h: 2 * PAD + LINE_PX * (lines.length + 1),
-        full: `${name}的 ${id}（${title}）\n${nodeDetails(n)}` + matches}, classes: "leaf " + key});
+function leaf(id, parent, title, n, full, key) {
+  const kind = kindOf(n), lines = clip(n.label ?? "");
+  return {group: "nodes", data: {id, parent, kind, color: cssVar("--" + kind),
+    label: `${title} · ${nodeKindName(n)}\n${lines.join("\n")}`, h: 2 * PAD + LINE_PX * (lines.length + 1), full}, classes: "leaf " + key};
+}
+function link(e, source, target, key) {
+  const via = e.via_text?.length ? `\n经由聚合里的这一步：${e.via_text.join("、")}` : "";
+  return {group: "edges", data: {id: `${source}->${target}:${e.relation}`, source, target, label: e.relation,
+    full: `${e.from} ${e.relation} ${e.to}${via}\n依据原文：${e.quote ?? ""}`}, classes: key};
+}
+function joinedElements() {
+  const elements = [], standing = {nodes: {}, edges: []}, links = [], ruleEdges = new Map();
+  for (const [key, name] of BLOCKS) {
+    const block = PAGE[key], at = id => `${key}:${id}`, rules = {};
+    for (const [id, n] of Object.entries(block.standing.nodes)) {
+      /* Across sessions an id can be reused for a different rule. */
+      const shared = !standing.nodes[id] || standing.nodes[id].label === n.label;
+      const rule = rules[id] = shared ? id : at(id);
+      if (!shared) standing.nodes[id].id = `${id}（左）`;
+      standing.nodes[rule] ??= {...n, id: shared ? id : `${id}（右）`};
     }
-    for (const e of g.edges)
-      elements.push({group: "edges", data: {id: at(`${e.from}->${e.to}:${e.relation}`), source: at(e.from), target: at(e.to), label: e.relation,
-        full: `${name}的 ${e.from} ${e.relation} ${e.to}\n依据原文：${e.quote ?? ""}`}, classes: key});
+    for (const e of block.standing.edges) {
+      const item = link(e, rules[e.from], rules[e.to], "standing");
+      ruleEdges.set(item.data.id, item);
+      standing.edges.push({from: rules[e.from], to: rules[e.to]});
+    }
+    if (!Object.keys(block.topics).length) continue;
+    elements.push({group: "nodes", data: {id: key, label: `${name} · 第 ${block.first_item}–${block.last_item} 项`}, classes: "block " + key});
+    for (const [topic, g] of Object.entries(block.topics)) {
+      const box = at("topic:" + topic);
+      elements.push({group: "nodes", data: {id: box, parent: key, label: `${topic} ${g.title}`, full: `${name}的 ${topic}：${g.title}`}, classes: "topic " + key});
+      for (const [id, n] of Object.entries(g.nodes)) {
+        if (rules[id]) continue;
+        const other = key === "earlier" ? PAGE.later : PAGE.earlier;
+        const candidates = n.type === "intent" ? other.intent_candidates[n.actor] : null;
+        const matches = candidates ? "\n另一块的同角色候选 " + (candidates.join("、") || "无") : "";
+        elements.push(leaf(at(id), box, id, n, `${name}的 ${id}（${nodeKindName(n)}）\n${nodeDetails(n)}` + matches, key));
+      }
+      for (const e of g.edges) if (!rules[e.from]) {
+        const to = rules[e.to] ?? at(e.to);
+        links.push({from: at(e.from), to});
+        elements.push(link(e, at(e.from), to, key));
+      }
+    }
   }
+  const reached = connectedRules(standing, links);
+  if (reached.size) {
+    elements.push({group: "nodes", data: {id: "standing", label: "常驻规则"}, classes: "topic"});
+    for (const [id, n] of Object.entries(standing.nodes)) if (reached.has(id))
+      elements.push(leaf(id, "standing", n.id, n, [n.id, n.label, n.name, n.heading].join("\n"), "standing"));
+    for (const item of ruleEdges.values()) if (reached.has(item.data.source)) elements.push(item);
+  }
+  $("gtitle").textContent = "图谱" + graphCounts(elements, showStanding(standing, reached));
   return elements;
 }
 
@@ -178,12 +214,18 @@ function layoutBlock(key, left) {
     kids.shift({x: left - b.x1, y: top - b.y1});
     top += b.h + TOPIC_GAP;
   }
-  return cy.getElementById(key).boundingBox().x2;
+  return cy.getElementById(key).length ? cy.getElementById(key).boundingBox().x2 : left - BLOCK_GAP;
 }
 function layoutBlocks() {
   /* Removing data does not make Cytoscape restyle, so an edge that bowed under the last focus would keep its curve. */
   cy.edges().removeData("bow").updateStyle();
-  layoutBlock("later", layoutBlock("earlier", 0) + BLOCK_GAP);
+  const right = layoutBlock("later", layoutBlock("earlier", 0) + BLOCK_GAP);
+  const kids = cy.getElementById("standing").children();
+  if (kids.length) {
+    if (!focus.standing || !fanLayout(cy, kids, focus.standing)) orderLayout(cy, kids);
+    const b = kids.boundingBox();
+    kids.shift({x: (right - b.w) / 2 - b.x1, y: -TOPIC_GAP - b.y2});
+  }
 }
 
 let current = 0, timer = null;
@@ -194,12 +236,14 @@ function draw() {
   $("counter").textContent = `${current + 1} / ${PAGE.frames.length}`;
   $("slider").value = current + 1;
   history.replaceState(null, "", `#frame=${current + 1}`);
-  cy.elements().remove();
-  cy.add(blockElements("earlier", "已经拼好的地图"));
+  /* Both frames use the same graph. Rebuilding it would lose the viewer's drag positions. */
+  if (!cy.elements().length) {
+    cy.add(joinedElements());
+    layoutBlocks();
+    if (cy.elements().length) cy.fit(undefined, 30);
+  }
   /* Frame 1 adds the later block: it fades in beside the earlier graph, which is already on screen. */
-  const added = cy.add(blockElements("later", "要接进来的块"));
-  layoutBlocks();
-  cy.fit(undefined, 30);
+  const added = cy.elements(".later");
   drawSeam(frame.seam);
   if (reduced || current !== 0) return;
   added.style("opacity", 0);

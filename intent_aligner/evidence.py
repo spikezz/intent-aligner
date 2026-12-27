@@ -7,7 +7,7 @@ from typing import Annotated, Literal, NamedTuple
 
 from pydantic import AfterValidator, Field, StrictInt
 
-Basis = Literal["r", "d", "c"]
+Basis = Literal["r", "d", "c", "s"]
 Index = Annotated[StrictInt, Field(ge=0)]
 
 
@@ -15,7 +15,8 @@ class Address(NamedTuple):
     """Characters [begin, end) of one representation of timeline item `item`.
 
     `source` is r for the item's raw text, d for its level-1 digest, c for the window
-    compression that begins at it.
+    compression that begins at it. For s, `item` indexes standing spans and the
+    range is local to the span's text.
     """
 
     item: Index

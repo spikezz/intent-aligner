@@ -144,12 +144,15 @@ def test_cut_rewinds_across_every_overlapping_call_round() -> None:
     assert [_cut_index(items, index) for index in (6, 7, 8)] == [1, 1, 1]
 
 
-def test_cut_cannot_leave_an_empty_part(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("rule", [True, False])
+def test_cut_requires_a_topic_graph_and_a_nonempty_part(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rule: bool
+) -> None:
     from intent_aligner.intent import Intent
     from intent_aligner.window import CallDigest, ResultDigest, WindowError
     from tests.test_claude_capture import _call, _result
     from tests.test_extract import _offline_part
-    from tests.test_units import _attachment, _write
+    from tests.test_units import _attachment, _claude_user, _write
 
     _write(
         tmp_path,
@@ -159,7 +162,9 @@ def test_cut_cannot_leave_an_empty_part(tmp_path: Path, monkeypatch: pytest.Monk
             "instructions",
             "huge",
             files=[{"path": "Demo.md", "content": "# " + "x" * 30000 + "\nStop."}],
-        ),
+        )
+        if rule
+        else _claude_user("huge", "x" * 30000),
         _result("done"),
         name="claude-demo.jsonl",
     )
@@ -172,8 +177,12 @@ def test_cut_cannot_leave_an_empty_part(tmp_path: Path, monkeypatch: pytest.Monk
     (tmp_path / "digests.jsonl").write_text(
         call.model_dump_json() + "\n" + result.model_dump_json() + "\n"
     )
-    with pytest.raises(WindowError, match="1-round window"):
+    if rule:
         _offline_part(monkeypatch, tmp_path)
+        assert load_assignments(tmp_path / "extract/assignments.jsonl")[2].needs_review
+    else:
+        with pytest.raises(WindowError, match="1-round window"):
+            _offline_part(monkeypatch, tmp_path)
     assert not (tmp_path / "extract" / "after-cut").exists()
 
 
@@ -216,7 +225,7 @@ def test_codex_slice_uses_the_cutters_source_keys(tmp_path: Path) -> None:
     assert unit_start(sliced, list(conversation_units(sliced))) == 1
 
 
-@pytest.mark.parametrize("kind", ["user", "ai", "rule"])
+@pytest.mark.parametrize("kind", ["user", "ai"])
 def test_cut_in_first_seg_continues_in_the_next_part(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -227,29 +236,24 @@ def test_cut_in_first_seg_continues_in_the_next_part(
     from intent_aligner.saved_run import block_stop
     from tests.test_claude_capture import _assistant, _text
     from tests.test_extract import _offline_answers
-    from tests.test_units import _attachment, _claude_user, _write
+    from tests.test_units import _claude_user, _write
 
     directory = tmp_path / "run"
     directory.mkdir()
     target = {
         "user": _claude_user("u", "Cut."),
         "ai": _assistant(_text("Cut.")),
-        "rule": _attachment("instructions", "r", files=[{"path": "Demo.md", "content": "Cut."}]),
     }[kind]
-    before = [_claude_user("initial", "First.")]
-    if kind == "rule":
-        before.append(_claude_user("next", "Next."))
-    merged = _write(directory, *before, target, name="claude-demo.jsonl")
+    merged = _write(directory, _claude_user("initial", "First."), target, name="claude-demo.jsonl")
     items = list(conversation_units(merged))
     out = directory / "extract"
     segments = directory / "segments.jsonl"
     digests = directory / "digests.jsonl"
     digests.write_text("")
     _offline_answers(monkeypatch)
-    full_node = "I002" if kind == "rule" else "I001"
 
     def count(text: str) -> int:
-        if "<剩余>\nCut." in text and full_node in text:
+        if "<剩余>\nCut." in text and "I001" in text:
             return PROMPT_BUDGET
         return len(text)
 
@@ -333,7 +337,11 @@ def test_codex_damage_keeps_the_session_key_through_a_second_cut(tmp_path: Path)
     previous = list(conversation_units(first))
     line = record_line(first, previous[1].source.uuid)
     assert line == 1
-    second = write_part(first, line, None, "m3", tmp_path / "second", first.parent, "cut")
+    standing = tmp_path / "standing.yaml"
+    standing.write_text("graph: {nodes: {}, edges: []}\nspans: []\n")
+    second = write_part(
+        first, line, None, "m3", tmp_path / "second", first.parent, "cut", standing=standing
+    )
     current = list(conversation_units(second))
     assert record_line(second, lost.source.uuid) == 0
     assert previous[1] == current[0] == lost

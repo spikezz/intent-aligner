@@ -1,0 +1,26 @@
+# Synthetic standing registry for topic.yaml.
+graph:
+  nodes:
+    R001:
+      type: intent
+      actor: system
+      label: Always run the demo tests before delivery.
+  edges: []
+spans:
+  - id: RS001
+    kind: system_text
+    source:
+      merged_file: corpus/merged/claude-demo.jsonl
+      session: demo-session
+      uuid: demo-config#rule-1
+      name: CLAUDE.md
+      heading: Tests
+      timestamp: '2000-01-01T11:58:00+00:00'
+    chars: [0, 50]
+    text: |-
+      # Tests
+      Always run the demo tests before delivery.
+    intents:
+      - id: R001
+        evidence: [[0, s, 8, 50]]
+        explicit: true

@@ -1,9 +1,8 @@
 """The main loop of trajectory extraction: the pointer, call T, the intents and the stores.
 
 The pointer visits user and AI speech and standing system rules one segment at
-a time. Call T picks a topic for each unit except tool results, which inherit
-their call's topic, and later segments of a rule, which inherit the section's
-first assignment even after a restart.
+a time. Call T picks a topic for acting units and pushes. Tool results inherit
+their call's topic. Rules enter the standing registry without a topic.
 
 A unit on the intent path then gets its intents: a text segment's from segmentation,
 a tool call's from level-1 compression, an interruption, rejection or correction's
@@ -11,9 +10,9 @@ from call A. Approvals inherit the call's topic without a model request. Call B 
 intents against the registry entries of the same actor; call G files each tool-call intent under
 an aggregate, the only form tool calls take in the graph, and call L matches it
 against that aggregate's tool-call intents, so a repeated one keeps its id. The code gives new nodes
-global ids, and the unit's span goes into the topic's store (intent_aligner.store).
-Call C links the acting unit's intents to the topic's nodes. Rules skip C. An observation goes to call
-D. A tool result is paired with its call outside the graph and updates the observation
+global ids. Rule spans go into the standing store, all other spans into topic stores.
+Call C links the acting unit's intents to the topic's nodes. Call S links them to
+standing rules. Rules skip both. An observation goes to call D. A tool result is paired with its call outside the graph and updates the observation
 node of the call's aggregate, one node per aggregate. Every pushed observation gets a node, with or without edges.
 Call D judges outcomes only for non-standing intents and aggregates.
 
@@ -28,21 +27,22 @@ A run writes these files under --out:
     assignments.jsonl      one line per unit in pointer order: its topic and its intents
                            with their ids; a rerun resumes after the last line
     tool_compressions.jsonl  one line per passage that replaced tool records of the window
+    standing.yaml          all registered rules, their spans and links to each other
     topics.yaml            the topic list (format in docs/public/storage.md)
-    topics/<id>.yaml       one store per topic; topics/unassigned.yaml for units without one
+    topics/<id>.yaml       one store per topic; topics/unassigned.yaml for failed assignments
     run.log                new topics, intentless speeches or rule sections and needs_review units
 
-topics.yaml and the stores are rebuilt from assignments.jsonl, the only record of
-what the models decided, so they always agree with it.
+topics.yaml and the stores are rebuilt from assignments.jsonl and the standing
+registry at the start of the part.
 
 Usage: python -m intent_aligner.extract MERGED.jsonl --digests DIGESTS.jsonl
            --segments SEGMENTS.jsonl --backend codex --model gpt-6.1-sol
            [--window-rounds 2] --out DIR
 The digests (intent_aligner.compress) must cover the whole conversation. The main loop
-cuts each speech or rule section when it reaches it, with the graphs built so far, and appends to --segments.
+cuts each speech or rule section when it reaches it and appends to --segments.
 
 When the graph leaves no room for even one round, the rest of the session becomes a new
-part (intent_aligner.parts) whose graph starts empty: it is written next to the --out
+part (intent_aligner.parts) with the standing rules and fresh topics. It goes next to the --out
 directory's parent, as part-1 -> part-1.1, and runs there in the same process, with its
 own extract/ and segments.jsonl and the same digests.
 """
@@ -53,9 +53,10 @@ import argparse
 import json
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from functools import partial
 from itertools import chain
 from pathlib import Path
-from typing import Any, Literal, NoReturn
+from typing import Any, Literal
 
 import attrs
 import yaml
@@ -94,7 +95,13 @@ from intent_aligner.llm import (
     capped_review,
     qwen_tokens,
 )
-from intent_aligner.parts import next_part_dir, record_line, unit_start, write_part
+from intent_aligner.parts import (
+    initial_standing,
+    next_part_dir,
+    record_line,
+    unit_start,
+    write_part,
+)
 from intent_aligner.saved_run import (
     CUT_FILE,
     Assignment,
@@ -120,6 +127,9 @@ from intent_aligner.segment import (
     EXPANSION_PROMPT as SEGMENT_EXPANSION_PROMPT,
 )
 from intent_aligner.segment import (
+    RULE_SYSTEM_PROMPT as RULE_SEGMENT_SYSTEM_PROMPT,
+)
+from intent_aligner.segment import (
     SCHEMA as SEGMENT_SCHEMA,
 )
 from intent_aligner.segment import (
@@ -135,11 +145,13 @@ from intent_aligner.segment import (
 )
 from intent_aligner.store import (
     EVIDENCE_FILE,
+    STANDING_FILE,
     STORE_HEADER,
     UNASSIGNED_FILE,
     AggregateNode,
     AggregateObservationNode,
     Edge,
+    Graph,
     IntentNode,
     ObservationNode,
     ObservationSource,
@@ -193,6 +205,7 @@ from intent_aligner.window import (
 
 T_ATTEMPTS = 2
 CALL_ATTEMPTS = 3
+STANDING_ROOM = 6_000
 # Room kept free for retry feedback, which quotes a pydantic error at most.
 FEEDBACK_ROOM = 500
 NEW = "NEW"
@@ -203,7 +216,7 @@ _T_INTRO = """\
 topic 是对话里一件独立的事情。一个 session 里可以穿插几件互不相干的事，一件事也可以延续好几个 session。"""
 
 _T_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表（编号和标题）；graphs 是每个 topic 的意图图谱，键是 topic 编号，nodes 是已经登记的意图、聚合和观测，edges 是它们之间的依赖；unit 是当前单元的类型、发出者和时间，发言段落还有它在发言正文里的字符区间 chars。发言段落的 unit_intents 列出切分时提取的意图，尚未分配图谱节点编号。系统规则按整节判断，name 和 heading 标明来源和标题路径。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表（编号和标题）；graphs 是每个 topic 的意图图谱，键是 topic 编号，nodes 是已经登记的意图、聚合和观测，edges 是已有的依赖；unit 是当前单元的类型、发出者和时间，发言段落还有它在发言正文里的字符区间 chars。发言段落的 unit_intents 列出切分时提取的意图，尚未分配图谱节点编号。{EVIDENCE_NOTE}
 
 有 <此前的对话> 时，它是当前单元之前的对话。{TOOL_WINDOW_DESCRIPTION}。
 
@@ -229,7 +242,7 @@ T_SCHEMA = {
     "additionalProperties": False,
 }
 
-_GRAPH_NODES = "nodes 是已有节点（intent 是用户、AI 或系统的意图，actor 说明是谁，aggregate 是工具操作的意图聚合，observation 是环境推送的观测，aggregate_observation 是一个聚合到目前为止的观测）"
+_GRAPH_NODES = "nodes 是已有节点（intent 是用户或 AI 的意图，actor 说明是谁，aggregate 是工具操作的意图聚合，observation 是环境推送的观测，aggregate_observation 是一个聚合到目前为止的观测）"
 
 _A_TASK = "判断用户的一个信号表达了什么意图"
 
@@ -237,7 +250,7 @@ _A_INTRO = """\
 中断包括用户停止正在执行的调用、按 ESC 或立即发送排队消息。拒绝表示用户没有允许这次调用。修改表示用户改动了 AI 的编辑提议或计划后才批准，判断意图时看用户改了什么、最终批准了什么。以信号标签为准，系统模板可能把中断也写成拒绝。用户另写的话和已选答案保存在后续用户消息里。"""
 
 _A_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个信号所属的 topic；unit 是这个信号的类型和时间；graph 是这个 topic 的意图图谱，{_GRAPH_NODES}，edges 是它们之间的关系。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个信号所属的 topic；unit 是这个信号的类型和时间；graph 是这个 topic 的意图图谱，{_GRAPH_NODES}，edges 是已有的关系。{EVIDENCE_NOTE}
 
 <此前的对话> 是这个信号之前的对话。{TOOL_WINDOW_DESCRIPTION}。
 
@@ -266,26 +279,30 @@ A_SCHEMA = {
     "additionalProperties": False,
 }
 
-_B_TASK = "判断对话里一个单元的每个意图是这个 topic 已经登记的哪一个意图，还是新意图"
+_B_TASK = "判断对话里一个单元的每个意图是注册表里已经登记的哪一个意图，还是新意图"
 
 _B_INTRO = ""
 
+_B_INTENTS = "<本单元的意图> 按顺序列出这个单元的每个意图：编号、文本和原文依据。"
+
 _B_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个单元所属的 topic；unit 是这个单元的类型、发出者和时间；graph 是这个 topic 的意图图谱，{_GRAPH_NODES}，edges 是它们之间的关系；其中 intent 节点组成注册表，candidates 是可以回答的已有编号，只包含和这个单元同一发出者的待完成意图或常驻规则。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个单元所属的 topic；unit 是这个单元的类型、发出者和时间；graph 是这个 topic 的意图图谱，{_GRAPH_NODES}，edges 是已有的关系；其中 intent 节点组成注册表，candidates 是可以回答的已有编号，只包含和这个单元同一发出者的待完成意图。{EVIDENCE_NOTE}
 
-有 <此前的对话> 时，它是这个单元之前的对话。<当前单元> 给出用户信号原文，或整次发言、整节系统规则；后两者用 <当前段落> 和 </当前段落> 标出这一段。<本单元的意图> 按顺序列出这个单元的每个意图：编号、文本和原文依据。"""
+<此前的对话> 是这个单元之前的对话。<当前单元> 给出用户信号原文或整次发言，发言用 <当前段落> 和 </当前段落> 标出这一段。{_B_INTENTS}"""
 
-B_SYSTEM_PROMPT = answer_prompt(
-    _B_TASK,
-    _B_INTRO,
-    _B_CONTEXT,
-    """\
+_RULE_B_CONTEXT = f"""\
+<header> 里，unit 是这个单元的类型、发出者、时间和来源；standing 是一直有效的系统规则；candidates 是这一批可以回答的规则编号。
+
+<当前单元> 给出整节系统规则，用 <当前段落> 和 </当前段落> 标出这一段。{_B_INTENTS}"""
+
+_B_ANSWER = """\
 按 <本单元的意图> 的顺序，每个意图回答一项：
 - match：这个意图和注册表里的某个意图是同一个意图时，回答那个意图的编号；和注册表里的意图都不同时，回答 NEW。判断看意图本身是否相同，不看措辞是否相似。同一个意图换一种说法再出现，仍然回答原来的编号；措辞相近但要做的事不同，就是不同的意图。
 - complete：match 是已有编号时，回答已有意图的文本是否完整包含了这个单元关于这个意图的信息。这个单元给已有意图补充了新的信息，比如指定了具体用哪个文件、加了限定条件，就回答 false。match 是 NEW 时回答 true。
-""",
-)
+"""
 
+B_SYSTEM_PROMPT = answer_prompt(_B_TASK, _B_INTRO, _B_CONTEXT, _B_ANSWER)
+RULE_B_SYSTEM_PROMPT = answer_prompt(_B_TASK, _B_INTRO, _RULE_B_CONTEXT, _B_ANSWER)
 B_EXPANSION_PROMPT = expansion_prompt(_B_TASK, _B_INTRO, _B_CONTEXT)
 
 _G_TASK = "把 AI 一个工具调用的底层意图归入意图聚合"
@@ -294,7 +311,7 @@ _G_INTRO = """\
 底层意图是具体操作，比如读某个文件的某几行；意图聚合说明一串操作合起来在做什么，它和发言的意图在同一个层级，比如“调查 example-project 的文档和目录结构”“搭建音频分析环境”。"""
 
 _G_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个工具调用所属的 topic；unit 是这个单元的类型和时间；graph 是这个 topic 的意图图谱，type 为 intent 的节点是用户、AI 或系统的意图（actor 说明是谁），type 为 aggregate 的节点是已有的意图聚合，label 是它们的标准文本；candidates 是可以回答的已有聚合编号，只包含待完成的聚合，可以是空列表。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个工具调用所属的 topic；unit 是这个单元的类型和时间；graph 是这个 topic 的意图图谱，type 为 intent 的节点是用户或 AI 的意图（actor 说明是谁），type 为 aggregate 的节点是已有的意图聚合，label 是它们的标准文本；candidates 是可以回答的已有聚合编号，只包含待完成的聚合，可以是空列表。{EVIDENCE_NOTE}
 
 <此前的对话> 是这个工具调用之前的对话。<当前单元> 是这个工具调用的意图和操作对象的概括。<本单元的意图> 按顺序列出这个调用的每个底层意图：编号、文本和原文依据。<此后的对话> 是这个工具调用之后接着发生的事，用来看清这个操作最终是为了做成什么；要回答的只有 <本单元的意图> 里的意图。"""
 
@@ -388,7 +405,7 @@ _C_TASK = "判断对话里一个单元的意图和这个 topic 的其他节点�
 _C_INTRO = ""
 
 _C_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个单元所属的 topic；unit 是这个单元的类型、发出者和时间；graph 是这个 topic 的意图图谱，{_GRAPH_NODES}，edges 是已有的边；unit_intents 是这个单元的意图或聚合（编号和文本）；candidates 是可以连接的图谱节点编号；relations 是可以使用的关系，from 和 to 说明两端的节点种类，intent 既指用户、AI 或系统的意图，也指聚合。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个单元所属的 topic；unit 是这个单元的类型、发出者和时间；graph 是这个 topic 的意图图谱，{_GRAPH_NODES}，edges 是已有的边；unit_intents 是这个单元的意图或聚合（编号和文本）；candidates 是可以连接的图谱节点编号；relations 是可以使用的关系，from 和 to 说明两端的节点种类，intent 指用户或 AI 的意图或聚合。{EVIDENCE_NOTE}
 
 <此前的对话> 是这个单元之前的对话。<当前单元> 是这个单元：发言段落给出整次发言，用 <当前段落> 和 </当前段落> 标出这一段；工具调用给出它的意图和操作对象的概括。"""
 
@@ -451,12 +468,40 @@ C_SCHEMA = {
     "additionalProperties": False,
 }
 
+S_SYSTEM_PROMPT = answer_prompt(
+    "判断对话里一个单元的意图是在执行哪些系统常驻规则",
+    "",
+    "standing 是一直有效的系统规则；unit_intents 是这个单元的意图或聚合。",
+    """\
+回答 links，每条关系一项，没有时是空列表。from 是 unit_intents 里的编号，to 是 standing 里的规则编号，evidence 从 <当前单元> 或 <此前的对话> 原样摘录。
+
+这个意图因为这条规则才这样做，或者就是在做这条规则要求的事，才算在执行它。内容不违反一条规则，不算在执行它。规则之间有从属关系时，连到最具体的那一条。
+""",
+)
+
+
+class _Link(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    from_: str = Field(alias="from")
+    to: str
+    evidence: str = Field(min_length=1)
+
+
+class _SAnswer(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    links: list[_Link]
+
+
+S_SCHEMA = _SAnswer.model_json_schema()
+
 _D_TASK = "判断环境返回的一个观测对已有的意图有什么影响"
 
 _D_INTRO = ""
 
 _D_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个观测所属的 topic；unit 是这个观测的类型和时间；graph 是这个 topic 的意图图谱；candidates 是可以回答的意图或聚合编号，不含系统常驻规则；relations 是可以使用的关系。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个观测所属的 topic；unit 是这个观测的类型和时间；graph 是这个 topic 的意图图谱；candidates 是可以回答的意图或聚合编号；relations 是可以使用的关系。{EVIDENCE_NOTE}
 
 <此前的对话> 是这个观测之前的对话。<当前单元> 是这个观测。"""
 
@@ -618,7 +663,7 @@ class _DAnswer(BaseModel):
     summary: str = ""
 
 
-# The first stage of each graph-carrying call, under the letter its reviews go by.
+# Each evidence expansion stage, under the letter its reviews go by.
 EXPANSION_PROMPTS = {
     "SEG": SEGMENT_EXPANSION_PROMPT,
     "T": T_EXPANSION_PROMPT,
@@ -635,22 +680,25 @@ EXPANSION_PROMPTS = {
 class Asks:
     """The model behind each call; `round` must carry compress.ROUND_SYSTEM_PROMPT.
 
-    `expand` holds each graph-carrying call's first stage, under the call's letter
+    `expand` holds the first stage of each call that can expand evidence, under the call's letter
     (EXPANSION_PROMPTS).
     """
 
     topic: Ask
     signal: Ask
     registry: Ask
+    rule_registry: Ask
     aggregate: Ask
     tool_intent: Ask
     relation: Ask
     step_relation: Ask
+    standing: Ask
     outcome: Ask
     outcome_summary: Ask
     outcome_update: Ask
     round: Ask
     segment: Ask
+    rule_segment: Ask
     expand: Mapping[str, Ask]
 
 
@@ -699,12 +747,9 @@ def extract_units(
         expand=asks.expand,
     )
     call_topics: dict[str, str | None] = {}
-    section_topics: dict[str, str | None] = {}
     saved = paired(walk_so_far(items, segments, digests, start), done)
     for position, (step, record) in enumerate(saved):
         fold_saved(stores, position, step, record)
-        if record.unit.kind == "system_segment":
-            section_topics[record.unit.uuid] = record.topic
         if isinstance(step.unit, ToolCall):
             call_topics[step.unit.tool_use_id] = record.topic
     position = 0
@@ -728,11 +773,8 @@ def extract_units(
             if isinstance(step.unit, TextSegment):
                 window.capped_reviews.extend(step.unit.segment.capped_reviews)
             CALL_SUBJECT.set(f"unit:{position}")
-            if ref.kind == "system_segment" and ref.uuid in section_topics:
-                topic = section_topics[ref.uuid]
-                record = Assignment(unit=ref, topic=topic, attempts=0)
-                if topic is None:
-                    record = _review(record, "Call T could not assign this rule section.")
+            if ref.kind == "system_segment":
+                record = Assignment(unit=ref, topic=None, attempts=0)
             else:
                 record = _assign(step, ref, context, window, call_topics, asks.topic)
             if record.new_title is not None:
@@ -744,6 +786,8 @@ def extract_units(
                 record = _with_intents(step, record, context, window, asks, stores)
                 if ref.kind != "system_segment" and record.intents and not record.needs_review:
                     record = _relate(step, record, context, window, asks, stores)
+                    if stores.standing.graph.nodes:
+                        record = _link_rules(step, record, context, window, asks.standing)
             # A unit built from a capped answer is put up for review like a failed one, but
             # only a failed one has a review_reason.
             reviews = window.capped_reviews
@@ -756,8 +800,6 @@ def extract_units(
             into_stores(stores, step, record)
             yield from window.fresh
             yield record
-        if ref.kind == "system_segment":
-            section_topics[ref.uuid] = record.topic
         if isinstance(step.unit, ToolCall):
             call_topics[step.unit.tool_use_id] = record.topic
         position += 1
@@ -783,21 +825,29 @@ def extract_units(
     return run()
 
 
+def _prompt_graphs(stores: Stores) -> Iterator[tuple[str, Graph]]:
+    """Topic stores keep links to rules whose nodes live outside the topic."""
+    for topic, store in stores.stores.items():
+        if topic is None:
+            continue
+        graph = store.meta.graph
+        edges = [edge for edge in graph.edges if edge.to in graph.nodes]
+        yield topic, graph.model_copy(update={"edges": edges})
+
+
 def _graphs(stores: Stores, expanded: Mapping[str, int]) -> dict[str, object]:
     return {
-        topic: graph_with_status(store.meta.graph, stores.evidence_ids, expanded, stores.resolve)
-        for topic, store in stores.stores.items()
-        if topic is not None
+        topic: graph_with_status(graph, stores.evidence_ids, expanded, stores.resolve)
+        for topic, graph in _prompt_graphs(stores)
     }
 
 
 def _visible_evidence(stores: Stores) -> set[str]:
-    """Evidence still attached to a visible edge; the persistent ID table also keeps retired IDs."""
+    """The persistent ID table also holds evidence of rule links and retired edges."""
     return {
         stores.evidence_ids[edge.evidence]
-        for topic, store in stores.stores.items()
-        if topic is not None
-        for edge in store.meta.graph.edges
+        for _, graph in _prompt_graphs(stores)
+        for edge in graph.edges
     }
 
 
@@ -807,8 +857,8 @@ class _ToolRecords:
 
     `listed` maps an aggregate's observation node to the timeline indexes of the
     aggregate's calls and results; expanding it lists their level-1 digests, each under
-    its record id R<index>. `raw` maps a record id, a single observation node and a later
-    page id R<index>.<page> to the record and the page of its raw text the expansion
+    its record id X<index>. `raw` maps a record id, a single observation node and a later
+    page id X<index>.<page> to the record and the page of its raw text the expansion
     shows; a record id and an observation node show page 1.
     """
 
@@ -832,7 +882,7 @@ class _ToolRecords:
                 lines = [f"{shown_id} 的工具记录（第 {number} 轮展开）："]
                 for index in self.listed[shown_id]:
                     label, source = displayed_source(index, self.items[index], self.digests)
-                    lines.append(f"R{index}【{label}】\n{source.text}")
+                    lines.append(f"X{index}【{label}】\n{source.text}")
                     sources.append(source)
                 entries.append("\n".join(lines))
             elif shown_id in self.raw:
@@ -841,7 +891,7 @@ class _ToolRecords:
                 begin = (page - 1) * RECORD_CHARS
                 cut = text[begin : begin + RECORD_CHARS]
                 pages = _pages(text)
-                which = shown_id if shown_id.startswith("R") else f"{shown_id}（记录 R{index}）"
+                which = shown_id if shown_id.startswith("X") else f"{shown_id}（记录 X{index}）"
                 where = (
                     f"，第 {page} 页，共 {pages} 页，字符 [{begin}, {begin + len(cut)})"
                     if pages > 1
@@ -849,7 +899,7 @@ class _ToolRecords:
                 )
                 more = (
                     f"\n（这条记录共 {len(text)} 个字符，其余各页的编号是 "
-                    + "、".join(f"R{index}.{n}" for n in range(2, pages + 1))
+                    + "、".join(f"X{index}.{n}" for n in range(2, pages + 1))
                     + "。）"
                     if page == 1 and pages > 1
                     else ""
@@ -890,14 +940,14 @@ def _tool_records(index: int, context: _Context) -> _ToolRecords:
                 records = sorted(p for pair in pairs for p in by_tool.get(pair.tool_use_id, []))
                 if records:
                     listed[node_id] = tuple(records)
-                    raw.update({f"R{p}": (p, 1) for p in records})
+                    raw.update({f"X{p}": (p, 1) for p in records})
             elif isinstance(node, ObservationNode):
                 found = by_source.get((node.source.uuid, node.source.tool_use_id))
                 if found is not None:
                     raw[node_id] = (found, 1)
     for record, _ in list(raw.values()):
         pages = _pages(raw_text(context.items[record]))
-        raw.update({f"R{record}.{n}": (record, n) for n in range(2, pages + 1)})
+        raw.update({f"X{record}.{n}": (record, n) for n in range(2, pages + 1)})
     return _ToolRecords(listed=listed, raw=raw, items=context.items, digests=context.digests)
 
 
@@ -909,13 +959,8 @@ def _with_records(header: str, block: str) -> str:
     return f"{header}\n\n{block}" if block else header
 
 
-def _graphs_block(stores: Stores, expanded: Mapping[str, int]) -> str:
-    """The header of segmentation, which runs before a topic is known."""
-    return header_block({"graphs": _graphs(stores, expanded)})
-
-
 def header_block(header: dict[str, object]) -> str:
-    """The <header> block of a prompt, one topic, graph node or edge per line (see docs/design.md)."""
+    """Keep each topic, node and edge on its own line."""
     members = [f"{_compact(key)}:{_spread(value, key)}" for key, value in header.items()]
     return "<header>\n{\n" + ",\n".join(members) + "\n}\n</header>"
 
@@ -957,9 +1002,10 @@ def _text_segments(
     known = segments.get(uuid, [])
     yield from known
     start = known[-1].end if known else 0
+    ask = asks.rule_segment if isinstance(item, SystemRules) else asks.segment
     while start < len(body):
         window = _Round(in_force=compressions, ask=asks.round)
-        segment = _make_segment(index, item, start, context, window, asks.segment)
+        segment = _make_segment(index, item, start, context, window, ask)
         reviews = [*window.capped_reviews, *segment.capped_reviews]
         segment = segment.model_copy(update={"capped_reviews": reviews})
         yield from window.fresh
@@ -979,9 +1025,11 @@ def _make_segment(
 
     def render(expanded: Mapping[str, int], note: str) -> str:
         nonlocal header, text
-        header = _graphs_block(context.stores, expanded)
         if records is not None:
-            header = _with_records(header, records.shown(expanded)[0])
+            header = _with_records(
+                header_block({"graphs": _graphs(context.stores, expanded)}),
+                records.shown(expanded)[0],
+            )
 
         def fitted(rounds: int) -> str:
             return message_window(
@@ -996,7 +1044,9 @@ def _make_segment(
                 note=note,
             )
 
-        text = _within_budget(index, index, context, window, fitted)
+        text = _within_budget(
+            index, index, context, window, fitted, topic_graph=isinstance(item, Speech)
+        )
         return build_prompt(header, text, item, start, "")
 
     try:
@@ -1004,7 +1054,7 @@ def _make_segment(
         _, reviews, _ = expand(context.expand["SEG"], render, known)
     except WindowError as error:
         print(f"needs_review: {error}", file=sys.stderr, flush=True)
-        return review_segment(item, start, 0)
+        return review_segment(item, start, 0, str(error))
     window.capped_reviews.extend(f"call SEG {review}" for review in reviews)
     return next_segment(header, text, item, start, ask)
 
@@ -1046,26 +1096,32 @@ class _Round:
 
 
 def _within_budget(
-    low: int, index: int, context: _Context, window: _Round, attempt: Callable[[int], str]
+    low: int,
+    index: int,
+    context: _Context,
+    window: _Round,
+    attempt: Callable[[int], str],
+    *,
+    topic_graph: bool,
 ) -> str:
     """`attempt(rounds)`, compressing the oldest tool records until it fits.
 
-    With a graph in the header, only a new part can free more room after the
-    final round. The part runner checks whether that cut would leave any work.
+    A cut frees space only in prompts that carry topic graphs. The standing
+    registry stays the same size across the boundary.
     """
     rounds = context.window_rounds
     while True:
         try:
             return attempt(rounds)
-        except FixedWindowError as error:
-            if rounds == 1:
-                _raise_when_graph(index, context, error)
-            rounds -= 1
         except WindowError as error:
-            if _compress_oldest(low, index, rounds, context, window):
+            if not isinstance(error, FixedWindowError) and _compress_oldest(
+                low, index, rounds, context, window
+            ):
                 continue
             if rounds == 1:
-                _raise_when_graph(index, context, error)
+                if topic_graph and context.topics:
+                    raise ContextFull(index, error) from error
+                raise
             rounds -= 1
 
 
@@ -1075,12 +1131,6 @@ class ContextFull(Exception):
     def __init__(self, index: int, error: WindowError) -> None:
         super().__init__(f"Context full before item {index}: {error}")
         self.index = index
-
-
-def _raise_when_graph(index: int, context: _Context, error: WindowError) -> NoReturn:
-    if context.topics:
-        raise ContextFull(index, error) from error
-    raise error
 
 
 def _compress_oldest(low: int, index: int, rounds: int, context: _Context, window: _Round) -> bool:
@@ -1126,6 +1176,8 @@ def _fitted_prompt(
     head: str,
     window: _Round,
     current: str,
+    *,
+    topic_graph: bool,
 ) -> str:
     """The prompt of one call, compressing tool records first when it would not fit otherwise.
 
@@ -1137,7 +1189,9 @@ def _fitted_prompt(
         window.visible_from = window_start(context.items, _round_low(step), rounds)
         return fitted_prompt
 
-    return _within_budget(_round_low(step), step.index, context, window, fitted)
+    return _within_budget(
+        _round_low(step), step.index, context, window, fitted, topic_graph=topic_graph
+    )
 
 
 def _two_stage(
@@ -1158,11 +1212,7 @@ def _two_stage(
     """
     longer = max(system, EXPANSION_PROMPTS[call], key=context.count)
     records = _tool_records(step.index, context)
-    item = context.items[step.index]
-    if call == "T" and isinstance(item, SystemRules):
-        text = f"【系统】\n{item.body}"
-    else:
-        text = render_unit(step.unit, context.digests)
+    text = render_unit(step.unit, context.digests)
     current = f"<当前单元>\n{text}\n</当前单元>"
     if tail:
         current = f"{current}\n\n{tail}"
@@ -1170,7 +1220,7 @@ def _two_stage(
     def render(expanded: Mapping[str, int], note: str) -> str:
         budgeted = f"{longer}\n\n{note}"
         shown = _with_records(head(expanded), records.shown(expanded)[0])
-        return _fitted_prompt(step, context, budgeted, shown, window, current)
+        return _fitted_prompt(step, context, budgeted, shown, window, current, topic_graph=True)
 
     known = _visible_evidence(context.stores) | records.ids
     expanded, reviews, prompt = expand(context.expand[call], render, known)
@@ -1198,11 +1248,10 @@ def _assign(
                 "graphs": _graphs(context.stores, expanded),
                 "unit_intents": (
                     [intent.model_dump() for intent in unit.segment.intents]
-                    if isinstance(unit, TextSegment) and isinstance(unit.item, Speech)
+                    if isinstance(unit, TextSegment)
                     else None
                 ),
             },
-            for_topic=True,
         )
 
     try:
@@ -1295,22 +1344,24 @@ def _with_intents(
 ) -> Assignment:
     """`record` with the unit's intents under their registry ids, or marked needs_review.
 
-    A unit without a topic has no registry to match against, so it passes through unchanged.
+    System segments use the standing registry. Other units need a topic to match against.
     """
     unit, topic = step.unit, record.topic
     assert not isinstance(unit, Observation)
     if isinstance(unit, TextSegment) and unit.segment.needs_review:
-        reason = "Could not locate the end of this text segment."
+        reason = unit.segment.review_reason
+        assert reason is not None
         return _review(
             record, f"{record.review_reason} {reason}" if record.review_reason else reason
         )
-    if topic is None:
+    if topic is None and record.unit.kind != "system_segment":
         return record
-    if record.new_title is not None:
+    if topic is not None and record.new_title is not None:
         stores.open_topic(topic)
     if isinstance(unit, TextSegment):
         intents = unit.segment.intents
     elif isinstance(unit, ToolCall):
+        assert topic is not None
         digest = context.digests.calls[unit.tool_use_id]
         if digest.review_reason is not None:
             window.capped_reviews.append(f"level-1 compression: {digest.review_reason}")
@@ -1318,6 +1369,7 @@ def _with_intents(
             step, record, topic, digest, context, window, asks.aggregate, asks.tool_intent, stores
         )
     else:
+        assert topic is not None
         try:
             prompt, _ = _two_stage(
                 "A",
@@ -1355,7 +1407,8 @@ def _with_intents(
             len(unit.item.body),
         )
         return record.model_copy(update={"placeholder": whole})
-    return _match_intents(step, record, topic, intents, context, window, asks.registry, stores)
+    registry = asks.rule_registry if topic is None else asks.registry
+    return _match_intents(step, record, topic, intents, context, window, registry, stores)
 
 
 def _listed(intents: Sequence[Intent]) -> str:
@@ -1517,70 +1570,141 @@ def _match_tool_intents(
     return answered
 
 
+def _standing_batches(
+    stores: Stores, count: Count
+) -> Iterator[tuple[list[str], dict[str, object]]]:
+    """Take the longest fitting prefix each time, counting exactly the standing value B and S see."""
+    graph = stores.standing.graph
+    sources = stores.standing.sources()
+    ids = list(graph.nodes)
+
+    def batch(keys: list[str]) -> dict[str, object]:
+        nodes = {key: graph.nodes[key] for key in keys}
+        edges = [e for e in graph.edges if e.from_ in nodes and e.to in nodes]
+        return {
+            "nodes": {
+                key: {
+                    "text": node.label,
+                    "name": sources[key].name,
+                    "heading": sources[key].heading,
+                }
+                for key, node in nodes.items()
+            },
+            "edges": [
+                e.model_dump(by_alias=True, include={"from_", "to", "relation"}) for e in edges
+            ],
+        }
+
+    start = 0
+    while start < len(ids):
+        low, high = start + 1, len(ids)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if count(_compact(batch(ids[start:mid]))) <= STANDING_ROOM:
+                low = mid
+            else:
+                high = mid - 1
+        keys = ids[start:low]
+        yield keys, batch(keys)
+        start = low
+
+
+def _parse_matches(reply: str, size: int, candidates: Sequence[str]) -> list[_Match]:
+    got = _BAnswer.model_validate_json(reply).answers
+    if len(got) != size:
+        raise ValueError(
+            f"answers 有 {len(got)} 项，但 <本单元的意图> 有 {size} 个，"
+            "要按顺序给每个意图回答一项。"
+        )
+    allowed = {*candidates, NEW}
+    wrong = [m.match for m in got if m.match not in allowed]
+    if wrong:
+        raise ValueError(f"{wrong!r} 不在 candidates 里，match 只能是 candidates 里的编号或 NEW。")
+    return got
+
+
 def _match_intents(
     step: _Step,
     record: Assignment,
-    topic: str,
+    topic: str | None,
     intents: list[StatedIntent],
     context: _Context,
     window: _Round,
     ask: Ask,
     stores: Stores,
 ) -> Assignment:
-    """Call B, then the ids: a registered intent keeps its id once per unit, others get new ones.
-
-    Only what someone stated comes here; a tool call's intents go to call G. The
-    candidates are the same actor's, because an AI statement matched to a user intent
-    would leave no trace that the AI said it, and still to do, because a completed node
-    takes no more units, as in call G. With no candidates call B is skipped.
-    """
+    """B settles each complete or refining match once. Only unmatched intents go on."""
     actor = _actor(step.unit)
-    done = completed(stores.stores[topic].meta.graph)
-    candidates = [
-        node_id
-        for node_id, node in stores.topic_nodes(topic).items()
-        if isinstance(node, IntentNode) and node.actor == actor and node_id not in done
-    ]
-    if not candidates:
-        matches = [_Match(match=NEW, complete=True) for _ in intents]
-    else:
+    matches = [_Match(match=NEW, complete=True) for _ in intents]
+
+    def batches() -> Iterator[tuple[list[str], dict[str, object] | None]]:
+        if topic is None:
+            yield from _standing_batches(stores, context.count)
+            return
+        done = completed(stores.stores[topic].meta.graph)
+        candidates = [
+            node_id
+            for node_id, node in stores.topic_nodes(topic).items()
+            if isinstance(node, IntentNode) and node.actor == actor and node_id not in done
+        ]
+        if candidates:
+            yield candidates, None
+
+    errors = []
+    for candidates, standing in batches():
+        pending = [n for n, m in enumerate(matches) if m.match == NEW]
+        if not pending:
+            break
         try:
-            prompt, _ = _two_stage(
-                "B",
-                step,
-                context,
-                window,
-                B_SYSTEM_PROMPT,
-                lambda expanded: _graph_header(step, context, topic, stores, expanded, candidates),
-                _listed(intents),
-            )
+            if standing is not None:
+                head = _header(step.unit, None, {"standing": standing, "candidates": candidates})
+                text = render_unit(step.unit, context.digests)
+                listed = _listed([intents[n] for n in pending])
+                current = f"<当前单元>\n{text}\n</当前单元>\n\n{listed}"
+                prompt = _fitted_prompt(
+                    step, context, RULE_B_SYSTEM_PROMPT, head, window, current, topic_graph=False
+                )
+            else:
+                assert topic is not None
+                prompt, _ = _two_stage(
+                    "B",
+                    step,
+                    context,
+                    window,
+                    B_SYSTEM_PROMPT,
+                    partial(_graph_header, step, context, topic, stores, candidates=candidates),
+                    _listed(intents),
+                )
         except WindowError as error:
-            return _review(record, str(error))
-        allowed = {*candidates, NEW}
-
-        def parse_b(reply: str) -> list[_Match]:
-            got = _BAnswer.model_validate_json(reply).answers
-            if len(got) != len(intents):
-                raise ValueError(
-                    f"answers 有 {len(got)} 项，但 <本单元的意图> 有 {len(intents)} 个，"
-                    "要按顺序给每个意图回答一项。"
-                )
-            wrong = [m.match for m in got if m.match not in allowed]
-            if wrong:
-                raise ValueError(
-                    f"{wrong!r} 不在 candidates 里，match 只能是 candidates 里的编号或 NEW。"
-                )
-            return got
-
-        answered, _, feedback = _ask_until_valid(ask, prompt, parse_b, CALL_ATTEMPTS, window, "B")
+            errors.append(f"call B ({candidates[0]}): {error}")
+            continue
+        answered, _, feedback = _ask_until_valid(
+            ask,
+            prompt,
+            partial(_parse_matches, size=len(pending), candidates=candidates),
+            CALL_ATTEMPTS,
+            window,
+            "B",
+        )
         if answered is None:
-            return _review(
-                record, f"call B gave no valid answer in {CALL_ATTEMPTS} attempts: {feedback}"
+            errors.append(
+                f"call B gave no valid answer in {CALL_ATTEMPTS} attempts ({candidates[0]}): {feedback}"
             )
-        matches = answered
+            continue
+        for n, match in zip(pending, answered, strict=True):
+            matches[n] = match
+    if errors:
+        if topic is None:
+            omitted = [i.text for i, m in zip(intents, matches, strict=True) if m.match == NEW]
+            if omitted:
+                errors.append(f"Rule intents not registered: {_compact(omitted)}")
+        record = _review(record, "\n".join(errors))
     resolved: list[UnitIntent] = []
     new = 0
     for intent, matched in zip(intents, matches, strict=True):
+        # A failed batch could still contain a match for any unsettled intent.
+        if errors and matched.match == NEW:
+            continue
         found = intent.model_dump(exclude={"text"})
         if actor == "system":
             found["done_when_said"] = False
@@ -1589,7 +1713,7 @@ def _match_intents(
             if all(r.id != matched.match for r in resolved):
                 resolved.append(UnitIntent(id=matched.match, **found))
             continue
-        node_id = stores.next_intent_id(new)
+        node_id = stores.next_rule_id(new) if actor == "system" else stores.next_intent_id(new)
         new += 1
         details_of = None if matched.match == NEW else matched.match
         resolved.append(UnitIntent(id=node_id, label=intent.text, details_of=details_of, **found))
@@ -1723,16 +1847,13 @@ def _relate(
         for edge in got:
             ends = (edge.from_, edge.to)
             if not set(ends) & set(unit_nodes) or not set(ends) & allowed:
-                raise ValueError(f"{ends!r} 必须一端在 unit_intents 里，另一端在 candidates 里。")
+                raise ValueError(
+                    f"{edge.relation} 必须一端在 unit_intents 里，另一端在 candidates 里。"
+                )
             start, end, _ = _C_RELATIONS[edge.relation]
             kinds = tuple("observation" if e in observations else "intent" for e in ends)
             if kinds != (start, end):
                 raise ValueError(f"{edge.relation} 的方向必须是 {start} -> {end}，{ends!r} 不是。")
-            if edge.relation == "responds" and "system" in (
-                speakers[edge.from_],
-                speakers[edge.to],
-            ):
-                raise ValueError(f"responds 只连用户和 AI 之间的相互回应，{ends!r} 中有系统规则。")
             if edge.relation == "responds" and speakers[edge.from_] == speakers[edge.to]:
                 raise ValueError(
                     f"responds 只连用户和 AI 之间的相互回应，{ends!r} 两端都是"
@@ -1753,11 +1874,73 @@ def _relate(
     return record.model_copy(update={"edges": answered})
 
 
+def _parse_links(
+    reply: str, unit_ids: set[str], rules: Sequence[str], sources: Sequence[SourceText]
+) -> list[Edge]:
+    edges = []
+    for link in _SAnswer.model_validate_json(reply).links:
+        if link.from_ not in unit_ids or link.to not in rules:
+            raise ValueError(
+                f"{link.from_} 必须在 unit_intents 里，{link.to} 必须在这一批 standing 里。"
+            )
+        edges.append(
+            Edge.model_validate(
+                {
+                    "from": link.from_,
+                    "to": link.to,
+                    "relation": "serves",
+                    "evidence": locate_quote(link.evidence, sources),
+                }
+            )
+        )
+    return edges
+
+
+def _link_rules(
+    step: _Step, record: Assignment, context: _Context, window: _Round, ask: Ask
+) -> Assignment:
+    """S has no topic graph to shrink by cutting. Keep the successful batches even on review."""
+    assert record.topic is not None
+    stores = context.stores
+    nodes = _unit_nodes(record, record.topic, stores)
+    current = f"<当前单元>\n{render_unit(step.unit, context.digests)}\n</当前单元>"
+    edges = list(record.edges)
+    errors = []
+    for batch, standing in _standing_batches(stores, context.count):
+        head = _header(
+            step.unit, None, {"unit_intents": list(nodes.values()), "standing": standing}
+        )
+        first = batch[0]
+        try:
+            prompt = _fitted_prompt(
+                step, context, S_SYSTEM_PROMPT, head, window, current, topic_graph=False
+            )
+        except WindowError as error:
+            errors.append(f"call S ({first}): {error}")
+            continue
+        parse = partial(
+            _parse_links,
+            unit_ids=set(nodes),
+            rules=batch,
+            sources=_relation_sources(step, context, window),
+        )
+        answered, _, feedback = _ask_until_valid(ask, prompt, parse, CALL_ATTEMPTS, window, "S")
+        if answered is None:
+            errors.append(
+                f"call S gave no valid answer in {CALL_ATTEMPTS} attempts ({first}): {feedback}"
+            )
+        else:
+            edges.extend(answered)
+    if errors:
+        record = _review(record, "\n".join(filter(None, [record.review_reason, *errors])))
+    return record.model_copy(update={"edges": edges})
+
+
 def _parse_outcomes(reply: str, candidates: Sequence[str], needs_summary: bool) -> _DAnswer:
     answer = _DAnswer.model_validate_json(reply)
-    wrong = [o.target for o in answer.outcomes if o.target not in candidates]
-    if wrong:
-        raise ValueError(f"{wrong!r} 不在 candidates 里。")
+    for index, outcome in enumerate(answer.outcomes, start=1):
+        if outcome.target not in candidates:
+            raise ValueError(f"outcomes 第 {index} 项的 target 不在 candidates 里。")
     targets = [o.target for o in answer.outcomes]
     if len(targets) != len(set(targets)):
         raise ValueError("每个目标只能出现一次。")
@@ -1951,6 +2134,20 @@ def into_stores(stores: Stores, step: _Step, record: Assignment) -> None:
             stores.set_aggregate_observation(topic, built.id, built.aggregate, built.label)
         stores.add_edges(topic, record.edges)
         return
+    spans = [
+        SpanIntent(id=i.id, evidence=i.evidence, explicit=i.explicit, note=i.note or None)
+        for i in record.intents
+    ]
+    if isinstance(unit, TextSegment) and isinstance(unit.item, SystemRules):
+        stores.add_rules(
+            unit.item,
+            (unit.segment.start, unit.segment.end),
+            spans,
+            {i.id: i.label for i in record.intents if i.label is not None},
+            {i.id: i.details_of for i in record.intents if i.details_of is not None},
+            review or unit.segment.needs_review,
+        )
+        return
     had_node = set(stores.topic_nodes(topic)) if topic is not None else set()
     aggregates: set[str] = set()
     for intent in record.intents:
@@ -1966,12 +2163,9 @@ def into_stores(stores: Stores, step: _Step, record: Assignment) -> None:
             stores.register_aggregate(topic, intent.aggregate, intent.label)
         if intent.text is not None:
             stores.register_tool_intent(topic, intent.aggregate, intent.id, intent.text)
-    spans = [
-        SpanIntent(id=i.id, evidence=i.evidence, explicit=i.explicit, note=i.note or None)
-        for i in record.intents
-    ]
     if isinstance(unit, TextSegment):
         segment = unit.segment
+        assert isinstance(unit.item, Speech)
         span = stores.add_segment(
             topic, unit.item, (segment.start, segment.end), spans, review or segment.needs_review
         )
@@ -2059,10 +2253,8 @@ def unit_actor(unit: Unit) -> Actor | Literal["environment"]:
 
 def _header(
     unit: Unit,
-    topics: Sequence[tuple[str, str]],
+    topics: Sequence[tuple[str, str]] | None,
     extra: dict[str, object],
-    *,
-    for_topic: bool = False,
 ) -> str:
     ref = unit_ref(unit)
     source = unit.item.source if isinstance(unit, TextSegment) else unit.source
@@ -2076,10 +2268,12 @@ def _header(
         described["chars"] = list(ref.chars)
     if isinstance(unit, TextSegment) and isinstance(unit.item, SystemRules):
         described.update(name=unit.item.name, heading=unit.item.heading)
-        if for_topic:
-            described["chars"] = [0, len(unit.item.body)]
     header: dict[str, object] = {
-        "topics": [{"id": topic_id, "title": title} for topic_id, title in topics],
+        **(
+            {"topics": [{"id": topic_id, "title": title} for topic_id, title in topics]}
+            if topics is not None
+            else {}
+        ),
         "unit": described,
         **{key: value for key, value in extra.items() if value is not None},
     }
@@ -2123,7 +2317,7 @@ def log_lines(assignment: Assignment) -> list[str]:
     if assignment.placeholder:
         source = "rule section" if unit.kind == "system_segment" else "speech"
         lines.append(f"whole {source} has no intent, placeholder span: {where}")
-    place = assignment.topic or "unassigned"
+    place = "standing" if unit.kind == "system_segment" else assignment.topic or "unassigned"
     if assignment.review_reason is not None:
         lines.append(f"needs_review in {place}: {where}: {assignment.review_reason}")
     lines.extend(f"capped in {place}: {where}: {r}" for r in assignment.capped_reviews)
@@ -2131,7 +2325,7 @@ def log_lines(assignment: Assignment) -> list[str]:
 
 
 def main() -> None:
-    """CLI entry point: assign every unit of one conversation to a topic, appending to --out."""
+    """CLI entry point: extract a conversation into --out, continuing at its checkpoint."""
     parser = argparse.ArgumentParser(description="Assign conversation units to topics.")
     parser.add_argument("merged", type=Path)
     parser.add_argument("--digests", type=Path, required=True)
@@ -2167,6 +2361,7 @@ def main() -> None:
             directory,
             out.parent,
             f"context full before {cut}",
+            standing=out / STANDING_FILE,
         )
         out, segments = directory / "extract", directory / "segments.jsonl"
         print(
@@ -2207,13 +2402,16 @@ def _run_part(args: argparse.Namespace, merged: Path, out: Path, segments: Path)
 
     asks = Asks(
         segment=ask("segment", SEGMENT_SYSTEM_PROMPT, SEGMENT_SCHEMA),
+        rule_segment=ask("rule_segment", RULE_SEGMENT_SYSTEM_PROMPT, SEGMENT_SCHEMA),
         topic=ask("topic", T_SYSTEM_PROMPT, T_SCHEMA),
         signal=ask("signal", A_SYSTEM_PROMPT, A_SCHEMA),
         registry=ask("registry", B_SYSTEM_PROMPT, B_SCHEMA),
+        rule_registry=ask("rule_registry", RULE_B_SYSTEM_PROMPT, B_SCHEMA),
         aggregate=ask("aggregate", G_SYSTEM_PROMPT, G_SCHEMA),
         tool_intent=ask("tool_intent", L_SYSTEM_PROMPT, L_SCHEMA),
         relation=ask("relation", C_SYSTEM_PROMPT, C_SCHEMA),
         step_relation=ask("step_relation", C_STEP_SYSTEM_PROMPT, C_SCHEMA),
+        standing=ask("standing", S_SYSTEM_PROMPT, S_SCHEMA),
         outcome=ask("outcome", D_SYSTEM_PROMPT, D_SCHEMA),
         outcome_summary=ask("outcome_summary", D_SUMMARY_SYSTEM_PROMPT, D_SUMMARY_SCHEMA),
         outcome_update=ask("outcome_update", D_UPDATE_SYSTEM_PROMPT, D_SUMMARY_SCHEMA),
@@ -2223,7 +2421,7 @@ def _run_part(args: argparse.Namespace, merged: Path, out: Path, segments: Path)
             for call, prompt in EXPANSION_PROMPTS.items()
         },
     )
-    stores = Stores(merged_file=str(merged), items=items)
+    stores = Stores(merged_file=str(merged), items=items, standing=initial_standing(merged))
     start = unit_start(merged, items)
     cached, digests = load_segments(segments), load_digests(args.digests)
     results = extract_units(
@@ -2284,7 +2482,8 @@ def _run_part(args: argparse.Namespace, merged: Path, out: Path, segments: Path)
                     log.write(line + "\n")
                     log.flush()
                     print(line, file=sys.stderr, flush=True)
-                print(f"{position}: {assignment.unit.kind} -> {assignment.topic}", flush=True)
+                place = "standing" if assignment.unit.kind == "system_segment" else assignment.topic
+                print(f"{position}: {assignment.unit.kind} -> {place}", flush=True)
                 position += 1
 
     except ContextFull as full:
@@ -2334,7 +2533,7 @@ def _roll_back(
     kept = sum(1 for step, _ in saved if step.index < cut)
     if not kept:
         raise WindowError(f"No complete round before the cut at item {cut}.")
-    stores = Stores(merged_file=str(merged), items=items)
+    stores = Stores(merged_file=str(merged), items=items, standing=initial_standing(merged))
     stores.digests = digests
     stores.compressions = load_compressions(out / "tool_compressions.jsonl")
     for position, (step, record) in enumerate(saved[:kept]):

@@ -3,15 +3,15 @@ meta:
   topic: T001
   graph:
     nodes:
-      I001:
+      R001:
         type: intent
         actor: system
         label: Always run the demo tests before delivery.
-      I002:
+      I001:
         type: intent
         actor: user
         label: Run the demo tests.
-      I003:
+      I002:
         type: intent
         actor: ai
         label: Report that the tests passed.
@@ -31,23 +31,23 @@ meta:
         label: All demo tests passed.
     edges:
       - from: G001
-        to: I001
+        to: R001
         relation: serves
-        span: S003
+        span: S002
         evidence: [[2, r, 0, 19]]
       - from: G001
-        to: I002
+        to: I001
         relation: serves
-        span: S003
+        span: S002
         evidence: [[2, r, 0, 19]]
       - from: O002
-        to: I002
+        to: I001
         relation: satisfies
         evidence: [[4, d, 0, 22]]
-      - from: I003
-        to: I002
+      - from: I002
+        to: I001
         relation: responds
-        span: S004
+        span: S003
         evidence: [[5, r, 0, 13]]
   tool_intents:
     G001:
@@ -59,23 +59,6 @@ meta:
         result: All demo tests passed.
 spans:
   - id: S001
-    kind: system_text
-    source:
-      merged_file: corpus/merged/claude-demo.jsonl
-      session: demo-session
-      uuid: demo-config#rule-1
-      name: CLAUDE.md
-      heading: Tests
-      timestamp: '2000-01-01T11:58:00+00:00'
-    chars: [0, 50]
-    text: |-
-      # Tests
-      Always run the demo tests before delivery.
-    intents:
-      - id: I001
-        evidence: [[0, r, 8, 50]]
-        explicit: true
-  - id: S002
     kind: user_text
     source:
       merged_file: corpus/merged/claude-demo.jsonl
@@ -85,10 +68,10 @@ spans:
     chars: [0, 19]
     text: Run the demo tests.
     intents:
-      - id: I002
+      - id: I001
         evidence: [[2, r, 0, 19]]
         explicit: true
-  - id: S003
+  - id: S002
     kind: tool_calls
     source:
       merged_file: corpus/merged/claude-demo.jsonl
@@ -100,7 +83,7 @@ spans:
       - id: L001
         evidence: [[3, r, 0, 16]]
         explicit: true
-  - id: S004
+  - id: S003
     kind: ai_text
     source:
       merged_file: corpus/merged/claude-demo.jsonl
@@ -110,6 +93,6 @@ spans:
     chars: [0, 13]
     text: Tests passed.
     intents:
-      - id: I003
+      - id: I002
         evidence: [[5, r, 0, 13]]
         explicit: true

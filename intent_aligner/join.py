@@ -8,7 +8,6 @@ text. Item numbers on the page are the session's.
 from __future__ import annotations
 
 import argparse
-import json
 import signal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -17,29 +16,28 @@ from typing import Any, Literal
 import attrs
 from pydantic import BaseModel, ConfigDict, computed_field
 
+from intent_aligner.extract import fold_saved
 from intent_aligner.parts import part_of
 from intent_aligner.replay import (
     GRAPH_LIBRARIES,
     Conversation,
-    graph_changes,
+    GraphView,
+    graph_view,
     parse_run,
     write_atomic,
 )
 from intent_aligner.saved_run import block_stop, require_complete
-from intent_aligner.units import Actor, Speech, SystemRules, conversation_units
+from intent_aligner.store import result_graph
+from intent_aligner.units import Speech, SystemRules, conversation_units
 from intent_aligner.window import round_entry, round_start
 
 TEMPLATE = Path(__file__).with_name("join.html")
 
 
-class TopicGraph(BaseModel):
+class TopicGraph(GraphView):
     """A topic's graph at the end of its block, with each edge's evidence text under "quote"."""
 
-    model_config = ConfigDict(frozen=True)
-
     title: str
-    nodes: dict[str, Any]
-    edges: list[Any]
 
 
 class Block(BaseModel):
@@ -57,16 +55,20 @@ class Block(BaseModel):
     first_item: int
     last_item: int
     session_last_item: int
+    standing: GraphView
     topics: dict[str, TopicGraph]
 
     @computed_field  # type: ignore[prop-decorator]
     @property
-    def intent_candidates(self) -> dict[Actor, list[str]]:
+    def intent_candidates(self) -> dict[Literal["user", "ai"], list[str]]:
         """The ids a matching intent from the other block may refer to, by actor."""
-        candidates: dict[Actor, list[str]] = {"user": [], "ai": [], "system": []}
+        candidates: dict[Literal["user", "ai"], list[str]] = {
+            "user": [],
+            "ai": [],
+        }
         for graph in self.topics.values():
             for node_id, node in graph.nodes.items():
-                if node["type"] == "intent":
+                if node["type"] == "intent" and node["actor"] in candidates:
                     candidates[node["actor"]].append(node_id)
         return candidates
 
@@ -117,13 +119,6 @@ class JoinPage(BaseModel):
     frames: list[Frame]
 
 
-def _edge_key(edge: dict[str, Any]) -> str:
-    """An edge's identity; a removed edge comes without the texts the page adds to new ones."""
-    return json.dumps(
-        {k: v for k, v in edge.items() if k not in ("quote", "via_text")}, sort_keys=True
-    )
-
-
 @attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
 class _Loaded:
     """A block with what the seam window needs from its conversation."""
@@ -148,7 +143,7 @@ def _session_span(merged: Path, conversation: Conversation) -> tuple[int, int]:
 
 
 def load_block(directory: Path) -> _Loaded:
-    """Fold the block's graph changes into the graphs it ended with."""
+    """Rebuild the final map, including rules registered since the last topic change."""
     run = parse_run(directory)
     conversation = Conversation.load(run)
     stop = block_stop(run.extract, conversation.items)
@@ -161,34 +156,26 @@ def load_block(directory: Path) -> _Loaded:
         conversation.assignments,
     )
     offset, session_last_item = _session_span(run.merged, conversation)
-    nodes: dict[str, dict[str, Any]] = {}
-    edges: dict[str, dict[str, Any]] = {}
-    for change in graph_changes(run, conversation):
-        key = change.topic or "unassigned"
-        topic_nodes = nodes.setdefault(key, {})
-        topic_edges = edges.setdefault(key, {})
-        topic_nodes.update(change.nodes)
-        for node in change.removed:
-            del topic_nodes[node]
-        for edge in change.removed_edges:
-            del topic_edges[_edge_key(edge)]
-        for edge in change.edges:
-            topic_edges[_edge_key(edge)] = edge
+    stores = conversation.empty_stores(run)
+    for position, (step, record) in enumerate(conversation.assigned):
+        fold_saved(stores, position, step, record)
     titles = {a.topic: a.new_title for a in conversation.assignments if a.topic and a.new_title}
-    titles["unassigned"] = "未归属"
+    topics = {}
+    for topic, store in stores.stores.items():
+        graph = result_graph(store.meta.graph, stores.standing.graph)
+        if graph.nodes:
+            view = graph_view(stores, graph, topic)
+            topics[topic or "unassigned"] = TopicGraph(
+                title=titles[topic] if topic else "未归属", nodes=view.nodes, edges=view.edges
+            )
     block = Block(
         directory=str(directory),
         session=run.merged.stem,
         first_item=offset + conversation.start,
         last_item=offset + stop - 1,
         session_last_item=session_last_item,
-        topics={
-            topic: TopicGraph(
-                title=titles.get(topic, ""), nodes=graph, edges=list(edges[topic].values())
-            )
-            for topic, graph in nodes.items()
-            if graph
-        },
+        topics=topics,
+        standing=graph_view(stores, stores.standing.graph, "standing"),
     )
     return _Loaded(block=block, conversation=conversation, offset=offset)
 
@@ -307,8 +294,8 @@ def build_join(earlier: Path, later: Path) -> JoinPage:
                     f"右边是要接进来的块（{_coverage(second)}），"
                     f"有 {len(second.topics)} 个 topic：{_topic_list(second)}。每个 topic 一个框。"
                     "拼接要判断右边的每个 topic 接到左边的哪些 topic 上，可以接到几个，也可以一个都不接。"
-                    "每一块都是从空图谱开始抽取的，所以 topic 编号和节点编号在每一块里都从头数起："
-                    "两边的编号各自独立。点击意图可以查看另一块中同一发出者的匹配候选。"
+                    "每一块的 topic 和非规则节点都从头编号，"
+                    "两边编号和文本都相同的常驻规则只画一次。点击意图可以查看另一块中同一发出者的匹配候选。"
                 ),
             ),
             Frame(
@@ -316,7 +303,7 @@ def build_join(earlier: Path, later: Path) -> JoinPage:
                 note=(
                     _cut_sentence(first, second)
                     + f"接点窗口显示切点前的最后一轮和切点后的第一轮，共 {len(seam)} 项。"
-                    "用户或 AI 的一次发言开启一轮。系统规则只在图谱中显示。"
+                    "用户或 AI 的一次发言开启一轮。系统规则不进入窗口。"
                     "窗口显示发言原文，以及 AI 的思考、工具调用和观测的第一级摘要。"
                 ),
                 seam=seam,

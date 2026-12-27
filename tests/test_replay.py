@@ -26,6 +26,7 @@ from intent_aligner.replay import (
     ask_rules,
     build_page,
     graph_changes,
+    graph_view,
     judge,
     literal_ranges,
     literal_texts,
@@ -37,7 +38,6 @@ from intent_aligner.replay import (
 )
 from intent_aligner.saved_run import SavedRunMismatch
 from intent_aligner.segment import MessageSegments, Segment
-from intent_aligner.store import Stores
 from intent_aligner.units import claude_units
 from intent_aligner.window import (
     CallDigest,
@@ -230,8 +230,10 @@ def test_prompt_literals_cover_the_tags_of_a_prompt() -> None:
 def test_graph_changes_add_up_to_the_final_graphs() -> None:
     run = parse_run(SOL_RUN)
     conversation = Conversation.load(run)
-    nodes: dict[str | None, dict[str, object]] = {}
-    edges: dict[str | None, list[object]] = {}
+    stores = conversation.empty_stores(run)
+    initial = graph_view(stores, stores.standing.graph, "standing")
+    nodes: dict[str | None, dict[str, object]] = {"standing": initial.nodes}
+    edges: dict[str | None, list[object]] = {"standing": list(initial.edges)}
     for change in graph_changes(run, conversation):
         topic_nodes = nodes.setdefault(change.topic, {})
         for removed in change.removed:
@@ -239,13 +241,15 @@ def test_graph_changes_add_up_to_the_final_graphs() -> None:
         topic_nodes.update(change.nodes)
         kept = [e for e in edges.get(change.topic, []) if e not in change.removed_edges]
         edges[change.topic] = kept + change.edges
-    stores = Stores(merged_file=str(run.merged), items=conversation.items)
     for step, record in conversation.assigned:
         into_stores(stores, step, record)
     graphs = {
-        topic: store.meta.graph.model_dump(mode="json", by_alias=True, exclude_none=True)
+        topic: graph_view(stores, store.meta.graph, topic).model_dump(mode="json")
         for topic, store in stores.stores.items()
     }
+    graphs["standing"] = graph_view(stores, stores.standing.graph, "standing").model_dump(
+        mode="json"
+    )
     # Replay appends a replaced edge where the store keeps its place; order is not drawn.
     got = {topic: (nodes[topic], sorted(map(_flat, edges[topic]))) for topic in nodes}
     expected = {topic: (g["nodes"], sorted(map(_flat, g["edges"]))) for topic, g in graphs.items()}
@@ -478,7 +482,8 @@ def test_replay_and_join_keep_rules_in_graphs_and_out_of_rounds(tmp_path: Path) 
         segments,
         Digests(pushed={"push": push}),
         _new_then_first([]),
-        segment=_Script(*map(_rule_answer, ["Check.", "Go.", "Run.", "Done."])),
+        segment=_Script(*map(_rule_answer, ["Go.", "Done."])),
+        rule_segment=_Script(*map(_rule_answer, ["Check.", "Run."])),
     )
     (directory / "segments.jsonl").write_text(
         "".join(
@@ -501,9 +506,8 @@ def test_replay_and_join_keep_rules_in_graphs_and_out_of_rounds(tmp_path: Path) 
     assert page.graphs[3].nodes["O001"]["origin"] == "system"
     loaded = load_block(directory)
     assert loaded.block.intent_candidates == {
-        "user": ["I002"],
-        "ai": ["I004"],
-        "system": ["I001", "I003"],
+        "user": ["I001"],
+        "ai": ["I002"],
     }
     assert [e.text for e in seam_window(loaded, loaded)] == [
         "【AI】\nDone.",
@@ -676,7 +680,8 @@ def test_saved_prefix_is_checked_by_all_readers(
         segments,
         Digests(pushed={"p": digest}),
         _new_then_first([]),
-        segment=_Script(*map(_rule_answer, ["A.", "B.", "Stop!"])),
+        segment=_Script(_rule_answer("Stop!")),
+        rule_segment=_Script(*map(_rule_answer, ["A.", "B."])),
     )
     data = [a.model_dump(mode="json") for a in records]
     if change == "shift":
@@ -738,7 +743,9 @@ def test_saved_prefix_is_checked_by_all_readers(
 
 
 @pytest.mark.parametrize("body", ["speech", "rule"])
-@pytest.mark.parametrize("bad", ["empty", "overrun", "gap", "zero", "wrong", "unknown"])
+@pytest.mark.parametrize(
+    "bad", ["empty", "overrun", "gap", "zero", "wrong", "unknown", "no_reason", "stray_reason"]
+)
 def test_invalid_cached_segments_rejected_before_publication(
     tmp_path: Path, body: str, bad: str
 ) -> None:
@@ -758,6 +765,8 @@ def test_invalid_cached_segments_rejected_before_publication(
         text="ON" if bad == "wrong" else "NO"[start:end],
         intents=[],
         attempts=1,
+        needs_review=bad == "no_reason",
+        review_reason="failed" if bad == "stray_reason" else None,
     )
     run.segments.write_text(
         MessageSegments(
@@ -943,6 +952,7 @@ def graph_frames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Page:
         Digests(calls={"tx": call}, results={"tx": result}),
         _new_then_first(topics),
         segment=seg,
+        rule_segment=seg,
         aggregate=_Script(
             '{"answers":[{"aggregate":"NEW","title":"Read"},{"aggregate":"NEW","title":"X"}]}'
         ),
@@ -958,11 +968,11 @@ def graph_frames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Page:
         "".join(a.model_dump_json() + "\n" for a in records)
     )
     calls = []
-    opened = json.dumps({"topic": "NEW", "title": records[0].new_title})
+    opened = json.dumps({"topic": "NEW", "title": records[2].new_title})
     for minute, (subject, ask, prompt, reply) in enumerate(
         [
-            ("unit:0", "topic", topics[0], opened),
             ("message:u:0", "segment", seg.prompts[-1], speech),
+            ("unit:2", "topic", topics[0], opened),
             *(
                 ("unit:4", "outcome", prompt, reply)
                 for prompt, reply in zip(outcomes.prompts, replies, strict=True)
@@ -984,7 +994,7 @@ def graph_frames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Page:
 
 def test_calls_use_committed_prefix_speaker_and_judged_aggregate(graph_frames: Page) -> None:
     assert [(c.committed_before, c.aggregate) for c in graph_frames.calls] == [
-        (0, None),
+        (2, None),
         (2, None),
         (4, "G001"),
         (4, "G002"),
@@ -1010,8 +1020,8 @@ def test_browser_shows_silent_commit_quoted_tag_and_second_outcome(
         document.querySelector('#dag rect[data-call="'+i+'"]').dispatchEvent(new MouseEvent('click',{bubbles:true}));
         return document.getElementById('bench')._cyreg.cy;
       }
-      const user=show(1);
-      if(!user.getElementById('I001').length || user.getElementById('I002').length) throw Error('silent commit');
+      const user=show(0);
+      if(user.getElementById('R001').length || user.getElementById('I001').length || !document.getElementById('standing').textContent.includes('R001')) throw Error('silent commit');
       if(!user.nodes('.answer').some(n=>n.data('name').includes('说完时已经做成'))) throw Error('speaker');
       const edge=show(3).edges('.answer');
       if(edge.length!==1 || edge.source().id()!=='O002' || edge.target().id()!=='G002') throw Error('outcome');

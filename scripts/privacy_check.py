@@ -33,6 +33,7 @@ EXACT_FILES = {
     "scripts/llm-chat.sh",
     "scripts/privacy_check.py",
     "examples/sessions.example.yaml",
+    "examples/standing.yaml",
     "examples/topic.yaml",
     "intent_aligner/claude_schema.yaml",
     "intent_aligner/py.typed",

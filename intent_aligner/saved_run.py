@@ -89,6 +89,10 @@ def check_segments(items: Sequence[Item], segments: dict[str, list[Segment]]) ->
                     f"saved [{part.start}, {part.end}), expected start {start} and {start} < end <= {len(body)}",
                     segments=True,
                 )
+            if part.needs_review != bool(part.review_reason):
+                raise SavedRunMismatch(
+                    f"{where} segment {n}", "inconsistent segment review reason", segments=True
+                )
             if part.text != body[start : part.end]:
                 raise SavedRunMismatch(
                     f"{where} segment {n}",
@@ -168,7 +172,7 @@ class NewAggregateObservation(BaseModel):
 
 
 class Assignment(BaseModel):
-    """One line of assignments.jsonl; `topic` is None when the unit is unassigned.
+    """One line of assignments.jsonl. Rules and unassigned units have no topic.
 
     `new_title` is set on the unit that opened its topic. `review_reason` says why a
     unit failed and needs review; `capped_reviews` say which answers the unit was built
@@ -183,6 +187,7 @@ class Assignment(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    format: Literal["standing-v1"] = "standing-v1"
     unit: UnitRef
     topic: str | None
     new_title: str | None = None
@@ -200,7 +205,10 @@ class Assignment(BaseModel):
 
 def load_assignments(path: Path, *, snapshot: bool = False) -> list[Assignment]:
     """A run without a checkpoint has no committed units."""
-    return list(_records(path, Assignment, snapshot))
+    records = list(_records(path, Assignment, snapshot))
+    if any("format" not in record.model_fields_set for record in records):
+        raise SavedRunMismatch(str(path), "old run without the standing store format")
+    return records
 
 
 @attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
@@ -347,6 +355,25 @@ def paired(
         if record.unit != ref:
             raise SavedRunMismatch(where, f"conversation has {ref}")
         try:
+            rule = ref.kind == "system_segment"
+            if rule and (
+                record.topic is not None
+                or record.new_title is not None
+                or record.attempts
+                or record.edges
+            ):
+                raise ValueError("standing rules cannot have a topic, T attempts or call edges")
+            if record.topic is None and not rule and record.edges:
+                raise ValueError("unassigned unit cannot have edges")
+            sources = {i.aggregate or i.id for i in record.intents}
+            for edge in record.edges:
+                if edge.from_.startswith("R") or (
+                    edge.to.startswith("R")
+                    and (edge.relation != "serves" or edge.from_ not in sources)
+                ):
+                    raise ValueError(f"invalid standing link {edge}")
+                if any(a.source == "s" for a in edge.evidence):
+                    raise ValueError("assignment evidence must refer to the current timeline")
             if record.new_title is not None:
                 expected = f"T{len(topics) + 1:03d}"
                 if record.topic != expected:
@@ -375,16 +402,25 @@ def paired(
                     )
                 allowed = {step.index, *step.thinking}
                 for intent in record.intents:
-                    if record.topic is None or isinstance(step.unit, ToolCall) != (
+                    if (record.topic is None and not rule) or isinstance(step.unit, ToolCall) != (
                         intent.aggregate is not None
                     ):
                         raise ValueError(
                             f"intent {intent.id} has topic {record.topic} and aggregate {intent.aggregate} for {ref.kind}"
                         )
-                    if ref.kind == "system_segment" and intent.done_when_said:
+                    if rule != intent.id.startswith("R") or (
+                        intent.details_of
+                        and (rule != intent.details_of.startswith("R") or intent.label is None)
+                    ):
+                        raise ValueError(f"invalid registry reference {intent.id} for {ref.kind}")
+                    if rule and intent.done_when_said:
                         raise ValueError(f"system intent {intent.id} has done_when_said")
                     for address in intent.evidence:
-                        if address.item not in allowed:
+                        if (
+                            address.source == "s"
+                            or address.item not in allowed
+                            or (rule and address.item != step.index)
+                        ):
                             raise ValueError(
                                 f"intent {intent.id} cites item {address.item}, expected {sorted(allowed)}"
                             )

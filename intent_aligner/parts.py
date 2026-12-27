@@ -1,4 +1,4 @@
-"""Parts of a session too long for one graph: each part's graph starts empty.
+"""Parts of a session too long for one graph: each part starts with new topics and the rules already registered.
 
 A part is a slice of the merged file in its own directory, under the merged file's
 name so that the platform prefix still picks the cutter, beside part.json, which says
@@ -18,13 +18,15 @@ from pydantic import BaseModel, ConfigDict
 
 from intent_aligner.claude_timeline import record_key
 from intent_aligner.jsonl import Record, read_jsonl
+from intent_aligner.store import Graph, StandingStore, load_standing
 from intent_aligner.units import Item, Speech, codex_rows
 
 PART_FILE = "part.json"
+INITIAL_STANDING = "standing-start.yaml"
 
 
 class Part(BaseModel):
-    """Where a part's slice comes from; `previous` is the part whose graph this one does not see.
+    """Where a part's slice comes from; `previous` is the part whose standing rules this one inherits.
 
     `first_unit` is the record the part's units start at, None when they start at the first line.
     """
@@ -43,6 +45,17 @@ def part_of(merged: Path) -> Part | None:
     """The part `merged` is the slice of, None for a corpus file."""
     path = merged.parent / PART_FILE
     return Part.model_validate_json(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def initial_standing(merged: Path) -> StandingStore:
+    """A later part must retain its starting registry even after it writes its own output."""
+    part = part_of(merged)
+    if part is None or part.previous is None:
+        return StandingStore(graph=Graph(), spans=[])
+    path = merged.parent / INITIAL_STANDING
+    if not path.is_file():
+        raise ValueError(f"{path} missing. Recut the session in a fresh output directory.")
+    return load_standing(path)
 
 
 def unit_start(merged: Path, items: Sequence[Item]) -> int:
@@ -100,6 +113,8 @@ def write_part(
     directory: Path,
     previous: Path | None,
     cut: str,
+    *,
+    standing: Path | None = None,
 ) -> Path:
     """Copy lines [begin, end) of `merged` (0-based, None for the end) into `directory`.
 
@@ -121,11 +136,17 @@ def write_part(
     )
     slice_path = directory / merged.name
     existing = directory / PART_FILE
+    if previous is not None and standing is None:
+        raise ValueError("A continuation needs the standing store at the cut.")
     if existing.exists():
         if Part.model_validate_json(existing.read_text(encoding="utf-8")) != part:
             raise ValueError(f"{directory} already holds another part; choose another directory.")
+        if standing is not None and initial_standing(slice_path) != load_standing(standing):
+            raise ValueError(f"{directory} has different standing rules. Use a fresh directory.")
         return slice_path
     directory.mkdir(parents=True, exist_ok=True)
+    if standing is not None:
+        (directory / INITIAL_STANDING).write_bytes(standing.read_bytes())
     slice_path.write_bytes(b"".join(lines[begin:stop]))
     existing.write_text(part.model_dump_json(indent=1) + "\n", encoding="utf-8")
     return slice_path
