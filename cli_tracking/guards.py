@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import ast
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Set
 from pathlib import Path
-from typing import Any
 
 from cli_tracking.agent import Rejected
+from intent_aligner.claude_schema import Classification, Schema, Shape
 
 
 def _nested(tree: Path) -> Iterator[Path]:
@@ -64,40 +64,50 @@ def functions(source: str, path: str) -> dict[str, str]:
     return result
 
 
-type Entries = dict[str, dict[str, Any]]
+type Entries = dict[str, Shape | Classification]
 
 
-def entries(raw: Any) -> Entries:
-    """Flatten the YAML before validation so lost entries can be named together."""
-    if not isinstance(raw, dict):
-        raise ValueError("expected a schema mapping")
-    result: Entries = {}
-    for shape, definition in raw.items():
-        if not isinstance(shape, str) or not isinstance(definition, dict):
-            raise ValueError("invalid shape definition")
-        result[shape] = definition
-        fields = definition.get("fields", {})
-        if not isinstance(fields, dict):
-            raise ValueError("invalid field definitions")
-        for key, field in fields.items():
-            if not isinstance(field, dict):
-                raise ValueError(f"invalid field in {shape}")
-            result[f"{shape}.{key}"] = field
+def entries(schema: Schema) -> Entries:
+    """Index both shapes and full field paths by their report names."""
+    result: Entries = dict(schema.root)
+    for name, shape in schema.root.items():
+        result.update({f"{name}.{key}": field for key, field in shape.fields.items()})
     return result
 
 
+def _allowed(old: Classification, new: Classification, unresolved: bool) -> bool:
+    if new.handling not in (old.handling, "captured"):
+        return False
+    previous, current = old.values, new.values
+    if previous == current:
+        return True
+    if not unresolved:
+        return False
+    if isinstance(previous, list):
+        return isinstance(current, list) and set(previous) < set(current)
+    if previous in ("boolean", "integer", "empty"):
+        return new.handling == "captured" and (current is None or isinstance(current, list))
+    return previous is None and old.handling == "bookkeeping" and current == "text"
+
+
 def classifications(
-    before: Entries, after: Entries, earliest: dict[str, str], release: str
+    before: Entries, after: Entries, earliest: dict[str, str], release: str, unresolved: Set[str]
 ) -> None:
-    """Preserve prior decisions, allowing promotion to capture only."""
+    """Preserve prior decisions and restrict value changes to reported violations."""
     lost = []
     for name, old in before.items():
         new = after.get(name)
         if (
             new is None
-            or any(old.get(k) != new.get(k) for k in ("owner", "since"))
-            or new.get("handling") not in (old.get("handling"), "captured")
-            or any(value not in (new.get("values") or ()) for value in (old.get("values") or ()))
+            or old.owner != new.owner
+            or old.since != new.since
+            or (
+                isinstance(old, Classification)
+                and (
+                    not isinstance(new, Classification)
+                    or not _allowed(old, new, name in unresolved)
+                )
+            )
         ):
             lost.append(name)
     if lost:
@@ -105,7 +115,7 @@ def classifications(
     wrong = [
         f"{name} since {earliest.get(name, release)}"
         for name in after.keys() - before.keys()
-        if after[name].get("since") != earliest.get(name, release)
+        if after[name].since != earliest.get(name, release)
     ]
     if wrong:
         raise Rejected(f"Incorrect first observations: {sorted(wrong)}")

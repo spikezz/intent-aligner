@@ -23,27 +23,83 @@ from cli_tracking.captured import Findings
 from cli_tracking.config import write_atomic
 from cli_tracking.cuts import cut_errors
 from cli_tracking.notice import Progress
-from intent_aligner.claude_schema import SCHEMA
+from intent_aligner.claude_schema import (
+    SCHEMA,
+    Classification,
+    Handling,
+    Schema,
+    Shape,
+    Values,
+    unclassified,
+)
 from intent_aligner.units import claude_units
 from tests.test_units import _claude_user, _write
 
 
+def _field(
+    values: Values | None = None, handling: Handling = "bookkeeping", since: str = "2.1.1"
+) -> Classification:
+    return Classification(owner="none", since=since, handling=handling, values=values, note="Demo.")
+
+
 def test_schema_protects_existing_entries_including_values() -> None:
-    field = dict(owner="none", since="2.1.1", handling="bookkeeping", values=["one", "two"])
-    old = guards.entries(
-        {"record:x": {"fields": dict.fromkeys(("a", "b", "c", "d", "e"), field)}, "record:gone": {}}
+    field = _field(["one", "two"])
+    definition = Shape(
+        owner="none",
+        since="2.1.1",
+        what="Synthetic",
+        fields=dict.fromkeys(("a", "b", "c", "d", "e"), field),
     )
-    updated = old | {
-        "record:x.a": dict(field, owner="system"),
-        "record:x.b": dict(field, since="2.1.2"),
-        "record:x.c": dict(field, handling="repeats"),
-        "record:x.d": dict(field, values=["two"]),
-    }
+    old = guards.entries(
+        Schema(
+            {"record:x": definition, "record:gone": definition.model_copy(update={"fields": {}})}
+        )
+    )
+    updated = old.copy()
+    updated.update(
+        {
+            "record:x.a": field.model_copy(update={"owner": "system"}),
+            "record:x.b": field.model_copy(update={"since": "2.1.2"}),
+            "record:x.c": field.model_copy(update={"handling": "repeats"}),
+            "record:x.d": _field(["two"]),
+        }
+    )
     del updated["record:x.e"], updated["record:gone"]
     with pytest.raises(Rejected) as exc:
-        guards.classifications(old, updated, {}, "2.1.4")
+        guards.classifications(old, updated, {}, "2.1.4", old.keys())
     assert all(name in str(exc.value) for name in set(old) - {"record:x"})
-    guards.classifications(old, old | {"record:x.a": dict(field, handling="captured")}, {}, "2.1.4")
+    guards.classifications(
+        old, old | {"record:x.a": _field(["one", "two"], "captured")}, {}, "2.1.4", set()
+    )
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "allowed"),
+    [
+        (_field(["old"]), _field(["old", "new"]), True),
+        (_field(["old"]), _field(["new"]), False),
+        (_field(["old"]), _field(None, "captured"), False),
+        (_field("integer"), _field(["one"], "captured"), True),
+        (_field("integer"), _field(["one"]), False),
+        (_field("boolean"), _field(None, "captured"), True),
+        (_field("empty"), _field(), False),
+        (_field("empty"), _field("text"), False),
+        (_field(), _field("text"), True),
+        (_field(), _field("integer"), False),
+    ],
+)
+def test_rule_changes_require_an_unresolved_field(
+    old: Classification, new: Classification, allowed: bool
+) -> None:
+    name = "record:user.origin.kind"
+    with pytest.raises(Rejected):
+        guards.classifications({name: old}, {name: new}, {}, "2.1.4", {"record:user.origin"})
+    if allowed:
+        guards.classifications({name: old}, {name: new}, {}, "2.1.4", {name})
+    else:
+        with pytest.raises(Rejected) as error:
+            guards.classifications({name: old}, {name: new}, {}, "2.1.4", {name})
+        assert name in str(error.value)
 
 
 def test_since_uses_ledger_scan_and_release_fallback(tmp_path: Path) -> None:
@@ -53,21 +109,30 @@ def test_since_uses_ledger_scan_and_release_fallback(tmp_path: Path) -> None:
     expected = {"record:new": "2.1.9", "record:new.tag": "2.1.9", "record:new.value": "2.1.10"}
     assert current.earliest == expected
     expected["record:versionless"] = "2.1.12"
-    entries = {name: dict(since=version) for name, version in expected.items()}
-    guards.classifications({}, entries, current.earliest, "2.1.12")
+    entries: guards.Entries = {name: _field(since=version) for name, version in expected.items()}
+    guards.classifications({}, entries, current.earliest, "2.1.12", set())
     with pytest.raises(Rejected, match=r"record:new\.tag since 2\.1\.9"):
         guards.classifications(
-            {}, entries | {"record:new.tag": dict(since="2.1.10")}, current.earliest, "2.1.12"
+            {},
+            entries | {"record:new.tag": _field(since="2.1.10")},
+            current.earliest,
+            "2.1.12",
+            set(),
         )
 
 
-@pytest.mark.parametrize("record", [False, True])
-def test_both_unknown_data_controls_are_required(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: bool
+@pytest.mark.parametrize("problem", ["unknown shape", "unknown field", "outside enumeration"])
+def test_all_unknown_data_controls_are_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str
 ) -> None:
-    path = _write(tmp_path, _claude_user("u", "hello"))
+    probe_path = _write(
+        tmp_path, {"type": "user", "message": {"content": "hi"}}, name="probe.jsonl"
+    )
+    path = _write(
+        tmp_path, {"type": "user", "message": {"content": "hi"}, "origin": {"kind": "human"}}
+    )
     request = candidate.Request(
-        probes=(),
+        probes=(Path(probe_path.name),),
         local=(Path(path.name),),
         hidden={},
         captured=frozenset(),
@@ -75,13 +140,18 @@ def test_both_unknown_data_controls_are_required(
         repeats=frozenset(),
         shapes=frozenset(),
     )
+    assert candidate._unknown(probe_path) is None
     assert candidate.verify(request, tmp_path).strict
-    real = claude_units
 
     def ignore_one(path: Path) -> Any:
-        if ('"type": "unknown_' in path.read_text()) == record:
+        if any(
+            reason.endswith(problem)
+            for line in path.read_text().splitlines()
+            if line
+            for reason in unclassified(json.loads(line))
+        ):
             return iter(())
-        return real(path)
+        return claude_units(path)
 
     monkeypatch.setattr(candidate, "claude_units", ignore_one)
     result = candidate.verify(request, tmp_path)
@@ -117,7 +187,7 @@ def test_missing_evidence_goes_into_pr(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     item = _report()
     names = ("record:user", "message:user.content", "record:user.cwd")
-    item.observed.samples.update(dict.fromkeys(names, "unknown"))
+    item.observed.samples.update({name: {"unknown field": "unknown"} for name in names})
     work = create_autospec(Workspace, instance=True)
     work.recheck.side_effect = lambda request: candidate.verify(request, tmp_path)
     evidence = review._recut(work, item, SCHEMA, SCHEMA)
@@ -130,7 +200,7 @@ def test_missing_evidence_goes_into_pr(tmp_path: Path, monkeypatch: pytest.Monke
         for key, field in definition.fields.items()
         if field.handling == "repeats"
     )
-    item.observed.samples[repeated] = "unknown"
+    item.observed.samples[repeated] = {"unknown field": "unknown"}
     assert repeated in review._recut(work, item, SCHEMA, SCHEMA).unprovable
     work.recheck.side_effect = None
     work.recheck.return_value = candidate.Result(
@@ -266,3 +336,102 @@ def test_disappearing_transcript_and_durable_replace(
     monkeypatch.setattr(os, "fsync", track)
     write_atomic(tmp_path / "state.json", "{}")
     assert types == [False, True]
+
+
+def test_late_violations_use_each_reason_and_only_the_offending_sample(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = _claude_user("u", "hello", origin={"kind": "human"})
+    records = [
+        *([base] * 1000),
+        dict(
+            base,
+            origin={"kind": "visitor", "producer": "private phrase"},
+            isMeta="maybe",
+            thinkingMetadata={"maxThinkingTokens": True},
+        ),
+        dict(base, origin={"kind": "another"}),
+        dict(base, origin={}),
+        dict(base, origin="broken"),
+    ]
+    calls = 0
+
+    def classify(row: dict[str, Any]) -> list[str]:
+        nonlocal calls
+        calls += 1
+        return unclassified(row)
+
+    monkeypatch.setattr(ledger, "unclassified", classify)
+    item = _report()
+    item.observed.scan([_write(tmp_path, *records)])
+    assert calls == len(records)
+    name = "record:user.origin.kind"
+    cases = item.observed.samples[name]
+    assert set(cases) == {"outside enumeration", "missing field", "expected object"}
+    assert json.loads(cases["outside enumeration"])["value"] == "visitor"
+    assert json.loads(cases["expected object"])["value"] == "broken"
+    assert name not in item.observed.classified
+    assert not item.observed.missing(SCHEMA)
+    unresolved = item.markdown().split("## Unclassified shapes and fields")[1].split("##")[0]
+    assert unresolved.count(name) == 3
+    for reason in (
+        "outside enumeration",
+        "expected boolean",
+        "expected integer",
+        "unexpected whitespace in bookkeeping",
+    ):
+        assert reason in unresolved
+    assert "private phrase" not in item.markdown()
+
+
+def test_inventory_uses_nested_wildcard_violation_and_structure(tmp_path: Path) -> None:
+    item = _report()
+    path = _write(
+        tmp_path,
+        {
+            "type": "artifact-autoreact-ledger",
+            "artifacts": {"key-one": {"threads": None}, "key-two": {"threads": "added"}},
+        },
+        {
+            "type": "attachment",
+            "version": "2.1.10",
+            "attachment": {
+                "type": "queued_command",
+                "prompt": "hi",
+                "forwardedIntent": {"source": "typed"},
+            },
+        },
+        {"type": "new-shape", "newField": True},
+    )
+    item.observed.scan([path])
+    field = "record:artifact-autoreact-ledger.artifacts.*.threads"
+    assert json.loads(item.observed.samples[field]["expected empty"])["value"] == "added"
+    assert item.observed.local_types["2.1.10"][field] == {"str", "NoneType"}
+    assert (
+        "inconsistent origin" in item.observed.samples["attachment:queued_command.forwardedIntent"]
+    )
+    assert item.observed.missing(SCHEMA) == [
+        "record:new-shape",
+        "record:new-shape.newField",
+        "record:new-shape.type",
+    ]
+    assert "unknown shape" in item.observed.samples["record:new-shape"]
+    assert "unknown field" in item.observed.samples["record:new-shape.type"]
+    assert "key-two" not in item.markdown()
+
+
+def test_probe_violation_and_nonpublic_returned_names_stay_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write(tmp_path, _claude_user("u", "hello", origin={"kind": "private phrase"}))
+    item = _report()
+    item.observed.scan([path], synthetic=True)
+    assert "outside enumeration" in item.markdown() and "private phrase" not in item.markdown()
+    bad = "record:user.origin.private name"
+    monkeypatch.setattr(ledger, "unclassified", lambda record: [bad + ": expected boolean"])
+    item = _report()
+    item.observed.scan([path])
+    assert item.observed.private_names == {bad}
+    assert bad not in item.markdown() and not item.observed.samples
+    assert item.observed.hidden[path] == {0}

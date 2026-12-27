@@ -65,15 +65,21 @@ class Report:
             self.notes,
             "",
         ]
-        for heading, samples in (
-            ("Unclassified shapes and fields", self.observed.samples),
-            ("First observations already classified", self.observed.classified),
-        ):
-            lines.extend(["## " + heading, ""])
-            lines.extend(
-                [f"- `{name}` — `{value}`" for name, value in sorted(samples.items())] or ["None."]
-            )
-            lines.append("")
+        lines.extend(["## Unclassified shapes and fields", ""])
+        lines.extend(
+            [
+                f"- `{name}` — {reason} — `{value}`"
+                for name, reasons in sorted(self.observed.samples.items())
+                for reason, value in sorted(reasons.items())
+            ]
+            or ["None."]
+        )
+        lines.extend(["", "## First observations already classified", ""])
+        lines.extend(
+            [f"- `{name}` — `{value}`" for name, value in sorted(self.observed.classified.items())]
+            or ["None."]
+        )
+        lines.append("")
         lines.extend(["## Earliest observed versions", ""])
         for name in sorted(self.observed.samples):
             lines.append(f"- {name} since {self.observed.earliest.get(name, self.version)}")

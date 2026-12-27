@@ -13,7 +13,8 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 from cli_tracking.captured import Findings, by_size, check
 from cli_tracking.cuts import Diagnostic, cut_errors
-from cli_tracking.transcripts import rows, visible
+from cli_tracking.transcripts import encode_line, record_lines, resolve, visible
+from intent_aligner.claude_schema import SCHEMA, objects
 from intent_aligner.jsonl import Record
 from intent_aligner.units import claude_units
 
@@ -48,39 +49,67 @@ class Result(BaseModel):
     findings: Findings | None
 
 
+def _break_enumeration(row: Record, token: str) -> str | None:
+    for shape, obj in objects(row.data):
+        definition = SCHEMA.root.get(shape)
+        if definition is None:
+            continue
+        for key, field in definition.fields.items():
+            if not isinstance(field.values, list):
+                continue
+            for path, _ in resolve(obj, key):
+                parent = obj
+                for part in path[:-1]:
+                    parent = parent[part]
+                parent[path[-1]] = token
+                return f"{shape}.{key}: outside enumeration"
+    return None
+
+
 def _unknown(path: Path) -> bool | None:
-    row = next(
-        (entry for entry in rows(path) if isinstance(entry, Record) and "type" in entry.data), None
-    )
-    if row is None:
-        return None
+    token = "unknown_" + uuid4().hex
+    checked_names = False
     with path.open("rb") as source:
         lines = list(source)
     with tempfile.TemporaryDirectory() as directory:
-        for index in range(2):
-            token = "unknown_" + uuid4().hex
-            target = Path(directory) / f"check-{index}.jsonl"
+        target = Path(directory) / path.name
+
+        def rejected(expected: str) -> bool:
             with target.open("wb") as stream:
-                if index == 0:
-                    stream.writelines(lines)
-                    stream.write(b"\n" + json.dumps({"type": token}).encode() + b"\n")
-                else:
-                    lines[row.line] = json.dumps({**row.data, token: True}).encode() + b"\n"
-                    stream.writelines(lines)
+                stream.writelines(lines)
             try:
                 list(claude_units(target))
             except ValueError as exc:
-                if "unclassified" not in str(exc).lower() or token not in str(exc):
-                    return False
+                return "unclassified" in str(exc).lower() and expected in str(exc)
             except Exception:
                 return False
-            else:
-                return False
-    return True
+            return False
+
+        for index, group in record_lines(path):
+            for row in group:
+                if "type" not in row.data:
+                    continue
+                if not checked_names:
+                    lines.append(b"\n" + json.dumps({"type": token}).encode() + b"\n")
+                    if not rejected(f"record:{token}: unknown shape"):
+                        return False
+                    lines.pop()
+                    original = lines[index]
+                    row.data[token] = True
+                    lines[index] = encode_line(group)
+                    if not rejected(f".{token}: unknown field"):
+                        return False
+                    del row.data[token]
+                    lines[index] = original
+                    checked_names = True
+                if expected := _break_enumeration(row, token):
+                    lines[index] = encode_line(group)
+                    return rejected(expected)
+    return None
 
 
 def verify(request: Request, directory: Path) -> Result:
-    """Check baseline cuts and both unknown-data controls before accepting any proof."""
+    """Check baseline cuts and unknown types, fields and enumeration values before accepting any proof."""
     probes = [directory / p for p in request.probes]
     local = [directory / p for p in request.local]
     hidden = {directory / p: lines for p, lines in request.hidden.items()}

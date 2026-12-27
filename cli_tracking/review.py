@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import attrs
 from pydantic import BaseModel, ConfigDict, TypeAdapter
-from yaml import YAMLError, safe_load
+from yaml import YAMLError
 
 from cli_tracking import guards
 from cli_tracking.agent import (
@@ -30,7 +30,7 @@ from cli_tracking.config import Config, claude_home, write_atomic
 from cli_tracking.network import BACKOFF, transient
 from cli_tracking.notice import Progress
 from cli_tracking.report import CHANGELOG, Report
-from intent_aligner.claude_schema import Schema
+from intent_aligner.claude_schema import Schema, Values
 from scripts.privacy_check import content_findings
 
 REVIEW_PREFIX = "cli-review-"
@@ -174,6 +174,7 @@ class Evidence:
     free_text: tuple[str, ...] = ()
     unprovable: tuple[str, ...] = ()
     changed_tests: tuple[str, ...] = ()
+    loosened: tuple[tuple[str, Values | None, Values | None], ...] = ()
 
 
 def _test_changes(tree: Path, start: str) -> tuple[str, ...]:
@@ -207,12 +208,15 @@ def _recut(work: Workspace, report: Report, schema: Schema, before: Schema) -> E
     names = set(report.observed.samples)
     shapes = set(schema.root) - before.root.keys()
     fields = {}
+    loosened = []
     for shape, definition in schema.root.items():
         if shape in names:
             shapes.add(shape)
         for key, field in definition.fields.items():
             name = f"{shape}.{key}"
             prior = before.root.get(shape)
+            if prior and (old := prior.fields.get(key)) and old.values != field.values:
+                loosened.append((name, old.values, field.values))
             if (
                 name in names
                 or not prior
@@ -254,13 +258,15 @@ def _recut(work: Workspace, report: Report, schema: Schema, before: Schema) -> E
     unknown = findings.absent.union(
         n for n, v in (findings.captured | findings.repeats).items() if v == "no occurrence"
     )
-    return Evidence(tuple(sorted(set(findings.free_text))), tuple(sorted(unknown)))
+    return Evidence(
+        tuple(sorted(set(findings.free_text))), tuple(sorted(unknown)), loosened=tuple(loosened)
+    )
 
 
 def _covered(work: Workspace, report: Report) -> bool:
     """Check coverage on the actual base or PR head, including the candidate cuts."""
     schema = Schema.load(work.tree / SCHEMA_PATH)
-    if any(schema.missing(shape, fields) for shape, fields in report.observed.shapes.items()):
+    if report.observed.missing(schema):
         return False
     try:
         _recut(work, report, schema, schema)
@@ -285,10 +291,15 @@ def _verify(
     snapshot = _run(tree, "git", "write-tree")
     progress.step = "核对新类型和字段的分类"
     try:
-        raw = safe_load((tree / SCHEMA_PATH).read_text())
-        current = guards.entries(raw)
-        guards.classifications(protected, current, report.observed.earliest, report.version)
-        schema = Schema.model_validate(raw)
+        schema = Schema.load(tree / SCHEMA_PATH)
+        current = guards.entries(schema)
+        guards.classifications(
+            protected,
+            current,
+            report.observed.earliest,
+            report.version,
+            report.observed.samples.keys(),
+        )
     except (ValueError, YAMLError, OSError, TypeError) as exc:
         raise Rejected(f"Invalid schema: {str(exc)[:3000]}") from exc
     problem = answer.check(report, schema)
@@ -371,6 +382,21 @@ def _cell(value: str) -> str:
 
 def _description(report: Report, answer: Answer, prior: str, evidence: Evidence) -> str:
     lines = [_neutral(" ".join(answer.summary.split())), ""]
+    if evidence.loosened:
+        reasons = {row.name: row.reason for row in answer.classifications}
+        lines.extend(
+            [
+                "## Loosened checks, please verify",
+                "",
+                "| Name | Old rule | New rule | Reason |",
+                "|---|---|---|---|",
+            ]
+        )
+        for name, old, new in evidence.loosened:
+            lines.append(
+                f"| `{_cell(name)}` | `{_cell(json.dumps(old))}` | `{_cell(json.dumps(new))}` | {_cell(reasons[name])} |"
+            )
+        lines.append("")
     for title, names in (
         ("Not provable, please check", evidence.unprovable),
         ("Bookkeeping fields containing free text", evidence.free_text),
@@ -578,9 +604,8 @@ def review(config: Config, report: Report, report_path: Path, progress: Progress
                 progress.ready = True
                 return
         start = head
-        initial = safe_load((work.tree / SCHEMA_PATH).read_text())
-        before = Schema.model_validate(initial)
-        protected = guards.entries(initial)
+        before = Schema.load(work.tree / SCHEMA_PATH)
+        protected = guards.entries(before)
         agent = Agent(work)
         published = False
         try:

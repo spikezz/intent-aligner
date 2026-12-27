@@ -161,8 +161,8 @@ for key in ("tone", "language"):
         values["message:user"]["fields"].setdefault(key, dict(field("user", "captured", note),since=since))
     decide(name, "user", "captured", note, key == "tone")
     if mode != "unproven" and (mode != "repair-capture" or "resume" in args):
-        start = '    content = record["message"]["content"]\n    origin = '
-        extra = f'    if "{key}" in record["message"]:\n        yield UserMessage(source=_source(record), body=str(record["message"]["{key}"]), queued=False, images=())\n'
+        start = '        yield from _emit(record, parts(record), state)\n\n\ndef _event'
+        extra = f'        if "{key}" in record["message"]:\n            yield UserMessage(source=_source(record), body=str(record["message"]["{key}"]), queued=False, images=())\n'
         if extra not in code:
             code = code.replace(start, extra + start)
     if key == "language":
@@ -179,6 +179,8 @@ if "record:probe-state" in prompt:
     for key in ("type", "version", "caption"):
         note = "A local display label."
         fields[key] = field("none", "bookkeeping", note)
+        if key == "caption":
+            fields[key]["values"] = "text"
         decide("record:probe-state."+key, "none", "bookkeeping", note)
     values.setdefault("record:probe-state", {"what":"Local state.", "owner":"none","since":release,"fields":fields})
     decide("record:probe-state", "none", None, "Local state.")
@@ -187,9 +189,26 @@ if "record:probe-state" in prompt:
             print('\n\ndef test_probe_state(tmp_path: Path) -> None:', file=out)
             print('    row = {"type": "probe-state", "caption": "short preview"}', file=out)
             print('    assert list(claude_units(_write(tmp_path, row))) == []', file=out)
+if mode == "origin":
+    name = "record:user.origin.kind"
+    assert name in prompt and "outside enumeration" in prompt and '"value": "visitor"' in prompt
+    field = values["record:user"]["fields"]["origin.kind"]
+    if "visitor" not in field["values"]:
+        field["values"].append("visitor")
+    decide(name, field["owner"], field["handling"], "A visitor supplies human speech.")
+    if "resume" in args:
+        speech = Path("intent_aligner/claude_speech.py")
+        start = '    origin = (row.get("origin") or {}).get("kind")\n'
+        speech.write_text(speech.read_text().replace(start,start+'    if origin == "visitor":\n        origin = "human"\n'))
+    if "def test_visitor(" not in tests.read_text():
+        with tests.open("a") as out:
+            print('\n\ndef test_visitor(tmp_path: Path) -> None:', file=out)
+            print('    row = _claude_user("u", "hello", origin={"kind":"visitor"})', file=out)
+            print('    assert _texts(list(claude_units(_write(tmp_path, row)))) == [("user_message","hello")]', file=out)
 if mode in ("cut", "local-cut"):
     if "resume" in args:
-        code = code.replace('_USER_WRAPPER_PREFIXES = (', '_USER_WRAPPER_PREFIXES = ("<sample_injected>",')
+        speech = Path("intent_aligner/claude_speech.py")
+        speech.write_text(speech.read_text().replace('_IDE = (', '_IDE = ("<sample_injected>",'))
     if "def test_wrapper(" not in tests.read_text():
         with tests.open("a") as out:
             print('\n\ndef test_wrapper(tmp_path: Path) -> None:', file=out)
@@ -324,6 +343,8 @@ def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Rig:
         "intent_aligner/claude_cut.py",
         "intent_aligner/claude_timeline.py",
         "intent_aligner/claude_relay.py",
+        "intent_aligner/claude_speech.py",
+        "intent_aligner/claude_queue.py",
         "intent_aligner/merge.py",
         "intent_aligner/parts.py",
         "intent_aligner/jsonl.py",
@@ -484,7 +505,7 @@ def test_release_without_news_then_idle(
     [
         ("missing", "Still unclassified"),
         ("ci", "remote lint failure"),
-        ("cut", "unknown tag"),
+        ("cut", "ValueError in intent_aligner.claude_timeline.scan:"),
     ],
 )
 def test_local_and_remote_repairs_resume_the_original_thread(
@@ -496,8 +517,8 @@ def test_local_and_remote_repairs_resume_the_original_thread(
     assert "resume" in second[0] and second[0][-2:] == ["thread-one", "-"]
     assert feedback in second[1]
     if mode == "cut":
-        assert "unknown tag" in rig.report()
-        assert "intent_aligner/claude_cut.py" in _git(
+        assert "ValueError in intent_aligner.claude_timeline.scan:" in rig.report()
+        assert "intent_aligner/claude_speech.py" in _git(
             Path(rig.config.repo_url), "diff", "--name-only", "main", rig.pr()["headRefName"]
         )
     assert len((rig.root / "checks").read_text().splitlines()) == (2 if mode == "ci" else 1)
@@ -675,18 +696,20 @@ def test_closed_shape_and_field_names() -> None:
         },
     }
     assert unclassified(record) == [
-        "block:user:text.extra",
-        "block:user:new",
-        "block:user:new.type",
-        "block:user:new.x",
-        "block:user:new.y",
+        "block:user:text.extra: unknown field",
+        "block:user:new: unknown shape",
+        "block:user:new.type: unknown field",
+        "block:user:new.x: unknown field",
+        "block:user:new: unknown shape",
+        "block:user:new.type: unknown field",
+        "block:user:new.y: unknown field",
     ]
-    assert "attachment:file.name" in unclassified(
+    assert "attachment:file.name: unknown field" in unclassified(
         {"type": "attachment", "attachment": {"type": "file", "name": "x"}}
     )
     assert unclassified({"type": "system", "subtype": "turn_duration", "x": 0}) == [
-        "record:system.x",
-        "system:turn_duration.x",
+        "record:system.x: unknown field",
+        "system:turn_duration.x: unknown field",
     ]
 
 
@@ -842,6 +865,8 @@ def test_ready_pr_already_covers_the_observed_fields(rig: Rig) -> None:
 
 def test_agent_and_checker_share_the_path_contract() -> None:
     assert all(rule in RULES for rule in ALLOWED_PATHS)
+    assert all(f"claude_{module}.py" in RULES for module in ("speech", "queue", "relay"))
+    assert "Enumerations may only gain entries" in RULES and "values: text" in RULES
     assert "intent_aligner/claude_cut.py" in RULES and "intent_aligner/claude_timeline.py" in RULES
     assert "tests/test_claude_capture.py" in RULES and "tests/test_units.py" not in RULES
     assert "never null" in RULES and "Relays never change authorship" in RULES
@@ -901,13 +926,16 @@ def test_local_cut_alone_starts_and_repairs_a_review(rig: Rig) -> None:
     assert "0 个新类型或字段、1 个切分错误" in rig.notices[0]
     assert '"install"' not in (rig.root / "commands").read_text()
     first, second = rig.calls()
-    assert "unknown tag" in first[1]
-    assert "unknown tag" in second[1].split("Fix this failure.")[-1]
+    assert "ValueError in intent_aligner.claude_timeline.scan:" in first[1]
+    assert (
+        "ValueError in intent_aligner.claude_timeline.scan:"
+        in second[1].split("Fix this failure.")[-1]
+    )
     assert main.read_text() == original
     (log,) = (rig.config.data_dir / "reports").glob("*.local.log")
     assert log.stat().st_mode & 0o777 == 0o600
-    assert str(main) in log.read_text() and "private-id" in log.read_text()
-    assert "<sample_injected>" in log.read_text()
+    assert str(main) in log.read_text() and "unknown tag" in log.read_text()
+    assert "unknown tag" not in first[1] + second[1]
     public = first[1] + second[1] + rig.report() + rig.pr()["body"] + rig.notices[0]
     for private in ("<sample_injected>", "private-id", "private-session", "personal words"):
         assert private not in public
@@ -1160,3 +1188,27 @@ def test_large_recheck_uses_one_readonly_mount_and_stdin(
     assert work.recheck(request).strict
     with pytest.raises(ValidationError):
         candidate.Request.model_validate(request.model_dump() | {"local": ("../private.jsonl",)})
+
+
+def test_new_origin_needs_work_until_the_candidate_actually_cuts_it(rig: Rig) -> None:
+    project = rig.root / ".claude/projects/demo"
+    project.mkdir(parents=True)
+    (project / "local.jsonl").write_text(
+        '{"type":"user","origin":{"kind":"human"},"message":{"content":"hi"}}\n'
+        '{"type":"user","origin":{"kind":"visitor"},"message":{"content":"private sentence"}}\n'
+    )
+    rig.state().write_text('{"processed":["2.1.10"]}')
+    assert rig.run("origin") == 0, rig.notices
+    first, repair = rig.calls()
+    assert (
+        "ValueError in intent_aligner.claude_timeline.scan:"
+        in repair[1].split("Fix this failure.")[-1]
+    )
+    assert "Unknown origin.kind" not in repair[1]
+    body = rig.pr()["body"]
+    section, table = body.split("## Claude Code 2.1.10 classifications")
+    assert "Loosened checks, please verify" in section
+    assert "A visitor supplies human speech." in section
+    assert section.count('"human"') == 2 and section.count('"visitor"') == 1
+    assert "record:user.origin.kind" in section and "record:user.origin.kind" in table
+    assert "private sentence" not in body + rig.report() + first[1] + repair[1]

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import tempfile
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
@@ -17,7 +16,7 @@ from uuid import uuid4
 import attrs
 from pydantic import BaseModel, ConfigDict
 
-from cli_tracking.transcripts import rows
+from cli_tracking.transcripts import encode_line, record_lines, resolve, rows
 from intent_aligner.claude_schema import SCHEMA, objects
 from intent_aligner.jsonl import Record
 from intent_aligner.units import Item, Segmentable, claude_units
@@ -80,6 +79,7 @@ def _cut(path: Path) -> tuple[Item, ...] | None:
 class _Occurrence:
     path: Path
     line: int
+    part: int
     position: int
     key: str
     leaf: LeafPath
@@ -114,54 +114,65 @@ class _Evidence:
     free: set[str] = attrs.Factory(set)
     repeated: dict[str, Outcome] = attrs.Factory(dict)
 
+    def _values(
+        self, path: Path, shapes: set[str], wanted: dict[str, set[str]]
+    ) -> Iterator[tuple[str, Record, int, tuple[str, ...], Any]]:
+        for row in rows(path):
+            if not isinstance(row, Record):
+                continue
+            for index, (shape, obj) in enumerate(objects(row.data)):
+                if shape in shapes:
+                    self.seen.add(shape)
+                for key in wanted.get(shape, ()):
+                    for concrete, raw in resolve(obj, key):
+                        name = f"{shape}.{key}"
+                        self.seen.add(name)
+                        yield name, row, index, concrete, raw
+
     def sample(
         self, paths: Iterable[Path], shapes: set[str]
     ) -> dict[str, dict[LeafPath, _Samples]]:
         wanted: dict[str, set[str]] = defaultdict(set)
         for name in self.captured | self.repeats | self.bookkeeping:
-            shape, key = name.rsplit(".", 1)
+            shape, key = name.split(".", 1)
             wanted[shape].add(key)
         samples: dict[str, dict[LeafPath, _Samples]] = defaultdict(dict)
         for path in paths:
             counts: dict[tuple[str, LeafPath, bool], int] = defaultdict(int)
             texts: tuple[str, ...] | None = None
-            for row in rows(path):
-                if not isinstance(row, Record):
-                    continue
-                for index, (shape, obj) in enumerate(objects(row.data)):
-                    if shape in shapes:
-                        self.seen.add(shape)
-                    if shape not in wanted:
-                        continue
-                    for key in wanted[shape].intersection(obj):
-                        name = f"{shape}.{key}"
-                        self.seen.add(name)
-                        for leaf, value in _leaves(obj[key]):
-                            text = isinstance(value, str) and any(c.isspace() for c in value)
-                            if name in self.captured:
-                                route = tuple(0 if isinstance(k, int) else k for k in leaf)
-                                bucket = samples[name].setdefault(route, _Samples())
-                                slot = (name, route, text)
-                                if counts[slot] < _ATTEMPTS:
-                                    bucket.offer(
-                                        _Occurrence(path, row.line, index, key, leaf, counts[slot]),
-                                        text,
-                                    )
-                                    counts[slot] += 1
-                            elif text and isinstance(value, str):
-                                if name in self.bookkeeping:
-                                    self.free.add(name)
-                                    break
-                                if texts is None:
-                                    items = _cut(path)
-                                    if items is None and not path.exists():
-                                        continue
-                                    texts = tuple(" ".join(t.split()) for t in _text(items or ()))
-                                words = " ".join(value.split())
-                                if words:
-                                    self.repeated.setdefault(name, "proven")
-                                    if not any(words in t for t in texts):
-                                        self.repeated[name] = "not proven"
+            for name, row, index, concrete, raw in self._values(path, shapes, wanted):
+                for leaf, value in _leaves(raw):
+                    text = isinstance(value, str) and any(c.isspace() for c in value)
+                    if name in self.captured:
+                        # Only the path below the matched field distinguishes wildcard children.
+                        route = tuple(0 if isinstance(k, int) else k for k in leaf)
+                        slot = (name, route, text)
+                        if counts[slot] < _ATTEMPTS:
+                            hit = _Occurrence(
+                                path,
+                                row.line,
+                                row.part,
+                                index,
+                                concrete[0],
+                                concrete[1:] + leaf,
+                                counts[slot],
+                            )
+                            samples[name].setdefault(route, _Samples()).offer(hit, text)
+                            counts[slot] += 1
+                    elif text and isinstance(value, str):
+                        if name in self.bookkeeping:
+                            self.free.add(name)
+                            break
+                        if texts is None:
+                            items = _cut(path)
+                            if items is None and not path.exists():
+                                continue
+                            texts = tuple(" ".join(t.split()) for t in _text(items or ()))
+                        words = " ".join(value.split())
+                        if words:
+                            self.repeated.setdefault(name, "proven")
+                            if not any(words in t for t in texts):
+                                self.repeated[name] = "not proven"
         return samples
 
 
@@ -178,24 +189,25 @@ def _session(path: Path, hits: list[_Occurrence], scratch: Path, require_marker:
 
     wanted = {h.line for h in hits}
     records = {}
-    for entry in rows(copy):
-        if isinstance(entry, Record) and entry.line in wanted:
-            records[entry.line] = entry
+    for line, group in record_lines(copy):
+        if line in wanted:
+            records[line] = group
             if len(records) == len(wanted):
                 break
 
     def cut(row: Record) -> tuple[Item, ...] | None:
         original = lines[row.line]
-        lines[row.line] = json.dumps(row.data, separators=(",", ":")).encode() + b"\n"
+        lines[row.line] = encode_line(records[row.line])
         with copy.open("wb") as stream:
             stream.writelines(lines)
         lines[row.line] = original
         return _cut(copy)
 
     for hit in hits:
-        row = records.get(hit.line)
-        if row is None:
+        group = records.get(hit.line, [])
+        if hit.part >= len(group):
             continue
+        row = group[hit.part]
         _, obj = list(objects(row.data))[hit.position]
         original = obj[hit.key]
         marker = f"[capture-{uuid4().hex}]"
@@ -208,7 +220,7 @@ def _session(path: Path, hits: list[_Occurrence], scratch: Path, require_marker:
                     break
                 rendered = row.data.pop("rendered")
             # Reserializing a salvaged record drops the torn prefix. Match that on both sides.
-            before = cut(row) if raw or row.salvaged else baseline
+            before = cut(row) if raw or row.salvaged or len(group) > 1 else baseline
             obj[hit.key] = changed
             after = cut(row)
             obj[hit.key] = original
