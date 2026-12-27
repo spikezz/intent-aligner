@@ -39,6 +39,7 @@ from intent_aligner.llm import (
 from intent_aligner.segment import MessageSegments, Segment
 from intent_aligner.store import (
     UNASSIGNED_FILE,
+    AggregateNode,
     Edge,
     EvidenceEntry,
     IntentNode,
@@ -2130,3 +2131,43 @@ def test_expanding_a_short_push_keeps_its_digest_address(monkeypatch: pytest.Mon
     )
     assert "O001（记录 R0） 的原文" in c.prompts[0]
     assert records[1].edges[0].evidence == (Address(0, "d", 0, 6),)
+
+
+def test_approval_needs_no_model_and_replays_on_the_call_aggregate() -> None:
+    signal = UserSignal(source=_source("s"), signal="approval", text="Approved", tool_use_id="c1")
+    items: list[Item] = [_call("c1"), signal, _result("c1")]
+    stores = Stores(merged_file="demo", items=items)
+    prompts: list[str] = []
+    done = _assignments(items, {}, FULL, _new_then_first(prompts), signal=_not_asked, stores=stores)
+    assert len(prompts) == 1 and done[1].attempts == 0 and done[1].topic == "T001"
+    node = stores.topic_nodes("T001")["G001"]
+    assert isinstance(node, AggregateNode) and node.approved_tool_use_ids == ("c1",)
+    replayed = Stores(merged_file="demo", items=items)
+    assert _assignments(items, {}, FULL, _not_asked, done=done, stores=replayed) == []
+    assert replayed.stores == stores.stores
+    assert "approved_tool_use_ids" in dump_store(stores.stores["T001"])
+
+
+@pytest.mark.parametrize("separate_topic", [False, True])
+def test_correction_gets_intents_and_approves_the_original_call(separate_topic: bool) -> None:
+    correction = UserSignal(
+        source=_source("s"), signal="correction", text="Final: blue", tool_use_id="c1"
+    )
+    items: list[Item] = [_call("c1"), correction, _result("c1")]
+    stores = Stores(merged_file="demo", items=items)
+    intent = {"text": "Choose blue", "evidence": "blue", "explicit": True, "note": ""}
+    ask = _Script(json.dumps({"intents": [intent]}))
+    topic = (
+        _Script('{"topic":"NEW","title":"Write"}', '{"topic":"NEW","title":"Color"}')
+        if separate_topic
+        else _new_then_first([])
+    )
+    done = _assignments(items, {}, FULL, topic, signal=ask, stores=stores)
+    assert len(ask.prompts) == 1 and "【用户修改】\nFinal: blue" in ask.prompts[0]
+    assert done[1].topic == ("T002" if separate_topic else "T001")
+    assert done[1].intents[0].label == "Choose blue"
+    node = stores.topic_nodes("T001")["G001"]
+    assert isinstance(node, AggregateNode) and node.approved_tool_use_ids == ("c1",)
+    replayed = Stores(merged_file="demo", items=items)
+    _assignments(items, {}, FULL, _not_asked, done=done, stores=replayed, signal=_not_asked)
+    assert replayed.stores == stores.stores

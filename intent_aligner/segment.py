@@ -37,7 +37,7 @@ from intent_aligner.llm import (
     TruncatedReply,
     capped_review,
 )
-from intent_aligner.units import SPEAKER_NAMES, Item, Segmentable, SystemRules
+from intent_aligner.units import Item, Segmentable, SystemRules, speaker_label
 from intent_aligner.window import PROMPT_BUDGET, Count, Digests, ToolCompression, window_text
 
 MAX_ATTEMPTS = 4
@@ -186,7 +186,7 @@ def build_prompt(header: str, window: str, message: Segmentable, start: int, fee
         f"<规则来源>\n{message.name}\n{message.heading}\n</规则来源>"
         if isinstance(message, SystemRules)
         else f"<此前的对话>\n{window}\n</此前的对话>",
-        f"<说话的一方>\n{SPEAKER_NAMES[message.speaker]}\n</说话的一方>",
+        f"<说话的一方>\n{speaker_label(message)}\n</说话的一方>",
         f"<已处理>\n{message.body[:start]}\n</已处理>",
         f"<剩余>\n{message.body[start:]}\n</剩余>",
     ]

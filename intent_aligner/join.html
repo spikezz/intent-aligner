@@ -101,7 +101,7 @@ function blockElements(key, name) {
       const matches = candidates ? "\n另一块的同角色候选 " + (candidates.join("、") || "无") : "";
       elements.push({group: "nodes", data: {id: at(id), parent: box, kind, color: cssVar("--" + kind),
         label: `${id} · ${title}\n${lines.join("\n")}`, h: 2 * PAD + LINE_PX * (lines.length + 1),
-        full: `${name}的 ${id}（${title}）\n${n.label ?? ""}` + matches}, classes: "leaf " + key});
+        full: `${name}的 ${id}（${title}）\n${nodeDetails(n)}` + matches}, classes: "leaf " + key});
     }
     for (const e of g.edges)
       elements.push({group: "edges", data: {id: at(`${e.from}->${e.to}:${e.relation}`), source: at(e.from), target: at(e.to), label: e.relation,

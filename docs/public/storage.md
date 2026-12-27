@@ -15,7 +15,7 @@
 ## 节点和关系
 
 意图节点 `intent` 带 `actor`（`user`、`ai` 或 `system`）及 `label`。系统规则常驻，永远不会完成。用户和 AI 说出来就已经做成的意图（告知、说明、建议、汇报、提问）另带 `done_when_said: true`。
-工具聚合 `aggregate` 表示一组操作的目的，`aggregate_observation` 记录该聚合的最新结果。
+工具聚合 `aggregate` 表示一组操作的目的。`approved_tool_use_ids` 按批准顺序列出调用编号，包含用户修改后批准的调用。即使修改意图归入其他 topic，批准仍记在原调用的聚合上。`aggregate_observation` 记录该聚合的最新结果。
 每条推送都有独立的 `observation`，即使没有边也写入图谱。`origin` 是 `system` 或 `task_notification`，`source.uuid` 指向原记录，`label` 保存 D 的摘要。失败时用第一级摘要并标记 `needs_review`。处理失败的工具结果也保留为独立观测，来源带 `tool_use_id`，归入 `system`。
 
 | 关系 | 含义 |
@@ -44,8 +44,12 @@
 ## 来源和段落
 
 段落类型是 `user_text`、`ai_text`、`system_text`、`tool_calls` 或 `user_signal`。
+切分后的 `user_signal.signal` 取值为 `interrupt`、`rejection`、`approval` 或 `correction`。修改信号通过 `tool_use_id` 指向原调用，`text` 保存改动内容。同一决定只产生一次信号。提问工具的答案和备注写进 `user_message.body`，缺少选项时回答行留空。
+
+转发的 `user_message` 仍属于用户。`relay.via` 保留渠道的原始 `source` 或 `bridge`，`relay.sender` 依次取 `user`、`user_id`、`sender_id`，缺失时为空。`relay.envelope` 原样保存 `channel` 起始标签或整个 `bridge_context` 块。普通消息的 `relay` 为空。`image_path` 加入 `images`。分段字符位置以去掉封装后的正文为准，封装不参与证据定位。
+
 来源包含合并文件、会话编号、时间戳，以及消息编号或工具调用编号。
-规则段的 `source` 还保存文件路径、技能名或风格名 `name` 和标题路径 `heading`（以 ` / ` 分隔，首个标题之前为空）。规则键在原记录 UUID 后追加 `#rule-N`，N 从 1 开始，在整条记录内按去重前的顺序编号。同一记录的第二条及后续推送追加 `#push-N`。按键回查原记录时移除这些后缀。
+规则段的 `source` 还保存文件路径、技能名或风格名 `name` 和标题路径 `heading`（以 ` / ` 分隔，首个标题之前为空）。规则键在原记录 UUID 后追加 `#rule-N`，N 从 1 开始，在整条记录内按去重前的顺序编号。同一记录的第二条及后续推送追加 `#push-N`，第二条及后续发言追加 `#speech-N`。无 UUID 的记录按类型、会话和原文件行号定位。损坏行另带文件标识。按键回查原记录时移除这些后缀。
 发言和规则段落的 `chars` 使用左闭右开的字符区间；意图引用记录证据、是否明示及推断说明。
 成功切分的段落可以有空的 `intents`。整次发言或整节规则只有一段且没有意图时，`assignments.jsonl` 中的 `placeholder` 为真，topic 文件保留这段原文。未能定位结尾的段落标记为 `needs_review`。
 每次发言或每节规则的字符区间必须连续覆盖全文。原文、来源编号和证据都可能包含个人信息，不应作为公开样例。

@@ -6,7 +6,8 @@ their call's topic, and later segments of a rule, which inherit the section's
 first assignment even after a restart.
 
 A unit on the intent path then gets its intents: a text segment's from segmentation,
-a tool call's from level-1 compression, a user signal's from call A. Call B matches
+a tool call's from level-1 compression, an interruption, rejection or correction's
+from call A. Approvals inherit the call's topic without a model request. Call B matches
 intents against the registry entries of the same actor; call G files each tool-call intent under
 an aggregate, the only form tool calls take in the graph, and call L matches it
 against that aggregate's tool-call intents, so a repeated one keeps its id. The code gives new nodes
@@ -139,6 +140,7 @@ from intent_aligner.units import (
     ToolCall,
     UserSignal,
     conversation_units,
+    speaker_label,
 )
 from intent_aligner.window import (
     COMPRESSION_BATCH,
@@ -207,7 +209,7 @@ T_SCHEMA = {
 _A_TASK = "判断用户的一个信号表达了什么意图"
 
 _A_INTRO = """\
-用户信号是用户不打字而表达的态度，有两种。一种是用户按 ESC 中断 AI，记录里留下 [Request interrupted by user]。另一种是用户拒绝 AI 的一个工具调用，记录里留下以 The user doesn't want to 开头的信息；如果用户还写了话，话附在 the user said: 后面。"""
+中断包括用户停止正在执行的调用、按 ESC 或立即发送排队消息。拒绝表示用户没有允许这次调用。修改表示用户改动了 AI 的编辑提议或计划后才批准，判断意图时看用户改了什么、最终批准了什么。以信号标签为准，系统模板可能把中断也写成拒绝。用户另写的话和已选答案保存在后续用户消息里。"""
 
 _A_CONTEXT = f"""\
 <header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个信号所属的 topic；unit 是这个信号的类型和时间；graph 是这个 topic 的意图图谱，nodes 是已经登记的意图（编号、发出者、标准文本），edges 是它们之间的关系。{EVIDENCE_NOTE}
@@ -221,7 +223,7 @@ A_SYSTEM_PROMPT = answer_prompt(
     _A_INTRO,
     _A_CONTEXT,
     f"""\
-回答 intents：用户通过这个信号表达的意图，每个意图一项，没有意图时是空列表。信号本身通常只说明用户要 AI 停下或不要这样做，停下来针对的是什么、为什么，要靠此前的对话推断。用户在信号之后接着发的消息另外处理，这里只写这个信号本身表达的意图。每项回答五项：
+回答 intents：用户通过这个信号表达的意图，每个意图一项，没有意图时是空列表。中断和拒绝通常只说明用户要 AI 停下或不要这样做，停下来针对的是什么、为什么，要靠此前的对话推断。用户在信号之后接着发的消息另外处理，这里只写这个信号本身表达的意图。每项回答五项：
 - text：意图，一句完整的话，用此前的对话把“这个”“那里”换成具体的事，脱离对话也能看懂。
 - evidence：这个意图在 <当前单元> 原文里的依据，原样摘录。可以用 … 省略中间的部分，但被 … 分开的每个片段都必须原样出现在原文里，并且按原文的先后顺序排列。
 - explicit：用户写的话里说出了这个意图就是 true；意图要靠此前的对话或常识推断时是 false。
@@ -853,6 +855,14 @@ def extract_units(
                     "the conversation or its segments changed, so start a new --out."
                 )
             into_stores(stores, step, record)
+        elif isinstance(step.unit, UserSignal) and step.unit.signal == "approval":
+            call = step.unit.tool_use_id
+            assert call is not None
+            record = Assignment(unit=ref, topic=call_topics.get(call), attempts=0)
+            if not stores.aggregates_of(call):
+                record = _review(record, "Approved call has no aggregate in this part.")
+            into_stores(stores, step, record)
+            yield record
         else:
             window = _Round(in_force=compressions, ask=asks.round)
             if isinstance(step.unit, TextSegment):
@@ -1228,7 +1238,10 @@ def _compress_oldest(low: int, index: int, rounds: int, context: _Context, windo
     used = 0
     for position in range(window_start(items, low, rounds), index):
         item = items[position]
-        if isinstance(item, Speech) and batch:
+        if batch and (
+            isinstance(item, Speech)
+            or (isinstance(item, UserSignal) and item.signal == "correction")
+        ):
             break
         if is_tool_record(item) and covering(position, window.in_force) is None:
             batch.append(position)
@@ -2216,7 +2229,7 @@ def render_unit(unit: Unit, digests: Digests) -> str:
         f"</当前段落>{body[segment.end :]}"
     )
     images = "".join(f"\n[图片] {path}" for path in unit.item.images)
-    return f"【{SPEAKER_NAMES[unit.item.speaker]}】\n{marked}{images}"
+    return f"【{speaker_label(unit.item)}】\n{marked}{images}"
 
 
 def write_topic_files(out: Path, topics: Sequence[TopicEntry], stores: Stores) -> None:

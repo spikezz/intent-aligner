@@ -34,6 +34,7 @@ EXACT_FILES = {
     "scripts/privacy_check.py",
     "examples/sessions.example.yaml",
     "examples/topic.yaml",
+    "intent_aligner/claude_schema.yaml",
     "intent_aligner/py.typed",
     "intent_aligner/graph_layout.js",
     "intent_aligner/join.html",

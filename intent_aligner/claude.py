@@ -4,13 +4,58 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
+import re
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
 import attrs
 
-from intent_aligner.jsonl import Record, read_jsonl
+from intent_aligner.claude_schema import unclassified
+from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
+
+
+def aside_records(path: Path) -> Iterator[Record | DamagedLine]:
+    """Keep the last side question and its reply, excluding the copied conversation."""
+    exchange: list[Record] = []
+    damage: list[DamagedLine] = []
+    for row in read_jsonl(path):
+        if isinstance(row, DamagedLine):
+            damage.append(row)
+            continue
+        record = row.data
+        if record.get("type") in ("user", "assistant") and (unknown := unclassified(record)):
+            raise ValueError(
+                f"{path}:{row.line} has unclassified Claude data: {', '.join(unknown)}. "
+                "See docs/public/cli-tracking.md."
+            )
+        content = record.get("message", {}).get("content")
+        if record.get("type") == "user" and not record.get("isMeta"):
+            if isinstance(content, list):
+                if not content or any(block["type"] != "text" for block in content):
+                    continue
+                content = "\n".join(block["text"] for block in content)
+            question = re.sub(
+                r"^<system-reminder[^>]*>.*?</system-reminder>\s*",
+                "",
+                content,
+                count=1,
+                flags=re.DOTALL,
+            )
+            if not question:
+                continue
+            message = {**record["message"], "content": question}
+            exchange = [
+                attrs.evolve(row, data={**record, "message": message, "isSidechain": False})
+            ]
+        elif exchange and record.get("type") == "assistant":
+            blocks = [b for b in content if b["type"] == "text"]
+            if blocks:
+                message = {**record["message"], "content": blocks}
+                exchange.append(attrs.evolve(row, data={**record, "message": message}))
+    selected: list[DamagedLine | Record] = [*damage, *exchange]
+    yield from sorted(selected, key=lambda item: item.line)
+
 
 CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
 
@@ -60,7 +105,9 @@ def group_forks(seeds: Iterable[ClaudeSession], projects: Path) -> list[list[Cla
 
     while pending:
         needles = {
-            f'"uuid":"{_first_message_uuid(s.transcript)}"'.encode(): s.session_id for s in pending
+            f'"uuid":"{uuid}"'.encode(): s.session_id
+            for s in pending
+            if (uuid := _first_message_uuid(s.transcript)) is not None
         }
         pending = []
         for path in transcripts:
@@ -97,17 +144,27 @@ def copy_key(record: dict[str, Any]) -> str | None:
     return None
 
 
-def _first_message_uuid(transcript: Path) -> str:
+def _first_message_uuid(transcript: Path) -> str | None:
+    damaged = False
     for item in read_jsonl(transcript):
-        if isinstance(item, Record) and item.data.get("type") in ("user", "assistant"):
+        if isinstance(item, DamagedLine):
+            damaged = True
+        elif item.data.get("type") in ("user", "assistant"):
             return str(item.data["uuid"])
+    if damaged:
+        return None
     raise ValueError(f"No user/assistant message in {transcript}; cannot detect forks of it.")
 
 
 def _first_timestamp(transcript: Path) -> str:
+    damaged = False
     for item in read_jsonl(transcript):
-        if isinstance(item, Record) and "timestamp" in item.data:
+        if isinstance(item, DamagedLine):
+            damaged = True
+        elif "timestamp" in item.data:
             return str(item.data["timestamp"])
+    if damaged:
+        return "1970-01-01T00:00:00Z"
     raise ValueError(f"No timestamped record in {transcript}.")
 
 

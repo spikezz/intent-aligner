@@ -61,6 +61,7 @@ class AggregateNode(BaseModel):
 
     type: Literal["aggregate"] = "aggregate"
     label: str = Field(min_length=1)
+    approved_tool_use_ids: tuple[str, ...] | None = None
 
 
 class ObservationSource(BaseModel):
@@ -165,7 +166,7 @@ class SpanSource(BaseModel):
     """Where a span's content is in the merged conversation.
 
     Text and signals use UUID keys. A rule carries its name and heading path.
-    Tool spans name their calls by id and a rejection names the rejected call.
+    Tool spans and signals about a call identify it by its tool use id.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -315,6 +316,7 @@ class _Call:
     """What a tool call's result is paired with: the call's text and its aggregates."""
 
     text: str
+    topic: str | None
     aggregates: frozenset[str]
 
 
@@ -546,6 +548,13 @@ class Stores:
         self, topic: str | None, signal: UserSignal, intents: list[SpanIntent], needs_review: bool
     ) -> str:
         """A user signal always stands alone; returns its span's id."""
+        if signal.signal in ("approval", "correction"):
+            call = signal.tool_use_id
+            assert call is not None
+            proposal = self._calls.get(call)
+            # Call T can assign a correction to a different topic from the original call.
+            if proposal is not None and proposal.topic is not None:
+                self._approve(proposal.topic, call, proposal.aggregates)
         source = self._source(signal.source.session, signal.source.timestamp.isoformat())
         update = {"uuid": signal.source.uuid, "tool_use_id": signal.tool_use_id}
         span = self._span(
@@ -558,6 +567,15 @@ class Stores:
         self._append(topic, span)
         self._open_tool_span = None
         return span.id
+
+    def _approve(self, topic: str, call: str, aggregates: frozenset[str]) -> None:
+        for aggregate in aggregates:
+            node = self.topic_nodes(topic)[aggregate]
+            assert isinstance(node, AggregateNode)
+            approved = node.approved_tool_use_ids or ()
+            if call not in approved:
+                updated = node.model_copy(update={"approved_tool_use_ids": (*approved, call)})
+                self._add_node(topic, aggregate, updated)
 
     def add_tool_call(
         self,
@@ -573,6 +591,7 @@ class Stores:
         The merge compares `aggregates`, the level of what the user says; a joined call
         adds its id, its text and every one of its tool-call intents.
         """
+        self._calls[call.tool_use_id] = _Call(text=call.text, topic=topic, aggregates=aggregates)
         last = self._open_tool_span
         if (
             last is not None
@@ -596,7 +615,6 @@ class Stores:
             )
             self.stores[topic] = self.stores[topic].model_copy(update={"spans": spans})
             self._open_tool_span = attrs.evolve(last, item_index=item_index)
-            self._calls[call.tool_use_id] = _Call(text=call.text, aggregates=aggregates)
             return joined.id
         source = self._source(call.source.session, call.source.timestamp.isoformat())
         span = self._span(
@@ -614,7 +632,6 @@ class Stores:
                 topic=topic, position=position, aggregates=aggregates, item_index=item_index
             )
         )
-        self._calls[call.tool_use_id] = _Call(text=call.text, aggregates=aggregates)
         return span.id
 
     def check_coverage(self, message: Segmentable) -> None:

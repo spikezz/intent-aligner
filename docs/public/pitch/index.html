@@ -859,13 +859,13 @@ kbd { font: inherit; color: var(--muted); border: 1px solid var(--faint); border
         <div class="num">01</div>
         <div class="name">Cut into <em>units</em></div>
         <div class="name-zh">Cut into units<span>code</span></div>
-        <div class="desc">Cut in time order into five kinds of unit: user messages, AI turns, user signals (interrupts, refusals), tool calls and observations.</div>
+        <div class="desc">Keep messages, AI turns, rules, signals, calls and observations in order. Signals include interruptions, refusals, approvals and corrections.</div>
       </div>
       <div class="stage rise" style="animation-delay:0.67s">
         <div class="num">02</div>
         <div class="name">Compress <em>each tool call</em></div>
         <div class="name-zh">First-level compression<span>model · parallel</span></div>
-        <div class="desc">For each tool call: what it is trying to achieve and what it acts on. For each result: one sentence saying what it says.</div>
+        <div class="desc">Identify each call’s intent and targets. Summarize the result in light of any user correction.</div>
       </div>
       <div class="stage rise" style="animation-delay:0.79s">
         <div class="num">03</div>
@@ -891,14 +891,14 @@ kbd { font: inherit; color: var(--muted); border: 1px solid var(--faint); border
       </div>
       <div class="call rise" style="animation-delay:1.24s">
         <div class="letter">T<span>topic</span></div>
-        <div class="who">all units</div>
+        <div class="who">units needing a topic</div>
         <div class="q">Which matter in the conversation does this unit belong to?</div>
         <div class="out">existing topic or NEW</div>
       </div>
       <div class="call rise" style="animation-delay:1.33s">
         <div class="letter">A<span>signal</span></div>
         <div class="who">user signals</div>
-        <div class="q">What intent does the user's interrupt or refusal express?</div>
+        <div class="q">What intent does the user's interruption, refusal or correction express?</div>
         <div class="out">list of intents, may be empty</div>
       </div>
       <div class="call rise" style="animation-delay:1.42s">

@@ -7,6 +7,7 @@ from collections import Counter
 
 import pytest
 
+from intent_aligner.claude import aside_records
 from intent_aligner.corpus import TOOL_ROOT, CorpusIndex, MergedConversation
 from intent_aligner.jsonl import Record, read_jsonl
 
@@ -46,7 +47,10 @@ def test_each_source_keeps_its_line_order(
     last: dict[object, int] = {}
     for row in rows:
         line = int(str(row["line"]))
-        assert line > last.get(row["file"], -1), f"{conv.merged_file}: {row} out of order"
+        previous = last.get(row["file"], -1)
+        assert line > previous or (line == previous and row["salvaged"]), (
+            f"{conv.merged_file}: {row} out of order"
+        )
         last[row["file"]] = line
 
 
@@ -55,7 +59,12 @@ def test_records_are_accounted_for(
 ) -> None:
     conv, rows = merged
     files = sorted({str(r["file"]) for r in rows})
-    parsed = sum(isinstance(item, Record) for f in files for item in read_jsonl(TOOL_ROOT / f))
+    parsed = 0
+    for name in files:
+        path = TOOL_ROOT / name
+        reader = aside_records if path.name.startswith("agent-aside_question-") else read_jsonl
+        parsed += sum(1 for _ in reader(path))
+    assert sum("missing" in r for r in rows) == len(conv.damaged)
     got = (len(rows), conv.records, parsed - conv.copies_dropped)
     assert got[0] == got[1] == got[2], f"{conv.merged_file}: written/indexed/expected {got}"
 
@@ -82,7 +91,17 @@ def test_fork_copies_resolve_to_the_parent(
         for item in read_jsonl(CORPUS / "raw" / "claude" / f"{sid}.jsonl"):
             if isinstance(item, Record) and "uuid" in item.data:
                 owner.setdefault(item.data["uuid"], rank[sid])
-    stolen = [r for r in rows if r["uuid"] and owner[r["uuid"]] < rank[str(r["session"])]]
+        for path in (CORPUS / "raw" / "claude" / sid / "subagents").glob(
+            "agent-aside_question-*.jsonl"
+        ):
+            for item in aside_records(path):
+                if isinstance(item, Record):
+                    owner.setdefault(item.data["uuid"], rank[sid])
+    stolen = [
+        r
+        for r in rows
+        if r["uuid"] and "missing" not in r and owner[r["uuid"]] < rank[str(r["session"])]
+    ]
     assert not stolen, (
         f"{conv.merged_file}: {len(stolen)} copies kept instead of originals, e.g. {stolen[:2]}"
     )

@@ -10,6 +10,7 @@ import pytest
 
 from intent_aligner.corpus import TOOL_ROOT
 from intent_aligner.extract import header_block, into_stores, walk
+from intent_aligner.intent import Intent
 from intent_aligner.join import load_block, seam_window
 from intent_aligner.llm import LLM_HOME
 from intent_aligner.replay import (
@@ -31,7 +32,9 @@ from intent_aligner.replay import (
 from intent_aligner.segment import MessageSegments, Segment
 from intent_aligner.store import Stores
 from intent_aligner.units import claude_units
-from intent_aligner.window import Digests, PushedDigest
+from intent_aligner.window import CallDigest, Digests, PushedDigest, ResultDigest
+from tests.test_claude_capture import _call as _tool_call
+from tests.test_claude_capture import _result as _tool_result
 from tests.test_extract import _assignments, _new_then_first, _rule_answer
 from tests.test_live import make_run
 from tests.test_segment import _Script
@@ -493,3 +496,56 @@ def test_replay_and_join_keep_rules_in_graphs_and_out_of_rounds(tmp_path: Path) 
         "【用户】\nGo.",
         "【系统】\nready",
     ]
+
+
+def test_relay_envelope_is_available_separately_on_segment_and_loop_jobs(tmp_path: Path) -> None:
+    directory = make_run(tmp_path / "relay")
+    tag = '<channel source="telegram" user="Kai" chat_id="private">'
+    _write(directory, _claude_user("u", tag + "Go.</channel>"), name="claude-demo.jsonl")
+    part = Segment(start=0, end=3, text="Go.", intents=[], attempts=1)
+    (directory / "segments.jsonl").write_text(
+        MessageSegments(uuid="u", segments=[part]).model_dump_json() + "\n"
+    )
+    page = build_page(parse_run(directory))
+    seg, loop = page.jobs
+    assert seg.speaker == "用户，经 telegram 转达，发送者 Kai"
+    assert seg.text == "Go." and seg.speaker in loop.text
+    assert seg.envelope == loop.envelope == tag
+    assert "private" not in loop.text and "private" not in seg.text
+
+
+def test_empty_bridge_has_details_but_no_segment(tmp_path: Path) -> None:
+    directory = make_run(tmp_path / "empty")
+    envelope = "<bridge_context>\nsender_id: 8\n</bridge_context>"
+    _write(directory, _claude_user("u", envelope + "\n\n"), name="claude-demo.jsonl")
+    page = build_page(parse_run(directory))
+    assert page.jobs == []
+    assert page.empty_relays == {1: ("用户，经 bridge 转达，发送者 8", envelope)}
+
+
+def test_correction_in_replay_has_its_own_label_and_marks_the_aggregate(tmp_path: Path) -> None:
+    directory = make_run(tmp_path / "correction")
+    path = _write(
+        directory,
+        _tool_call("Write", content="draft"),
+        _tool_result("saved", toolUseResult={"content": "final", "userModified": True}),
+        name="claude-demo.jsonl",
+    )
+    call = CallDigest(
+        tool_use_id="tx",
+        intents=[Intent(text="Write a draft", evidence="draft", explicit=True, note="")],
+        targets="draft",
+    )
+    result = ResultDigest(tool_use_id="tx", summaries=["saved"])
+    digests = Digests(calls={"tx": call}, results={"tx": result})
+    (directory / "digests.jsonl").write_text(
+        call.model_dump_json() + "\n" + result.model_dump_json() + "\n"
+    )
+    records = _assignments(list(claude_units(path)), {}, digests, _new_then_first([]))
+    (directory / "extract" / "assignments.jsonl").write_text(
+        "".join(a.model_dump_json() + "\n" for a in records)
+    )
+    page = build_page(parse_run(directory))
+    correction = next(job for job in page.jobs if job.id == "unit:1")
+    assert correction.label == "用户修改" and "Final: final" in correction.text
+    assert page.graphs[1].nodes["G001"]["approved_tool_use_ids"] == ["tx"]

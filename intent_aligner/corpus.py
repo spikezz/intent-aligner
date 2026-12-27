@@ -96,6 +96,19 @@ def _build_claude(seeds: list[SessionSeed], corpus: Path) -> list[MergedConversa
             if session.sidecar_dir:
                 _mirror_tree(session.sidecar_dir, raw / session.sidecar_dir.name)
             sources.append(Source(session_id=session.session_id, path=target, label=_rel(target)))
+            if session.sidecar_dir:
+                for aside in sorted(
+                    (session.sidecar_dir / "subagents").glob("agent-aside_question-*.jsonl")
+                ):
+                    copy = raw / session.sidecar_dir.name / "subagents" / aside.name
+                    sources.append(
+                        Source(
+                            session_id=session.session_id,
+                            path=copy,
+                            label=_rel(copy),
+                            reader=claude.aside_records,
+                        )
+                    )
         group_seeds = [by_id[s.session_id] for s in group if s.session_id in by_id]
         results.append(_merge_group("claude", group_seeds, sources, corpus, claude.copy_key))
     return results

@@ -59,14 +59,16 @@ from intent_aligner.parts import PART_FILE, Part, unit_start
 from intent_aligner.segment import Segment
 from intent_aligner.store import IntentNode, Stores, completed
 from intent_aligner.units import (
-    SPEAKER_NAMES,
     Item,
     Observation,
     Segmentable,
     Speech,
     SystemRules,
     ToolCall,
+    UserMessage,
+    UserSignal,
     conversation_units,
+    speaker_label,
 )
 from intent_aligner.window import Digests, load_digests, round_entry
 
@@ -1218,10 +1220,15 @@ class Job(BaseModel):
     column: int
     after: list[str]
     speaker: str = ""
+    envelope: str | None = None
     route: list[str] = []
     text: str = ""
     log: list[str] = []
     record: Any
+
+
+def _envelope(item: Item) -> str | None:
+    return item.relay.envelope if isinstance(item, UserMessage) and item.relay else None
 
 
 def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> list[Job]:
@@ -1282,7 +1289,8 @@ def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> l
                     label=f"{part.start}–{part.end}",
                     column=columns[index],
                     after=previous,
-                    speaker=SPEAKER_NAMES[item.speaker],
+                    speaker=speaker_label(item),
+                    envelope=_envelope(item),
                     text=item.body,
                     record=part.model_dump(mode="json"),
                 )
@@ -1311,7 +1319,10 @@ def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> l
             Job(
                 id=f"unit:{position}",
                 stage="LOOP",
-                label=block.split("\n", 2)[-1][:40],
+                label=window.displayed_source(index, step.unit, digests)[0]
+                if isinstance(step.unit, UserSignal)
+                else block.split("\n", 2)[-1][:40],
+                envelope=_envelope(items[index]),
                 column=columns[index],
                 after=[f"unit:{position - 1}"] if position else [],
                 route=route,
@@ -1336,6 +1347,8 @@ def _route(unit: Unit, record: Assignment, stores: Stores) -> list[str]:
     decides whether the unit has intents at all.
     """
     store = stores.stores.get(record.topic) if record.topic is not None else None
+    if isinstance(unit, UserSignal) and unit.signal == "approval":
+        return []
     if isinstance(unit, Observation):
         return ["D"] if unit.tool_use_id is not None else ["T", "D"]
     if isinstance(unit, ToolCall):
@@ -1458,7 +1471,8 @@ class Page(BaseModel):
     """What the page's script reads; systems, schemas and rules are stored once per ask.
 
     `graphs` has one change per extract unit with a record; `files` names
-    the file each stage writes its records to.
+    the file each stage writes its records to. `empty_relays` maps rounds without
+    a segment to their sender label and envelope.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -1474,6 +1488,7 @@ class Page(BaseModel):
     window_rounds: int
     calls: list[Attempt]
     jobs: list[Job]
+    empty_relays: dict[int, tuple[str, str]]
     graphs: list[GraphChange]
     topics: dict[str, str]
     files: dict[str, str]
@@ -1524,7 +1539,8 @@ def build_page(run: Run) -> Page:
                     column=column,
                     label=offset + "–…",
                     after=[],
-                    speaker=SPEAKER_NAMES[message.speaker],
+                    speaker=speaker_label(message),
+                    envelope=_envelope(message),
                     text=message.body,
                     record={"start": int(offset) if offset.isdecimal() else None, "end": None},
                 )
@@ -1542,6 +1558,11 @@ def build_page(run: Run) -> Page:
         window_rounds=conversation.window_rounds,
         calls=judge(calls, conversation),
         jobs=jobs,
+        empty_relays={
+            number: (speaker_label(item), item.relay.envelope)
+            for item, number in positions.values()
+            if isinstance(item, UserMessage) and item.relay and not item.body
+        },
         graphs=graph_changes(run, conversation),
         topics={a.topic: a.new_title for a in conversation.assignments if a.topic and a.new_title},
         files={

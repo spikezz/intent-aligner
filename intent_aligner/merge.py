@@ -5,7 +5,7 @@ from __future__ import annotations
 import heapq
 import json
 from collections.abc import Callable, Iterator, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,7 @@ class Source:
     session_id: str
     path: Path
     label: str
+    reader: Callable[[Path], Iterator[Record | DamagedLine]] = read_jsonl
 
 
 @attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
@@ -35,7 +36,7 @@ class SourceDamage:
 
 @attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
 class MergeResult:
-    """`records` counts written lines; fork copies and unrecoverable damage are not in it."""
+    """`records` counts written lines, including placeholders for lost records."""
 
     records: int
     copies_dropped: int
@@ -60,12 +61,17 @@ def merge(sources: Sequence[Source], out: Path, copy_key: CopyKey | None) -> Mer
 
     streams = [_keyed(i, s, damage) for i, s in enumerate(sources)]
     with out.open("w", encoding="utf-8") as f:
-        for _, index, record in heapq.merge(*streams, key=lambda item: (item[0], item[1])):
+        for stamp, index, record in heapq.merge(*streams, key=lambda item: (item[0], item[1])):
+            source = sources[index]
+            if isinstance(record, DamagedLine):
+                marker = missing_record(record, source.session_id, source.label, stamp)
+                f.write(json.dumps(marker) + "\n")
+                records += 1
+                continue
             key = copy_key(record.data) if copy_key else None
             if key is not None and any(key in keys for keys in keys_by_source[:index]):
                 copies_dropped += 1
                 continue
-            source = sources[index]
             provenance = {
                 "session": source.session_id,
                 "file": source.label,
@@ -82,14 +88,29 @@ def merge(sources: Sequence[Source], out: Path, copy_key: CopyKey | None) -> Mer
     )
 
 
+def missing_record(damage: DamagedLine, session: str, file: str, stamp: datetime) -> dict[str, Any]:
+    """Give a missing source line a stable identity independent of its merged position."""
+    return {
+        "uuid": f"missing:{session}:{Path(file).stem}:{damage.line}",
+        "timestamp": stamp.isoformat(),
+        "_merge": {
+            "session": session,
+            "file": file,
+            "line": damage.line,
+            "salvaged": False,
+            "missing": damage.notice,
+        },
+    }
+
+
 def _copy_keys(source: Source, copy_key: CopyKey) -> set[str]:
-    keys = (copy_key(item.data) for item in read_jsonl(source.path) if isinstance(item, Record))
+    keys = (copy_key(item.data) for item in source.reader(source.path) if isinstance(item, Record))
     return {k for k in keys if k is not None}
 
 
 def _keyed(
     index: int, source: Source, damage: list[SourceDamage]
-) -> Iterator[tuple[datetime, int, Record]]:
+) -> Iterator[tuple[datetime, int, Record | DamagedLine]]:
     """Attach a monotonic sort key to each record of one file.
 
     The key is the running maximum timestamp, because heapq.merge needs sorted
@@ -98,12 +119,11 @@ def _keyed(
     child's header rows do not jump ahead of its parent's history.
     """
     current: datetime | None = None
-    waiting: list[Record] = []
-    for item in read_jsonl(source.path):
+    waiting: list[Record | DamagedLine] = []
+    for item in source.reader(source.path):
         if isinstance(item, DamagedLine):
             damage.append(SourceDamage(label=source.label, damaged=item))
-            continue
-        stamp = item.data.get("timestamp")
+        stamp = item.data.get("timestamp") if isinstance(item, Record) else None
         if not isinstance(stamp, str):
             if current is None:
                 waiting.append(item)
@@ -116,5 +136,7 @@ def _keyed(
             yield current, index, held
         waiting.clear()
         yield current, index, item
-    if waiting:
+    if waiting and not any(isinstance(row, DamagedLine) for row in waiting):
         raise ValueError(f"{source.path} has no timestamped record; cannot place it in time.")
+    for held in waiting:
+        yield datetime.fromtimestamp(0, UTC), index, held
