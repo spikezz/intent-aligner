@@ -17,7 +17,6 @@ from typing import Any, Literal
 import attrs
 from pydantic import BaseModel, ConfigDict, computed_field
 
-from intent_aligner.extract import walk_so_far
 from intent_aligner.parts import part_of
 from intent_aligner.replay import (
     GRAPH_LIBRARIES,
@@ -26,7 +25,8 @@ from intent_aligner.replay import (
     parse_run,
     write_atomic,
 )
-from intent_aligner.units import Actor, AIThinking, Speech, SystemRules, conversation_units
+from intent_aligner.saved_run import block_stop, require_complete
+from intent_aligner.units import Actor, Speech, SystemRules, conversation_units
 from intent_aligner.window import round_entry, round_start
 
 TEMPLATE = Path(__file__).with_name("join.html")
@@ -91,6 +91,7 @@ class SeamEntry(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     block: Literal["earlier", "later"]
+    in_block: bool
     item: int
     topics: list[str]
     text: str
@@ -146,22 +147,19 @@ def _session_span(merged: Path, conversation: Conversation) -> tuple[int, int]:
     return offset, len(session) - 1
 
 
-def _block_end(conversation: Conversation) -> int:
-    """Include trailing thinking before the next round or at the end of the session."""
-    end = (
-        conversation.unit_items[len(conversation.assignments) - 1]
-        if conversation.assignments
-        else conversation.start - 1
-    )
-    while end + 1 < len(conversation.items) and isinstance(conversation.items[end + 1], AIThinking):
-        end += 1
-    return end
-
-
 def load_block(directory: Path) -> _Loaded:
     """Fold the block's graph changes into the graphs it ended with."""
     run = parse_run(directory)
     conversation = Conversation.load(run)
+    stop = block_stop(run.extract, conversation.items)
+    require_complete(
+        conversation.items,
+        conversation.start,
+        stop,
+        conversation.segments,
+        conversation.digests,
+        conversation.assignments,
+    )
     offset, session_last_item = _session_span(run.merged, conversation)
     nodes: dict[str, dict[str, Any]] = {}
     edges: dict[str, dict[str, Any]] = {}
@@ -182,7 +180,7 @@ def load_block(directory: Path) -> _Loaded:
         directory=str(directory),
         session=run.merged.stem,
         first_item=offset + conversation.start,
-        last_item=offset + _block_end(conversation),
+        last_item=offset + stop - 1,
         session_last_item=session_last_item,
         topics={
             topic: TopicGraph(
@@ -200,17 +198,16 @@ def _seam_entries(
 ) -> list[SeamEntry]:
     """The entries of the block's items[low:high], each tagged with the topics its units went to."""
     conversation = loaded.conversation
-    steps = walk_so_far(
-        conversation.items, conversation.segments, conversation.digests, conversation.start
-    )
     topics: dict[int, list[str]] = {}
-    for step, record in zip(steps, conversation.assignments, strict=False):
-        if record.topic is not None and record.topic not in topics.setdefault(step.index, []):
-            topics[step.index].append(record.topic)
+    for step, record in conversation.assigned:
+        key = record.topic or "unassigned"
+        if key not in topics.setdefault(step.index, []):
+            topics[step.index].append(key)
     return [
         SeamEntry(
             block=block,
             item=loaded.offset + index,
+            in_block=loaded.block.first_item <= loaded.offset + index <= loaded.block.last_item,
             topics=topics.get(index, []),
             text=round_entry(conversation.items[index], conversation.digests),
         )
@@ -227,10 +224,11 @@ def seam_window(earlier: _Loaded, later: _Loaded) -> list[SeamEntry]:
     last_round = round_start(first, end - 1)
     second = later.conversation.items
     start = later.conversation.start
-    openings = (i for i in range(start, len(second)) if isinstance(second[i], Speech))
+    stop = later.block.last_item - later.offset + 1
+    openings = (i for i in range(start, stop) if isinstance(second[i], Speech))
     # A session can start with rules and pushes before its first round.
     next(openings, None)
-    next_round = next(openings, len(second))
+    next_round = next(openings, stop)
     return [
         *_seam_entries(earlier, "earlier", last_round, end),
         *_seam_entries(later, "later", start, next_round),

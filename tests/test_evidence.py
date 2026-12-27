@@ -89,13 +89,16 @@ def test_invalid_address_rejected(address: list[object]) -> None:
 def test_equal_text_from_different_items_keeps_distinct_ids(tmp_path: Path) -> None:
     stores = Stores(merged_file="demo", items=TIMELINE)
     stores.open_topic("T001")
-    for n, i in enumerate([0, 4, 0]):
+    stores.register_intent("T001", "I001", "Check", "user", False)
+    for i in [0, 4, 0]:
+        group = stores.next_aggregate_id()
+        stores.register_aggregate("T001", group, "Work")
         stores.add_edges(
             "T001",
             [
                 Edge.model_validate(
                     {
-                        "from": f"G{n}",
+                        "from": group,
                         "to": "I001",
                         "relation": "serves",
                         "evidence": [[i, "r", 0, 1]],

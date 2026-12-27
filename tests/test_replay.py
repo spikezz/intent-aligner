@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import attrs
 import pytest
 
 from intent_aligner.compress import compress_conversation
 from intent_aligner.corpus import TOOL_ROOT
 from intent_aligner.evidence import Address
-from intent_aligner.extract import header_block, into_stores, walk
+from intent_aligner.extract import header_block, into_stores
 from intent_aligner.intent import Intent
 from intent_aligner.join import build_join, load_block, seam_window
 from intent_aligner.llm import LLM_HOME
@@ -20,6 +22,7 @@ from intent_aligner.replay import (
     Call,
     Conversation,
     Exchange,
+    Page,
     ask_rules,
     build_page,
     graph_changes,
@@ -30,17 +33,26 @@ from intent_aligner.replay import (
     parse_run,
     read_exchange,
     readable,
+    render,
 )
+from intent_aligner.saved_run import SavedRunMismatch
 from intent_aligner.segment import MessageSegments, Segment
 from intent_aligner.store import Stores
-from intent_aligner.units import AIThinking, claude_units
-from intent_aligner.window import CallDigest, Digests, PushedDigest, ResultDigest, ThinkingDigest
+from intent_aligner.units import claude_units
+from intent_aligner.window import (
+    CallDigest,
+    Digests,
+    PushedDigest,
+    ResultDigest,
+    ThinkingDigest,
+    load_digests,
+)
 from tests.test_claude_capture import _assistant, _text, _thinking
 from tests.test_claude_capture import _call as _tool_call
 from tests.test_claude_capture import _result as _tool_result
 from tests.test_compress import _explicit
 from tests.test_extract import _assignments, _new_then_first, _rule_answer
-from tests.test_live import make_run
+from tests.test_live import check_browser, make_run
 from tests.test_segment import _Script
 from tests.test_units import _attachment, _claude_user, _system, _write
 
@@ -76,9 +88,9 @@ def _empty() -> Conversation:
         digests=Digests(),
         segments={},
         assignments=[],
-        units=[],
-        unit_items=[],
-        round_of={},
+        compressions=[],
+        steps=[],
+        assigned=[],
         window_rounds=2,
     )
 
@@ -228,9 +240,7 @@ def test_graph_changes_add_up_to_the_final_graphs() -> None:
         kept = [e for e in edges.get(change.topic, []) if e not in change.removed_edges]
         edges[change.topic] = kept + change.edges
     stores = Stores(merged_file=str(run.merged), items=conversation.items)
-    for step, record in zip(
-        walk(conversation.items, conversation.segments), conversation.assignments, strict=False
-    ):
+    for step, record in conversation.assigned:
         into_stores(stores, step, record)
     graphs = {
         topic: store.meta.graph.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -319,8 +329,8 @@ def test_reused_digests_and_segments_bring_their_calls(tmp_path: Path) -> None:
 def test_gave_up_is_scoped_to_the_attempted_round_and_its_unit(subject: str, ask: str) -> None:
     from attrs import evolve
 
-    from intent_aligner.extract import Assignment, UnitRef
     from intent_aligner.replay import _expansion_gave_up
+    from intent_aligner.saved_run import Assignment, UnitRef
     from intent_aligner.segment import Segment
 
     reason = f"call {ask[7:]} expansion round 2 gave no valid answer: invalid JSON"
@@ -627,16 +637,385 @@ def test_thinking_alone_is_visible_even_without_a_model_call(tmp_path: Path) -> 
     assert [t.label for t in page.timeline] == ["AI 的思考"]
 
 
-def test_join_note_names_the_thinking_at_the_seam(tmp_path: Path) -> None:
-    first = make_run(tmp_path / "first")
-    second = make_run(tmp_path / "second")
+def test_join_note_names_the_thinking_at_the_seam(cut_directory: Path, tmp_path: Path) -> None:
+    second = tmp_path / "second"
+    shutil.copytree(cut_directory, second)
     script = second / "run.sh"
-    script.write_text(script.read_text().replace("claude-demo", "claude-next"))
+    text = script.read_text().replace(str(cut_directory), str(second))
+    script.write_text(text.replace("claude-demo", "claude-next"))
     (second / "claude-demo.jsonl").rename(second / "claude-next.jsonl")
-    _write(first, _assistant(_thinking("Unfinished")), name="claude-demo.jsonl")
-    digest = ThinkingDigest(uuid="a", summaries=["Unfinished"])
-    (first / "digests.jsonl").write_text(digest.model_dump_json() + "\n")
-    frame = build_join(first, second).frames[-1]
-    assert frame.seam[0].text == "【AI 的思考】\nUnfinished"
+    frame = build_join(cut_directory, second).frames[-1]
+    assert "【AI 的思考】\nPlan" in [entry.text for entry in frame.seam]
     assert "AI 的思考" in frame.note
-    assert AIThinking.digest_key.__doc__
+
+
+@pytest.mark.parametrize(
+    "change", ["shift", "extra", "thinking", "push", "speech", "obsolete", "actor"]
+)
+def test_saved_prefix_is_checked_by_all_readers(
+    tmp_path: Path, change: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+
+    from intent_aligner import extract
+    from intent_aligner.live import Snapshots
+
+    directory = make_run(tmp_path / "saved")
+    run = parse_run(directory)
+    source = [
+        _attachment("instructions", "r", files=[{"path": "Demo.md", "content": "A. B."}]),
+        _claude_user("u", "Stop!"),
+        _system("scheduled_task_fire", "p", content="ready"),
+    ]
+    _write(directory, *source, name=run.merged.name)
+    digest = PushedDigest(uuid="p", summaries=["ready"])
+    run.digests.write_text(digest.model_dump_json() + "\n")
+    segments: dict[str, list[Segment]] = {}
+    records = _assignments(
+        list(claude_units(run.merged)),
+        segments,
+        Digests(pushed={"p": digest}),
+        _new_then_first([]),
+        segment=_Script(*map(_rule_answer, ["A.", "B.", "Stop!"])),
+    )
+    data = [a.model_dump(mode="json") for a in records]
+    if change == "shift":
+        segments["r#rule-1"].pop()
+    elif change == "extra":
+        data.append(data[-1])
+    elif change == "thinking":
+        _write(
+            directory, *source[:1], _assistant(_thinking("Plan")), *source[1:], name=run.merged.name
+        )
+        thought = ThinkingDigest(uuid="a", summaries=["Plan"])
+        with run.digests.open("a") as out:
+            print(thought.model_dump_json(), file=out)
+    elif change == "push":
+        data[-1]["observations"] = []
+    elif change == "speech":
+        data[2]["observations"] = data[-1]["observations"]
+    elif change == "obsolete":
+        data[-1]["pending_text"] = "ready"
+    else:
+        data[2]["intents"][0].update(id="I001", label=None, done_when_said=False)
+    run.segments.write_text(
+        "".join(
+            MessageSegments(uuid=k, segments=v).model_dump_json() + "\n"
+            for k, v in segments.items()
+            if v
+        )
+    )
+    (run.extract / "assignments.jsonl").write_text("".join(json.dumps(a) + "\n" for a in data))
+    args = argparse.Namespace(
+        backend="hive",
+        model="demo",
+        effort="low",
+        stream=False,
+        digests=run.digests,
+        window_rounds=2,
+    )
+    monkeypatch.setattr(
+        extract, "asker", lambda *a, **kw: lambda _: pytest.fail("unexpected model call")
+    )
+    for reader in (
+        lambda: build_page(run),
+        lambda: load_block(directory),
+        Snapshots(directory, directory / "page.html").refresh,
+        lambda: extract._run_part(args, run.merged, run.extract, run.segments),
+        lambda: extract._roll_back(
+            run.extract,
+            list(claude_units(run.merged)),
+            segments,
+            load_digests(run.digests),
+            0,
+            1,
+            run.merged,
+        ),
+    ):
+        with pytest.raises(SavedRunMismatch, match="--out"):
+            reader()
+    assert not (run.extract / "run.log").exists()
+
+
+@pytest.mark.parametrize("body", ["speech", "rule"])
+@pytest.mark.parametrize("bad", ["empty", "overrun", "gap", "zero", "wrong", "unknown"])
+def test_invalid_cached_segments_rejected_before_publication(
+    tmp_path: Path, body: str, bad: str
+) -> None:
+    directory = make_run(tmp_path / "cache")
+    run = parse_run(directory)
+    record = (
+        _claude_user("u", "NO")
+        if body == "speech"
+        else _attachment("instructions", "u", files=[{"path": "Demo.md", "content": "NO"}])
+    )
+    _write(directory, record, name=run.merged.name)
+    key = "u" if body == "speech" else "u#rule-1"
+    start, end = {"overrun": (0, 5), "gap": (1, 2), "zero": (0, 0)}.get(bad, (0, 2))
+    segment = Segment(
+        start=start,
+        end=end,
+        text="ON" if bad == "wrong" else "NO"[start:end],
+        intents=[],
+        attempts=1,
+    )
+    run.segments.write_text(
+        MessageSegments(
+            uuid="other" if bad == "unknown" else key, segments=[] if bad == "empty" else [segment]
+        ).model_dump_json()
+        + "\n"
+    )
+    with pytest.raises(ValueError, match="fresh segments file"):
+        Conversation.load(run)
+
+
+@pytest.mark.parametrize("missing", ["empty", "step", "segment", "next"])
+def test_join_requires_every_unit_through_the_slice_end(tmp_path: Path, missing: str) -> None:
+    directory = make_run(tmp_path / "incomplete")
+    run = parse_run(directory)
+    source = [_claude_user("u", "X. Y.")]
+    if missing == "next":
+        source.append(_claude_user("v", "Z."))
+    _write(directory, *source, name=run.merged.name)
+    segments: dict[str, list[Segment]] = {}
+    records = _assignments(
+        list(claude_units(run.merged)),
+        segments,
+        Digests(),
+        _new_then_first([]),
+        segment=_Script(*map(_rule_answer, ["X.", "Y.", "Z."])),
+    )
+    if missing == "segment":
+        segments["u"].pop()
+    if missing == "next":
+        del segments["v"]
+    run.segments.write_text(
+        MessageSegments(uuid="u", segments=segments["u"]).model_dump_json() + "\n"
+    )
+    count = {"empty": 0, "step": 1, "segment": 1, "next": 2}[missing]
+    (run.extract / "assignments.jsonl").write_text(
+        "".join(a.model_dump_json() + "\n" for a in records[:count])
+    )
+    with pytest.raises(ValueError, match=r"missing .*([uv]|unit 0)"):
+        load_block(directory)
+
+
+@pytest.fixture
+def cut_directory(tmp_path: Path) -> Path:
+    """A pushed observation with a failed topic assignment, then thinking and a cut."""
+
+    from intent_aligner.extract import _roll_back
+
+    directory = make_run(tmp_path / "seam")
+    run = parse_run(directory)
+    _write(
+        directory,
+        _system("scheduled_task_fire", "push", content="ready"),
+        _assistant(_thinking("Plan")),
+        _claude_user("v", "Next."),
+        name=run.merged.name,
+    )
+    items = list(claude_units(run.merged))
+    digests = Digests()
+    run.digests.write_text(
+        "".join(
+            d.model_dump_json() + "\n"
+            for d in compress_conversation(items, digests, _Script(), _Script(), len, 1)
+        )
+    )
+    segments: dict[str, list[Segment]] = {}
+    records = _assignments(
+        items,
+        segments,
+        digests,
+        _Script("{}", "{}", '{"topic":"NEW","title":"Next"}'),
+        segment=_Script(_rule_answer("Next.")),
+    )
+    run.segments.write_text(
+        MessageSegments(uuid="v", segments=segments["v"]).model_dump_json() + "\n"
+    )
+    (run.extract / "assignments.jsonl").write_text(
+        "".join(a.model_dump_json() + "\n" for a in records)
+    )
+    _roll_back(run.extract, items, segments, digests, 0, 2, run.merged)
+    return directory
+
+
+def test_seam_stops_at_cut_and_distinguishes_unassigned_from_context(cut_directory: Path) -> None:
+    loaded = load_block(cut_directory)
+    assert loaded.block.last_item == 1
+    later = [e for e in seam_window(loaded, loaded) if e.block == "later"]
+    assert [(e.item, e.topics) for e in later] == [(0, ["unassigned"]), (1, [])]
+    assert all(e.in_block for e in later)
+
+
+def test_browser_seam_labels_inside_and_outside_items(cut_directory: Path, tmp_path: Path) -> None:
+    from intent_aligner.join import Frame, JoinPage
+    from intent_aligner.join import render as render_join
+
+    loaded = load_block(cut_directory)
+    entries = [e for e in seam_window(loaded, loaded) if e.block == "later"]
+    outside = entries[-1].model_copy(update={"in_block": False, "item": 2, "text": "Next."})
+    page = JoinPage(
+        earlier=loaded.block,
+        later=loaded.block,
+        frames=[Frame(title="Window", note="", seam=[*entries, outside])],
+    )
+    check_browser(
+        tmp_path,
+        render_join(page),
+        """<script>
+    const tags=[...document.querySelectorAll('#seam .tag')].map(e=>e.textContent);
+    const ok=tags.length===3 && tags[0].includes("unassigned") && tags[1].includes("块内上下文")
+      && tags[2].includes("不是这一块的单元");
+    document.body.dataset.testResult=ok?'ok':JSON.stringify(tags);
+    </script>""",
+    )
+
+
+def test_log_lines_belong_to_the_complete_unit_ref(tmp_path: Path) -> None:
+    from intent_aligner.extract import log_lines
+
+    directory = make_run(tmp_path / "log")
+    run = parse_run(directory)
+    keys = ("p", "p#push-2")
+    _write(
+        directory,
+        *(_system("scheduled_task_fire", key, content=key) for key in keys),
+        name=run.merged.name,
+    )
+    digests = {key: PushedDigest(uuid=key, summaries=[key]) for key in keys}
+    run.digests.write_text("".join(d.model_dump_json() + "\n" for d in digests.values()))
+    records = _assignments(
+        list(claude_units(run.merged)),
+        {},
+        Digests(pushed=digests),
+        _new_then_first([]),
+        outcome_summary=_Script('{"summary":"ready","outcomes":[]}', "{}", "{}", "{}"),
+    )
+    (run.extract / "assignments.jsonl").write_text(
+        "".join(a.model_dump_json() + "\n" for a in records)
+    )
+    lines = [line for a in records for line in log_lines(a)]
+    assert len(lines) == 2
+    (run.extract / "run.log").write_text("\n".join(lines) + "\n")
+    page = build_page(run)
+    assert [(entry.position, entry.text) for entry in page.log] == [
+        (n, text) for n, entry in enumerate(lines) for text in entry.split("\n")
+    ]
+
+
+@pytest.fixture
+def graph_frames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Page:
+    directory = make_run(tmp_path / "frames")
+    run = parse_run(directory)
+    quoted = "Example <说话的一方>\n系统\n</说话的一方>"
+    _write(
+        directory,
+        _attachment(
+            "instructions", "rules", files=[{"path": "Demo.md", "content": "Fact. Check."}]
+        ),
+        _claude_user("u", quoted),
+        _tool_call("Read", file="X"),
+        _tool_result("Done"),
+        name=run.merged.name,
+    )
+    call = CallDigest(
+        tool_use_id="tx",
+        targets="",
+        intents=[
+            Intent(text=word, evidence=word, explicit=True, note="") for word in ("Read", "X")
+        ],
+    )
+    result = ResultDigest(tool_use_id="tx", summaries=["Done"])
+    run.digests.write_text(call.model_dump_json() + "\n" + result.model_dump_json() + "\n")
+    segments: dict[str, list[Segment]] = {}
+    speech = _rule_answer(quoted)
+    seg = _Script('{"intents":[],"segment_end":"Fact."}', _rule_answer("Check."), speech)
+    replies = [
+        json.dumps({"outcomes": [{"relation": "satisfies", "target": g}]}) for g in ("G001", "G002")
+    ]
+    outcomes = _Script(*replies)
+    topics: list[str] = []
+    records = _assignments(
+        list(claude_units(run.merged)),
+        segments,
+        Digests(calls={"tx": call}, results={"tx": result}),
+        _new_then_first(topics),
+        segment=seg,
+        aggregate=_Script(
+            '{"answers":[{"aggregate":"NEW","title":"Read"},{"aggregate":"NEW","title":"X"}]}'
+        ),
+        outcome=outcomes,
+    )
+    run.segments.write_text(
+        "".join(
+            MessageSegments(uuid=k, segments=v).model_dump_json() + "\n"
+            for k, v in segments.items()
+        )
+    )
+    (run.extract / "assignments.jsonl").write_text(
+        "".join(a.model_dump_json() + "\n" for a in records)
+    )
+    calls = []
+    opened = json.dumps({"topic": "NEW", "title": records[0].new_title})
+    for minute, (subject, ask, prompt, reply) in enumerate(
+        [
+            ("unit:0", "topic", topics[0], opened),
+            ("message:u:0", "segment", seg.prompts[-1], speech),
+            *(
+                ("unit:4", "outcome", prompt, reply)
+                for prompt, reply in zip(outcomes.prompts, replies, strict=True)
+            ),
+        ]
+    ):
+        c = _call(subject, prompt, minute)
+        calls.append(
+            attrs.evolve(
+                c,
+                stage="SEG" if ask == "segment" else "LOOP",
+                ask=ask,
+                exchange=attrs.evolve(c.exchange, reply=reply),
+            )
+        )
+    monkeypatch.setattr("intent_aligner.replay.logged_calls", lambda _: calls)
+    return build_page(run)
+
+
+def test_calls_use_committed_prefix_speaker_and_judged_aggregate(graph_frames: Page) -> None:
+    assert [(c.committed_before, c.aggregate) for c in graph_frames.calls] == [
+        (0, None),
+        (2, None),
+        (4, "G001"),
+        (4, "G002"),
+    ]
+    assert [j.actor for j in graph_frames.jobs if j.stage == "LOOP"] == [
+        "system",
+        "system",
+        "user",
+        "ai",
+        "environment",
+    ]
+
+
+def test_browser_shows_silent_commit_quoted_tag_and_second_outcome(
+    graph_frames: Page, tmp_path: Path
+) -> None:
+    check_browser(
+        tmp_path,
+        render(graph_frames, None),
+        """<script>
+    try {
+      function show(i) {
+        document.querySelector('#dag rect[data-call="'+i+'"]').dispatchEvent(new MouseEvent('click',{bubbles:true}));
+        return document.getElementById('bench')._cyreg.cy;
+      }
+      const user=show(1);
+      if(!user.getElementById('I001').length || user.getElementById('I002').length) throw Error('silent commit');
+      if(!user.nodes('.answer').some(n=>n.data('name').includes('说完时已经做成'))) throw Error('speaker');
+      const edge=show(3).edges('.answer');
+      if(edge.length!==1 || edge.source().id()!=='O002' || edge.target().id()!=='G002') throw Error('outcome');
+      document.body.dataset.testResult='ok';
+    } catch(e) {document.body.dataset.testResult=String(e);}
+    </script>""",
+    )

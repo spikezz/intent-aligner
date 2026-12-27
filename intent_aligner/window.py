@@ -44,6 +44,7 @@ SLOT_TOKENS = 36_864
 ANSWER_ROOM = 1_536
 PROMPT_BUDGET = SLOT_TOKENS - HIVE_THINKING_BUDGET - ANSWER_ROOM
 DEFAULT_WINDOW_ROUNDS = 2
+TOOL_WINDOW_DESCRIPTION = "AI 的思考、工具调用和结果逐条显示摘要，放不下时较早的记录按批概括为【AI 此前的工具操作（已压缩）】"
 # Call G alone sees what follows its unit; these bound that text.
 FOLLOWING_ITEMS = 8
 FOLLOWING_BUDGET = 3_000
@@ -176,7 +177,7 @@ class ToolCompression(BaseModel):
     Each passage covers records no earlier passage covers, and stays in the window.
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     begin: int
     through: int

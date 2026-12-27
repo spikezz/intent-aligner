@@ -21,13 +21,9 @@ from intent_aligner.extract import (
     T_ATTEMPTS,
     T_SYSTEM_PROMPT,
     Asks,
-    Assignment,
-    UnitRef,
     extract_units,
-    load_segments,
     log_lines,
     topics_from,
-    walk_so_far,
     write_topic_files,
 )
 from intent_aligner.intent import Intent, StatedIntent
@@ -36,6 +32,13 @@ from intent_aligner.llm import (
     Ask,
     ThinkingCapped,
     TruncatedReply,
+)
+from intent_aligner.saved_run import (
+    Assignment,
+    SavedRunMismatch,
+    UnitRef,
+    load_segments,
+    walk_so_far,
 )
 from intent_aligner.segment import MessageSegments, Segment
 from intent_aligner.store import (
@@ -53,7 +56,15 @@ from intent_aligner.store import (
     load_store,
     write_evidence,
 )
-from intent_aligner.units import AIText, AIThinking, Item, Observation, SystemRules, UserSignal
+from intent_aligner.units import (
+    AIText,
+    AIThinking,
+    Item,
+    Observation,
+    SystemRules,
+    UserMessage,
+    UserSignal,
+)
 from intent_aligner.window import (
     PROMPT_BUDGET,
     Count,
@@ -73,14 +84,15 @@ FULL = Digests(
 )
 
 
-def _segment(start: int, end: int) -> Segment:
-    return Segment(start=start, end=end, text="", intents=[], attempts=1)
+def _segment(start: int, end: int, body: str = "第一条") -> Segment:
+    return Segment(start=start, end=end, text=body[start:end], intents=[], attempts=1)
 
 
 SEGMENTS = {
     "u1": [_segment(0, 2), _segment(2, 3)],
-    "u2": [_segment(0, 3)],
-    "u3": [_segment(0, 3)],
+    "u2": [_segment(0, 3, "第二条")],
+    "u3": [_segment(0, 3, "第三条")],
+    "a1": [_segment(0, 2, "好的")],
 }
 
 
@@ -201,7 +213,6 @@ def _assignments(
         expand=NO_EXPANSION,
     )
     stores = stores or Stores(merged_file="merged.jsonl", items=items)
-    segments.setdefault("a1", [])
     events = extract_units(items, segments, digests, done or [], [], asks, count, stores, 2)
     return [event for event in events if isinstance(event, Assignment)]
 
@@ -210,12 +221,13 @@ def _run(ask: Ask, done: list[Assignment] | None = None) -> list[Assignment]:
     return _assignments(TIMELINE, SEGMENTS, FULL, ask, done=done)
 
 
-def test_every_unit_but_ai_text_is_assigned_in_order() -> None:
+def test_every_unit_is_assigned_in_order() -> None:
     got = [(a.unit.kind, a.unit.uuid, a.topic) for a in _run(_new_then_first([]))]
 
     assert got == [
         ("user_segment", "u1", "T001"),
         ("user_segment", "u1", "T001"),
+        ("ai_segment", "a1", "T001"),
         ("tool_call", "c1", "T001"),
         ("observation", "r-c1", "T001"),
         ("user_segment", "u2", "T001"),
@@ -229,7 +241,7 @@ def test_tool_results_take_their_calls_topic_without_call_t() -> None:
     prompts: list[str] = []
     assignments = _run(_new_then_first(prompts))
 
-    assert len(prompts) == 6, f"{len(prompts)} calls; results must not reach call T"
+    assert len(prompts) == 7, f"{len(prompts)} calls; results must not reach call T"
     results = [a for a in assignments if a.unit.kind == "observation"]
     assert all(a.attempts == 0 for a in results), results
 
@@ -313,7 +325,7 @@ def test_a_segment_is_marked_inside_the_whole_message() -> None:
 def test_the_current_round_shows_level_one_digests_up_to_the_unit() -> None:
     prompts: list[str] = []
     _run(_new_then_first(prompts))
-    c2 = prompts[4]
+    c2 = prompts[5]
 
     assert "【AI 的工具调用】\nBash 意图：意图c1 对象：对象c1" in c2, (
         "earlier rounds show level one"
@@ -388,7 +400,7 @@ def test_a_window_that_does_not_fit_needs_review_without_a_call() -> None:
 
 
 def test_a_rerun_resumes_after_the_done_units() -> None:
-    done = _run(_new_then_first([]))[:5]
+    done = _run(_new_then_first([]))[:6]
     prompts: list[str] = []
     rest = _run(_new_then_first(prompts), done)
 
@@ -424,10 +436,11 @@ def test_topic_files_follow_the_store_format(tmp_path: Path) -> None:
     assert spans == [
         ("S001", "user_text", (0, 2), []),
         ("S002", "user_text", (2, 3), []),
-        ("S003", "tool_calls", None, ["L001"]),
-        ("S004", "user_text", (0, 3), []),
-        ("S005", "tool_calls", None, ["L002"]),
-        ("S006", "user_text", (0, 3), []),
+        ("S003", "ai_text", (0, 2), []),
+        ("S004", "tool_calls", None, ["L001"]),
+        ("S005", "user_text", (0, 3), []),
+        ("S006", "tool_calls", None, ["L002"]),
+        ("S007", "user_text", (0, 3), []),
     ], spans
     assert not (tmp_path / "topics" / UNASSIGNED_FILE).exists(), "nothing went unassigned"
 
@@ -450,7 +463,7 @@ def _with_user_intents(
     return {
         **SEGMENTS,
         "u1": [_segment(0, 2).model_copy(update={"intents": list(first)}), _segment(2, 3)],
-        "u2": [_segment(0, 3).model_copy(update={"intents": list(second)})],
+        "u2": [_segment(0, 3, "第二条").model_copy(update={"intents": list(second)})],
     }
 
 
@@ -513,7 +526,7 @@ def test_ai_speech_gets_its_own_nodes_and_is_matched_only_against_the_ai() -> No
     ]
     segments = {
         uuid: [
-            _segment(0, 3).model_copy(
+            _segment(0, 3, body).model_copy(
                 update={
                     "intents": [
                         StatedIntent(
@@ -526,7 +539,7 @@ def test_ai_speech_gets_its_own_nodes_and_is_matched_only_against_the_ai() -> No
                 }
             )
         ]
-        for uuid in ("u1", "a1", "a2", "u2")
+        for uuid, body in (("u1", "第一条"), ("a1", "回答甲"), ("a2", "回答乙"), ("u2", "第二条"))
     }
     candidates: list[object] = []
 
@@ -740,6 +753,7 @@ def _tool_spans(items: list[Item], aggregate: Ask = _one_aggregate) -> list[list
         FULL,
         _new_then_first([]),
         aggregate=aggregate,
+        segment=_whole_rest,
         stores=stores,
     )
     return [s.source.tool_use_ids for s in stores.stores["T001"].spans if s.kind == "tool_calls"]
@@ -781,7 +795,7 @@ def test_a_merged_span_carries_both_calls_text() -> None:
 
 
 def test_segments_that_leave_a_gap_fail_the_coverage_check() -> None:
-    with pytest.raises(AssertionError, match="end to end"):
+    with pytest.raises(SavedRunMismatch, match="expected start"):
         _assignments(
             TIMELINE,
             {**SEGMENTS, "u1": [_segment(0, 1), _segment(2, 3)]},
@@ -880,7 +894,10 @@ LONG_DIGESTS = Digests(
         f"c{n}": ResultDigest(tool_use_id=f"c{n}", summaries=[f"结果{n}"]) for n in range(PAIRS)
     },
 )
-LONG_SEGMENTS: dict[str, list[Segment]] = {"u1": [_segment(0, 4)], "a1": []}
+LONG_SEGMENTS: dict[str, list[Segment]] = {
+    "u1": [_segment(0, 4, "做一件事")],
+    "a1": [_segment(0, 6, "好的，我开始")],
+}
 
 
 def _heavy_results(text: str) -> int:
@@ -975,7 +992,10 @@ def test_impossible_fixed_content_never_requests_a_tool_compression() -> None:
     items: list[Item] = [_user("u1", huge), _call("c1"), _result("c1"), _user("u2", "继续")]
     # The default round_ask raises if a compression is attempted.
     assignments = _assignments(
-        items, {"u1": [_segment(0, len(huge))], "u2": [_segment(0, 2)]}, FULL, _new_then_first([])
+        items,
+        {"u1": [_segment(0, len(huge), huge)], "u2": [_segment(0, 2, "继续")]},
+        FULL,
+        _new_then_first([]),
     )
     assert assignments[-1].needs_review and assignments[-1].topic is None
 
@@ -1056,7 +1076,7 @@ def test_an_earlier_round_is_compressed_before_the_current_one(no_following: Non
             f"c{n}": ResultDigest(tool_use_id=f"c{n}", summaries=[f"结果{n}"]) for n in range(11)
         },
     )
-    segments = {"u1": [_segment(0, 3)], "u2": [_segment(0, 3)]}
+    segments = {"u1": [_segment(0, 3, "第一轮")], "u2": [_segment(0, 3, "第二轮")]}
     asks = Asks(
         topic=_new_then_first([]),
         signal=_no_signal_intents,
@@ -1293,6 +1313,9 @@ def test_edges_with_the_same_evidence_share_an_id_and_the_table_lists_each_once(
     stores = Stores(merged_file="merged.jsonl", items=[])
     stores.open_topic("T001")
 
+    for _ in range(4):
+        stores.register_intent("T001", stores.next_intent_id(), "Check", "user", False)
+
     def edge(source: str, evidence: Pointers) -> Edge:
         return Edge.model_validate(
             {"from": source, "to": "I001", "relation": "serves", "evidence": evidence}
@@ -1316,7 +1339,7 @@ def test_edges_with_the_same_evidence_share_an_id_and_the_table_lists_each_once(
 
 def test_a_completed_intent_is_no_candidate_of_call_b() -> None:
     first, second = _said("做第一件事"), _said("再做第一件事")
-    segments = _with_user_intents(first, second)
+    segments = {k: v for k, v in _with_user_intents(first, second).items() if k in {"u1", "u2"}}
     asked: list[object] = []
 
     def registry(prompt: str) -> str:
@@ -1433,7 +1456,7 @@ def test_call_c_keeps_an_aggregate_responding_to_what_the_user_said() -> None:
 
     timeline: list[Item] = [_user("u1", "第一条"), _call("c1"), _result("c1")]
     said = StatedIntent(text="说话", evidence="第", explicit=True, note="")
-    segments = {"u1": [Segment(start=0, end=3, text="", intents=[said], attempts=1)]}
+    segments = {"u1": [Segment(start=0, end=3, text="第一条", intents=[said], attempts=1)]}
     stores = Stores(merged_file="merged.jsonl", items=timeline)
     got = _assignments(
         timeline, segments, FULL, _new_then_first([]), stores=stores, relation=relation
@@ -1452,8 +1475,8 @@ def test_call_c_keeps_responds_between_user_and_ai_and_retries_it_between_two_us
     ]
     said = StatedIntent(text="说话", evidence="第", explicit=True, note="")
     segments = {
-        u: [Segment(start=0, end=3, text="", intents=[said], attempts=1)]
-        for u in ("u1", "a1", "u2")
+        u: [Segment(start=0, end=3, text=body, intents=[said], attempts=1)]
+        for u, body in (("u1", "第一条"), ("a1", "第二条"), ("u2", "第三条"))
     }
     stores = Stores(merged_file="merged.jsonl", items=timeline)
     prompts: list[str] = []
@@ -1488,7 +1511,8 @@ def test_call_c_keeps_responds_from_a_user_signal_to_the_ai() -> None:
     ]
     said = StatedIntent(text="说话", evidence="第", explicit=True, note="")
     segments = {
-        u: [Segment(start=0, end=3, text="", intents=[said], attempts=1)] for u in ("u1", "a1")
+        u: [Segment(start=0, end=3, text=body, intents=[said], attempts=1)]
+        for u, body in (("u1", "第一条"), ("a1", "第二条"))
     }
     stores = Stores(merged_file="merged.jsonl", items=timeline)
     prompts: list[str] = []
@@ -1528,7 +1552,10 @@ def test_call_c_does_not_offer_or_keep_an_edge_between_intents_of_one_speech() -
     timeline: list[Item] = [_user("u1", "第一条第二条")]
     said = StatedIntent(text="做事", evidence="第", explicit=True, note="")
     segments = {
-        "u1": [Segment(start=a, end=a + 3, text="", intents=[said], attempts=1) for a in (0, 3)]
+        "u1": [
+            Segment(start=a, end=a + 3, text="第一条第二条"[a : a + 3], intents=[said], attempts=1)
+            for a in (0, 3)
+        ]
     }
     stores = Stores(merged_file="merged.jsonl", items=timeline)
     prompts: list[str] = []
@@ -1562,7 +1589,8 @@ def test_an_incomplete_intent_serves_the_one_it_adds_to_without_asking_call_c() 
     timeline: list[Item] = [_user("u1", "第一条"), _user("u2", "第二条")]
     said = StatedIntent(text="做事", evidence="第", explicit=True, note="")
     segments = {
-        u: [Segment(start=0, end=3, text="", intents=[said], attempts=1)] for u in ("u1", "u2")
+        u: [Segment(start=0, end=3, text=body, intents=[said], attempts=1)]
+        for u, body in (("u1", "第一条"), ("u2", "第二条"))
     }
     stores = Stores(merged_file="merged.jsonl", items=timeline)
 
@@ -1578,7 +1606,8 @@ def test_an_intent_done_when_said_is_registered_done_and_offered_to_no_later_uni
     timeline: list[Item] = [_user("u1", "第一条"), _user("u2", "第二条")]
     told = StatedIntent(text="告知", evidence="第", explicit=True, note="", done_when_said=True)
     segments = {
-        u: [Segment(start=0, end=3, text="", intents=[told], attempts=1)] for u in ("u1", "u2")
+        u: [Segment(start=0, end=3, text=body, intents=[told], attempts=1)]
+        for u, body in (("u1", "第一条"), ("u2", "第二条"))
     }
     stores = Stores(merged_file="merged.jsonl", items=timeline)
     asked: list[str] = []
@@ -1769,7 +1798,7 @@ def test_an_expansion_round_and_the_task_read_the_same_observation_evidence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     timeline = [*ONE_ROUND, _user("u9", "第九条")]
-    segments = {**ONE_SEGMENT, "u9": [_segment(0, 3)]}
+    segments = {**ONE_SEGMENT, "u9": [_segment(0, 3, "第九条")]}
     seen: list[str] = []
     tasks: list[str] = []
 
@@ -1863,8 +1892,8 @@ def test_unrelated_topics_supply_context_but_c_can_only_link_its_candidates() ->
     _assignments(
         timeline,
         {
-            u: [_segment(0, 3).model_copy(update={"intents": _said(t)})]
-            for u, t in (("u1", "第一件事"), ("u2", "第二件事"))
+            u: [_segment(0, 3, body).model_copy(update={"intents": _said(t)})]
+            for u, body, t in (("u1", "第一条", "第一件事"), ("u2", "第二条", "第二件事"))
         },
         FULL,
         lambda _: '{"topic":"NEW","title":"新话题"}',
@@ -2018,7 +2047,8 @@ def test_only_user_and_ai_can_respond_and_rules_never_become_outcomes() -> None:
         _pushed("p"),
     ]
     segments = {
-        key: [_segment(0, 3).model_copy(update={"intents": _said(key)})] for key in ("u", "a")
+        key: [_segment(0, 3, body).model_copy(update={"intents": _said(key)})]
+        for key, body in (("u", "第一项"), ("a", "第二项"))
     }
     digests = Digests(pushed={"p": PushedDigest(uuid="p", summaries=["visible"])})
 
@@ -2081,7 +2111,7 @@ def test_pushes_enter_the_graph_immediately_and_can_trigger_an_intent() -> None:
     stores = Stores(merged_file="merged.jsonl", items=items)
     records = _assignments(
         items,
-        {"u": [_segment(0, 3).model_copy(update={"intents": _said("做事")})]},
+        {"u": [_segment(0, 3, "第一项").model_copy(update={"intents": _said("做事")})]},
         digests,
         _new_then_first([]),
         relation=c,
@@ -2126,7 +2156,7 @@ def test_expanding_a_short_push_keeps_its_digest_address(monkeypatch: pytest.Mon
     c = _Script('{"edges":[{"from":"O001","to":"I001","relation":"triggers","evidence":"notice"}]}')
     records = _assignments(
         items,
-        {"u": [_segment(0, 3).model_copy(update={"intents": _said("做事")})]},
+        {"u": [_segment(0, 3, "第一项").model_copy(update={"intents": _said("做事")})]},
         digests,
         _new_then_first([]),
         relation=c,
@@ -2243,7 +2273,7 @@ def test_compression_passage_includes_thinking_and_surrounding_tools(no_followin
 
     records = _assignments(
         items,
-        {"last": [_segment(0, 2)]},
+        {"last": [_segment(0, 2, "汇报")]},
         digests,
         _new_then_first(prompts),
         count=count,
@@ -2255,3 +2285,249 @@ def test_compression_passage_includes_thinking_and_surrounding_tools(no_followin
     assert "【AI 的思考】 接着查" in rounds.prompts[0]
     assert "【AI 的工具调用】" in rounds.prompts[0] and "【工具结果】" in rounds.prompts[0]
     assert "查完" in prompts[-1] and "接着查" not in prompts[-1]
+
+
+@pytest.mark.parametrize(
+    "source,target,relation",
+    [
+        ("O999", "I002", "triggers"),
+        ("I002", "I999", "serves"),
+        ("O001", "I001", "satisfies"),
+        ("O001", "I001", "blocks"),
+        ("I001", "O001", "serves"),
+        ("I002", "I001", "responds"),
+        ("I002", "G001", "triggers"),
+        ("O001", "O002", "blocks"),
+        ("I002", "G001", "satisfies"),
+    ],
+)
+def test_graph_rejects_invalid_edges_on_insert_and_load(
+    source: str, target: str, relation: str
+) -> None:
+    topic = load_store(Path("examples/topic.yaml"))
+    stores = Stores(merged_file="demo", items=[], stores={"T001": topic})
+    edge = Edge.model_validate(
+        {"from": source, "to": target, "relation": relation, "evidence": [[0, "r", 0, 1]]}
+    )
+    with pytest.raises(ValueError, match=f"T001.*{source}.*{target}"):
+        stores.add_edges("T001", [edge])
+    data = topic.model_dump()
+    data["meta"]["graph"]["edges"].append(edge.model_dump())
+    with pytest.raises(ValueError, match=f"T001.*{source}.*{target}"):
+        TopicStore.model_validate(data)
+
+
+def test_system_rule_cannot_be_registered_or_loaded_as_completed() -> None:
+    stores = Stores(merged_file="demo", items=[])
+    stores.open_topic("T001")
+    with pytest.raises(ValueError, match=r"T001.*I001"):
+        stores.register_intent("T001", "I001", "Check", "system", True)
+    data = load_store(Path("examples/topic.yaml")).model_dump()
+    data["meta"]["graph"]["nodes"]["I001"]["done_when_said"] = True
+    with pytest.raises(ValueError, match=r"T001.*I001"):
+        TopicStore.model_validate(data)
+
+
+@pytest.mark.parametrize("wrong_id", ["I001", "G001", "I999", "L001"])
+def test_span_cannot_reuse_another_actors_or_missing_intent(wrong_id: str) -> None:
+    topic = load_store(Path("examples/topic.yaml"))
+    stores = Stores(merged_file="demo", items=[], stores={"T001": topic})
+    ref = topic.spans[1].intents[0].model_copy(update={"id": wrong_id})
+    with pytest.raises(ValueError, match=f"T001.*{wrong_id}"):
+        stores.add_segment("T001", _user("other", "Go"), (0, 2), [ref], False)
+    with pytest.raises(ValueError, match=f"T001.*{wrong_id}"):
+        stores.add_user_signal("T001", REJECTION, [ref], False)
+    with pytest.raises(ValueError, match=r"T001.*I002"):
+        stores.add_tool_call(
+            "T001", _call("c"), 0, topic.spans[1].intents, frozenset({"G001"}), False
+        )
+    data = topic.model_dump()
+    data["spans"][1]["intents"] = [ref.model_dump()]
+    with pytest.raises(ValueError, match=f"T001.*{wrong_id}"):
+        TopicStore.model_validate(data)
+
+
+def _offline_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from intent_aligner import extract
+
+    def segment(prompt: str) -> str:
+        rest = prompt.split("<剩余>\n", 1)[1].split("\n</剩余>", 1)[0]
+        return _answer(rest.partition(".")[0] + "." if "." in rest else rest)
+
+    replies: dict[str, Ask] = {
+        "segment": segment,
+        "topic": _new_then_first([]),
+        "signal": _no_signal_intents,
+        "registry": _all_new,
+        "relation": _no_edges,
+        "aggregate": _one_aggregate,
+        "outcome": lambda _: _SATISFIES_G001,
+        "outcome_summary": _no_outcomes_summary,
+    }
+    monkeypatch.setattr(extract, "asker", lambda *args, **kw: replies.get(args[7], _no_need))
+    monkeypatch.setattr(extract, "qwen_tokens", len)
+
+
+def _offline_part(monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
+    import argparse
+
+    from intent_aligner import extract
+
+    _offline_answers(monkeypatch)
+    args = argparse.Namespace(
+        backend="hive",
+        model="demo",
+        effort="low",
+        stream=False,
+        digests=directory / "digests.jsonl",
+        window_rounds=2,
+    )
+    assert (
+        extract._run_part(
+            args,
+            directory / "claude-demo.jsonl",
+            directory / "extract",
+            directory / "segments.jsonl",
+        )
+        is None
+    )
+
+
+def test_restart_after_each_flushed_assignment_rebuilds_every_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from intent_aligner import extract
+    from intent_aligner.saved_run import load_assignments
+    from tests.test_claude_capture import _call as tool_call
+    from tests.test_claude_capture import _result as tool_result
+    from tests.test_units import _attachment, _claude_user, _system, _write
+
+    _write(
+        tmp_path,
+        _attachment(
+            "instructions", "rule", files=[{"path": "Demo.md", "content": "Check. Verify."}]
+        ),
+        _system("scheduled_task_fire", "push", content="ready"),
+        _claude_user("interrupt", "[Request interrupted by user]"),
+        tool_call("Read"),
+        _attachment("queued_command", "queue", origin={"kind": "human"}, prompt="Wait."),
+        tool_result("Done"),
+        name="claude-demo.jsonl",
+    )
+    digests = [
+        _call_digest("tx", "Read").model_copy(
+            update={"intents": [Intent(text="Read", evidence="Read", explicit=True, note="")]}
+        ),
+        ResultDigest(tool_use_id="tx", summaries=["Done"]),
+        PushedDigest(uuid="push", summaries=["ready"]),
+    ]
+    (tmp_path / "digests.jsonl").write_text("".join(d.model_dump_json() + "\n" for d in digests))
+    out, segments = tmp_path / "extract", tmp_path / "segments.jsonl"
+
+    def snapshot() -> dict[Path, bytes]:
+        return {p: p.read_bytes() for p in [segments, *out.rglob("*")] if p.is_file()}
+
+    _offline_part(monkeypatch, tmp_path)
+    records = load_assignments(out / "assignments.jsonl")
+    assert [a.unit.kind for a in records] == [
+        "system_segment",
+        "system_segment",
+        "observation",
+        "user_signal",
+        "tool_call",
+        "user_segment",
+        "observation",
+    ]
+    expected = snapshot()
+    for stop in range(1, len(records) + 1):
+        out.rename(tmp_path / f"prior-{stop}")
+        segments.rename(tmp_path / f"prior-{stop}" / "segments.jsonl")
+
+        def interrupt(
+            directory: Path, topics: Sequence[extract.TopicEntry], stores: Stores, at: int = stop
+        ) -> None:
+            if len(load_assignments(directory / "assignments.jsonl")) == at:
+                raise InterruptedError
+            write_topic_files(directory, topics, stores)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(extract, "write_topic_files", interrupt)
+            with pytest.raises(InterruptedError):
+                _offline_part(patch, tmp_path)
+        _offline_part(monkeypatch, tmp_path)
+        assert snapshot() == expected, stop
+
+
+@pytest.mark.parametrize("item", [_user("u", "Stop!"), AIText(source=_source("a"), text="OK.")])
+def test_unlocated_speech_is_reviewed_in_segment_assignment_span_and_log(
+    item: AIText | UserMessage,
+) -> None:
+    items: list[Item] = [item]
+    stores = Stores(merged_file="demo", items=items)
+    segments: dict[str, list[Segment]] = {}
+    (record,) = _assignments(
+        items,
+        segments,
+        Digests(),
+        _new_then_first([]),
+        stores=stores,
+        segment=lambda _: '{"intents":[],"segment_end":"absent"}',
+    )
+    assert segments[item.source.uuid][0].needs_review and record.needs_review
+    assert record.review_reason and not record.placeholder
+    assert stores.stores["T001"].spans[0].needs_review
+    assert any("needs_review" in line and record.unit.uuid in line for line in log_lines(record))
+
+
+def test_prompts_describe_the_actual_signal_and_window_formats() -> None:
+    from intent_aligner import extract, segment
+
+    for prompt in (
+        segment.SYSTEM_PROMPT,
+        segment.EXPANSION_PROMPT,
+        T_SYSTEM_PROMPT,
+        extract.T_EXPANSION_PROMPT,
+        extract.A_SYSTEM_PROMPT,
+        extract.A_EXPANSION_PROMPT,
+    ):
+        assert "逐条" in prompt and "【AI 此前的工具操作（已压缩）】" in prompt
+        assert "每轮一段" not in prompt
+    nodes = extract.C_SYSTEM_PROMPT.split("nodes 是", 1)[1].split("，edges", 1)[0]
+    for prompt in (
+        extract.A_SYSTEM_PROMPT,
+        extract.A_EXPANSION_PROMPT,
+        extract.B_SYSTEM_PROMPT,
+        extract.B_EXPANSION_PROMPT,
+    ):
+        assert nodes in prompt
+    assert "其中 intent 节点" in extract.B_SYSTEM_PROMPT
+    assert "系统规则始终为 false" in segment.SYSTEM_PROMPT
+    assert "信号" in extract.B_SYSTEM_PROMPT and "<当前单元>" in extract.B_SYSTEM_PROMPT
+
+
+@pytest.mark.parametrize("damage", ["missing", "extra", "failure", "review", "call", "evidence"])
+def test_checkpoint_requires_the_observation_of_the_actual_result(damage: str) -> None:
+    from intent_aligner.saved_run import SavedRunMismatch
+
+    records, stores = _one_round(outcome=(lambda _: "{}") if damage == "failure" else _no_outcomes)
+    resumed = Stores(merged_file="merged.jsonl", items=ONE_ROUND)
+    assert not _assignments(ONE_ROUND, ONE_SEGMENT, FULL, _not_asked, done=records, stores=resumed)
+    assert resumed.stores == stores.stores
+    result = records[2]
+    if damage == "call":
+        records[1] = records[1].model_copy(
+            update={"aggregate_observations": result.aggregate_observations}
+        )
+    elif damage == "evidence":
+        intent = records[1].intents[0].model_copy(update={"evidence": (Address(1, "r", 0, 9999),)})
+        records[1] = records[1].model_copy(update={"intents": [intent]})
+    else:
+        changes: dict[str, dict[str, object]] = {
+            "missing": {"aggregate_observations": []},
+            "extra": {"aggregate_observations": result.aggregate_observations * 2},
+            "failure": {"observations": []},
+            "review": {"needs_review": True},
+        }
+        records[2] = result.model_copy(update=changes[damage])
+    with pytest.raises(SavedRunMismatch, match="--out"):
+        _assignments(ONE_ROUND, ONE_SEGMENT, FULL, _not_asked, done=records)

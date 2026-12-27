@@ -38,7 +38,14 @@ from intent_aligner.llm import (
     capped_review,
 )
 from intent_aligner.units import Item, Segmentable, SystemRules, speaker_label
-from intent_aligner.window import PROMPT_BUDGET, Count, Digests, ToolCompression, window_text
+from intent_aligner.window import (
+    PROMPT_BUDGET,
+    TOOL_WINDOW_DESCRIPTION,
+    Count,
+    Digests,
+    ToolCompression,
+    window_text,
+)
 
 MAX_ATTEMPTS = 4
 CONTEXT_CHARS = 30
@@ -48,7 +55,7 @@ FEEDBACK_ROOM = 2_000
 _SEG_TASK = "把对话里的一次发言按意图切成连续的段落"
 
 _SEG_INTRO = f"""\
-发言可能是用户说的、AI 对用户说的，或系统给出的常驻规则，<说话的一方> 写明是谁。<header> 的 graphs 是到目前为止每个 topic 的意图图谱（键是 topic 编号），用它看清说话的一方在接着做哪件事，指代的是哪个已有意图。有 <此前的对话> 时，它是这次发言之前的对话，其中每一轮的工具操作已经压缩成一段概括（【AI 的工具操作】）；它只用来理解说话的一方在回应什么、指的是什么，不切分它。要切的发言分成两部分：<已处理> 是前面已经切好的文本，<剩余> 是还没有切的文本。你只确定下一段，它从 <剩余> 的第一个字符开始，到哪里结束由你判断。{EVIDENCE_NOTE}"""
+发言可能是用户说的、AI 对用户说的，或系统给出的常驻规则，<说话的一方> 写明是谁。<header> 的 graphs 是到目前为止每个 topic 的意图图谱（键是 topic 编号），用它看清说话的一方在接着做哪件事，指代的是哪个已有意图。有 <此前的对话> 时，它是这次发言之前的对话，其中{TOOL_WINDOW_DESCRIPTION}；它只用来理解说话的一方在回应什么、指的是什么，不切分它。要切的发言分成两部分：<已处理> 是前面已经切好的文本，<剩余> 是还没有切的文本。你只确定下一段，它从 <剩余> 的第一个字符开始，到哪里结束由你判断。{EVIDENCE_NOTE}"""
 
 _SEG_CONTEXT = """\
 一段是一串连续的文本，其中表达的意图集合保持不变；意图集合一变，这一段就结束。一个句子可以被切成几段，几句话也可以是一段。本身没有意图的内容（客套话、粘贴进来的材料、日志、表格、图片标记 [Image #N]）归入用到它、说明它或回应它的那一段，不单独成段。"""
@@ -80,7 +87,7 @@ SCHEMA = {
     "type": "object",
     "properties": {
         "intents": {"type": "array", "items": STATED_INTENT_SCHEMA},
-        "segment_end": {"type": "string", "minLength": 1},
+        "segment_end": {"type": "string"},
     },
     "required": ["intents", "segment_end"],
     "additionalProperties": False,
@@ -93,7 +100,7 @@ class SegmentAnswer(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     intents: list[StatedIntent]
-    segment_end: str
+    segment_end: str = Field(pattern=r"\S")
 
 
 class Segment(BaseModel):
@@ -104,7 +111,7 @@ class Segment(BaseModel):
     a round compression's, was kept although its thinking reached the cap.
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     start: int
     end: int
@@ -118,7 +125,7 @@ class Segment(BaseModel):
 class MessageSegments(BaseModel):
     """One line of the segments file: the next segments of a speech or rule section."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     uuid: str
     segments: list[Segment]
@@ -145,6 +152,8 @@ def locate_end(body: str, start: int, anchor: str, *, from_start: bool) -> int:
         >>> locate_end("好的，好的，就这样。", 3, "好的，", from_start=True)
         6
     """
+    if not anchor.strip():
+        raise AnchorError("segment_end 必须包含非空白字符。", ambiguous=False)
     rest = body[start:]
     if from_start:
         if not rest.startswith(anchor):

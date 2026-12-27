@@ -21,6 +21,8 @@ from intent_aligner.replay import (
     write_atomic,
 )
 
+_POLL_SECONDS = 0.5
+
 
 def inputs(run: Run) -> Iterator[Path]:
     """The files whose change can change the page."""
@@ -97,13 +99,20 @@ class Snapshots:
             self.revision += 1
             self.condition.notify_all()
 
-    def watch(self) -> None:
-        """Poll twice a second until stopped; a half-written run record waits for the next poll."""
-        while not self.stop.wait(0.5):
+    def refresh_when_ready(self) -> None:
+        """A writer may be between records even when the server first starts."""
+        while not self.stop.is_set():
             try:
                 self.refresh()
+                return
             except (OSError, ValueError) as error:
                 print(f"Waiting for a complete run record: {error}", file=sys.stderr, flush=True)
+                self.stop.wait(_POLL_SECONDS)
+
+    def watch(self) -> None:
+        """Poll twice a second until stopped."""
+        while not self.stop.wait(_POLL_SECONDS):
+            self.refresh_when_ready()
 
 
 def serve(
@@ -162,7 +171,7 @@ def serve(
     with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
         monitor = threading.Thread(target=state.watch, daemon=True)
         try:
-            state.refresh()
+            state.refresh_when_ready()
             monitor.start()
             print(f"http://127.0.0.1:{server.server_port}/", flush=True)
             server.serve_forever()

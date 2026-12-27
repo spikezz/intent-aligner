@@ -72,8 +72,7 @@ MAX_ATTEMPTS = 3
 VERBATIM_CHARS = 600
 # Room kept free for the retry feedback a second attempt appends.
 FEEDBACK_ROOM = 1_000
-# Every chunk of a result repeats the call's full text, so a call must leave this much
-# of the prompt for the result; the largest call in the corpus (6,116 tokens) leaves 1,650.
+# Reserve space for the result when repeating call context in every chunk.
 MIN_RESULT_ROOM = 1_000
 # A round's opening speech is repeated in every batch of its trajectory, so it is cut to
 # this many tokens; the corpus has single messages (38cb90a8) larger than a whole prompt.
@@ -94,7 +93,7 @@ CALL_SYSTEM_PROMPT = """\
 """
 
 RESULT_SYSTEM_PROMPT = """\
-你在压缩 AI 的思考、工具结果、系统推送或任务通知，让后面读对话的人不看原文也知道它说了什么。工具结果前的 <调用> 给出 AI 的意图和调用原文。若有 <用户修改>，用户改动提议后才批准，理解结果时以修改后的内容为准。<结果> 是待压缩的原文；结果太长时，<结果> 只是其中一段，会注明是第几段。
+你在压缩 AI 的思考、工具结果、系统推送或任务通知，让后面读对话的人不看原文也知道它说了什么。工具结果前的 <调用> 给出 AI 的意图，有“原文”一栏时还给出调用原文。若有 <用户修改>，用户改动提议后才批准，理解结果时以修改后的内容为准。<结果> 是待压缩的原文；结果太长时，<结果> 只是其中一段，会注明是第几段。
 
 回答 summary：<结果> 说了什么，一句话。只保留这个结论直接依据的具体信息，例如决定结论的数值、状态、报错的关键原文；其余细节归纳进结论，不逐项列出。
 """

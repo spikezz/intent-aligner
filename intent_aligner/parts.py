@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict
 
 from intent_aligner.claude_timeline import record_key
 from intent_aligner.jsonl import Record, read_jsonl
-from intent_aligner.units import Item, Speech
+from intent_aligner.units import Item, Speech, codex_rows
 
 PART_FILE = "part.json"
 
@@ -70,20 +70,25 @@ def unit_start(merged: Path, items: Sequence[Item]) -> int:
 
 
 def record_line(merged: Path, uuid: str) -> int:
-    """The 0-based line of the Claude record `uuid` in `merged`."""
-    record = re.sub(r"#(?:rule|push|speech|thinking)-\d+$", "", uuid)
-    part = part_of(merged)
-    offset = part.first_line - 1 if part else 0
-    for entry in read_jsonl(merged):
-        if not isinstance(entry, Record):
-            if record.startswith("missing:") and record.endswith(
-                f":{merged.stem}:{offset + entry.line}"
-            ):
+    """Only Claude keys carry block suffixes. Codex IDs belong to the event or response."""
+    if merged.name.startswith("codex-"):
+        for line, item in codex_rows(merged):
+            if item.source.uuid == uuid:
+                return line
+    else:
+        record = re.sub(r"#(?:rule|push|speech|thinking)-\d+$", "", uuid)
+        part = part_of(merged)
+        offset = part.first_line - 1 if part else 0
+        for entry in read_jsonl(merged):
+            if not isinstance(entry, Record):
+                if record.startswith("missing:") and record.endswith(
+                    f":{merged.stem}:{offset + entry.line}"
+                ):
+                    return entry.line
+                continue
+            session = entry.data.get("sessionId", merged.stem)
+            if record_key(entry.data, entry.line + offset, session) == record:
                 return entry.line
-            continue
-        session = entry.data.get("sessionId", merged.stem)
-        if record_key(entry.data, entry.line + offset, session) == record:
-            return entry.line
     raise ValueError(f"No record {uuid} in {merged}; the items were read from another file.")
 
 
