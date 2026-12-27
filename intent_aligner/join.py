@@ -26,7 +26,7 @@ from intent_aligner.replay import (
     parse_run,
     write_atomic,
 )
-from intent_aligner.units import Actor, Speech, SystemRules, conversation_units
+from intent_aligner.units import Actor, AIThinking, Speech, SystemRules, conversation_units
 from intent_aligner.window import round_entry, round_start
 
 TEMPLATE = Path(__file__).with_name("join.html")
@@ -45,8 +45,8 @@ class TopicGraph(BaseModel):
 class Block(BaseModel):
     """One extracted block: which items of the session it covers and the graphs it ended with.
 
-    `last_item` is the item of the last unit the block's run assigned, so a block whose
-    run was cut ends before the cut. The block is the whole session when it covers items
+    `last_item` includes thinking following the last assigned unit, up to the cut.
+    The block is the whole session when it covers items
     0 to `session_last_item`.
     """
 
@@ -146,11 +146,16 @@ def _session_span(merged: Path, conversation: Conversation) -> tuple[int, int]:
     return offset, len(session) - 1
 
 
-def _last_assigned(conversation: Conversation) -> int:
-    steps = walk_so_far(
-        conversation.items, conversation.segments, conversation.digests, conversation.start
+def _block_end(conversation: Conversation) -> int:
+    """Include trailing thinking before the next round or at the end of the session."""
+    end = (
+        conversation.unit_items[len(conversation.assignments) - 1]
+        if conversation.assignments
+        else conversation.start - 1
     )
-    return steps[len(conversation.assignments) - 1].index
+    while end + 1 < len(conversation.items) and isinstance(conversation.items[end + 1], AIThinking):
+        end += 1
+    return end
 
 
 def load_block(directory: Path) -> _Loaded:
@@ -177,7 +182,7 @@ def load_block(directory: Path) -> _Loaded:
         directory=str(directory),
         session=run.merged.stem,
         first_item=offset + conversation.start,
-        last_item=offset + _last_assigned(conversation),
+        last_item=offset + _block_end(conversation),
         session_last_item=session_last_item,
         topics={
             topic: TopicGraph(
@@ -314,7 +319,7 @@ def build_join(earlier: Path, later: Path) -> JoinPage:
                     _cut_sentence(first, second)
                     + f"接点窗口显示切点前的最后一轮和切点后的第一轮，共 {len(seam)} 项。"
                     "用户或 AI 的一次发言开启一轮。系统规则只在图谱中显示。"
-                    "窗口显示发言原文、工具调用和观测的第一级概括。"
+                    "窗口显示发言原文，以及 AI 的思考、工具调用和观测的第一级摘要。"
                 ),
                 seam=seam,
             ),

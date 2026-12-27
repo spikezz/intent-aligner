@@ -18,6 +18,7 @@ from intent_aligner.parts import record_line, write_part
 from intent_aligner.seeds import SessionSeed
 from intent_aligner.units import (
     AIText,
+    AIThinking,
     Observation,
     Relay,
     SystemRules,
@@ -26,6 +27,7 @@ from intent_aligner.units import (
     UserSignal,
     claude_units,
     speaker_label,
+    thinking_before,
 )
 from intent_aligner.window import Digests, raw_text, round_entry
 from tests.test_units import _attachment, _claude_user, _queued, _system, _texts, _write
@@ -54,6 +56,10 @@ def _result(text: str, **fields: Any) -> Row:
 
 def _text(text: str) -> Row:
     return {"type": "text", "text": text}
+
+
+def _thinking(text: str) -> Row:
+    return {"type": "thinking", "thinking": text, "signature": "opaque"}
 
 
 def _queue(op: str, text: str = "") -> Row:
@@ -277,7 +283,7 @@ def test_aside_only_merges_the_question_and_answer_in_time_order(
             _claude_user("u", [_text(question)] if as_blocks else question, isSidechain=True),
             2,
         ),
-        at(_assistant(_text("Answer."), uuid="r", isSidechain=True), 4),
+        at(_assistant(_thinking("Check."), _text("Answer."), uuid="r", isSidechain=True), 4),
         at(_result("no tool"), 5),
         name="agent-aside_question-demo.jsonl",
     )
@@ -291,6 +297,7 @@ def test_aside_only_merges_the_question_and_answer_in_time_order(
         ("user_message", "start"),
         ("user_message", "Question?"),
         ("user_message", "middle"),
+        ("ai_thinking", "Check."),
         ("ai_text", "Answer."),
     ]
 
@@ -327,13 +334,135 @@ def test_compaction_carries_a_scheduled_reference(tmp_path: Path) -> None:
     assert isinstance(note, Observation) and "tx" in note.text and "make tea" not in note.text
 
 
+def test_thinking_in_place_and_parallel_calls_across_message_fragments(tmp_path: Path) -> None:
+    records = [
+        _assistant(
+            _thinking(""),
+            _thinking(" \n"),
+            {"type": "redacted_thinking", "data": "opaque"},
+            _thinking(" first "),
+            _thinking("second"),
+        ),
+        *[
+            _assistant({"type": "tool_use", "name": "Read", "input": {}, "id": key}, uuid=key)
+            for key in ("b", "c", "d")
+        ],
+        _assistant(_thinking("explain"), _text("done"), _thinking("last"), uuid="e"),
+    ]
+    for row in records[1:3]:
+        row["message"]["id"] = "parallel"
+    path = _write(tmp_path, *records)
+    items = list(claude_units(path))
+    assert [i.kind for i in items] == [
+        "ai_thinking",
+        "ai_thinking",
+        "tool_call",
+        "tool_call",
+        "tool_call",
+        "ai_thinking",
+        "ai_text",
+        "ai_thinking",
+    ]
+    assert [(i.source.uuid, i.text) for i in items if isinstance(i, AIThinking)] == [
+        ("a", " first "),
+        ("a#thinking-2", "second"),
+        ("e", "explain"),
+        ("e#thinking-2", "last"),
+    ]
+    assert record_line(path, "e#thinking-2") == 4
+    assert thinking_before(items, 2) == thinking_before(items, 3) == [0, 1]
+    assert thinking_before(items, 4) == []
+    assert thinking_before(items, 6) == [5]
+
+
+@pytest.mark.parametrize("result_id", ["tx", "other"])
+def test_parallel_calls_share_thinking_only_across_their_own_results(
+    tmp_path: Path, result_id: str
+) -> None:
+    other = _assistant({"type": "tool_use", "name": "Read", "input": {}, "id": "other"}, uuid="o")
+    other["message"]["id"] = "previous"
+    thought = _assistant(_thinking("check both files"), uuid="t")
+    first = _call("Read")
+    second = _assistant({"type": "tool_use", "name": "Read", "input": {}, "id": "ty"}, uuid="b")
+    for row in (thought, first, second):
+        row["message"]["id"] = "parallel"
+    result = _claude_user("r", [{"type": "tool_result", "tool_use_id": result_id, "content": "ok"}])
+    items = list(claude_units(_write(tmp_path, other, thought, first, result, second)))
+    assert thinking_before(items, 2) == [1]
+    assert thinking_before(items, 4) == ([1] if result_id == "tx" else [])
+    assert isinstance(items[1], AIThinking) and items[1].message_id == "parallel"
+
+
+@pytest.mark.parametrize(
+    "partial",
+    ["  middle  ", "start middle end", "second\n\nthird"],
+)
+def test_synthetic_thinking_can_repeat_part_of_the_session(tmp_path: Path, partial: str) -> None:
+    path = _write(
+        tmp_path,
+        _assistant(_thinking("start middle end\n"), _thinking("second"), _thinking("third")),
+        _assistant(_thinking(partial), model="<synthetic>", uuid="b"),
+        _assistant(_thinking(partial), uuid="c"),
+    )
+    assert [i.text for i in claude_units(path) if isinstance(i, AIThinking)] == [
+        "start middle end\n",
+        "second",
+        "third",
+        partial,
+    ]
+
+
+@pytest.mark.parametrize(
+    "intervening",
+    [
+        [_claude_user("u", "next", promptSource="queued")],
+        [_call("AskUserQuestion"), _result("answered", toolUseResult={"answers": {"Go?": "Yes"}})],
+    ],
+)
+def test_synthetic_repeat_after_delivered_user_input(
+    tmp_path: Path, intervening: list[Row]
+) -> None:
+    path = _write(
+        tmp_path,
+        _assistant(_thinking("same"), uuid="initial"),
+        *intervening,
+        _assistant(_thinking("same"), model="<synthetic>", uuid="repeat"),
+    )
+    items = list(claude_units(path))
+    assert any(isinstance(i, UserMessage) and i.delivered for i in items)
+    assert [i.source.uuid for i in items if isinstance(i, AIThinking)] == ["initial"]
+
+
+def test_synthetic_thinking_deduplicates_across_turns_within_one_session(tmp_path: Path) -> None:
+    repeated = _thinking("same")
+    path = _write(
+        tmp_path,
+        _assistant(repeated, repeated, _thinking("different")),
+        _assistant(repeated, _thinking("partial"), model="<synthetic>", uuid="b"),
+        _assistant(repeated, model="<synthetic>", uuid="c", sessionId="other"),
+        _claude_user("u", "again"),
+        _assistant(repeated, model="<synthetic>", uuid="d"),
+        _system("turn_duration", "end", durationMs=5),
+        _assistant(repeated, model="<synthetic>", uuid="e"),
+    )
+    items = list(claude_units(path))
+    assert [i.text for i in items if isinstance(i, AIThinking)] == [
+        "same",
+        "same",
+        "different",
+        "partial",
+        "same",
+    ]
+    part = write_part(path, 1, None, None, tmp_path / "slice", None, "test")
+    assert list(claude_units(part)) == items[3:]
+
+
 def test_repeated_summaries_and_read_metadata(tmp_path: Path) -> None:
     path = _write(
         tmp_path,
         _claude_user("u", "summary", isCompactSummary=True),
         _system("away_summary", content="summary"),
         _attachment("plan_file_reference", planContent="plan"),
-        _assistant({"type": "thinking", "thinking": "partial"}, model="<synthetic>"),
         _claude_user("i", [{"type": "image", "source": {}}], isMeta=True),
         _claude_user("d", [{"type": "document", "source": {}}], isMeta=True),
         _claude_user("n", "[Image: original 1x1]", isMeta=True),

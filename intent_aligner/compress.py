@@ -1,12 +1,9 @@
-"""Compress tool work and pushed observations before the main loop runs (level 1).
+"""Compress AI thinking, tool work and pushed observations before the main loop (level 1).
 
-The call becomes its intents and what it acts on, the result one sentence per chunk,
-read against the call's intents and full text. Each push is an independent job, kept
-verbatim through 600 characters and otherwise summarized by the same chunking pass.
-A valid capped answer is kept and its digest marked for review. The call's intents, each with evidence
-in the call text, are also the intents the main loop records for the call, so it does
-not ask for them again. A call and its result are one job; jobs read nothing of the
-conversation around them and run in parallel.
+Each call reads the thinking leading to it. Its intents and their evidence carry
+through to the main loop. Each result is read against its call. Pushes and thinking
+are independent jobs, kept verbatim through 600 characters and otherwise summarized
+by the same chunking pass. Valid capped answers are kept and marked for review.
 
 summarize_trajectory is what the main loop calls when a prompt would not fit: it turns
 the oldest tool records of the window into one passage (intent_aligner.window).
@@ -28,7 +25,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, model_validator
 
-from intent_aligner.intent import INTENT_SCHEMA, Intent, stray_evidence
+from intent_aligner.evidence import SourceText, locate_quote
+from intent_aligner.intent import INTENT_SCHEMA, Intent
 from intent_aligner.llm import (
     CALL_SUBJECT,
     CALLS_FILE,
@@ -43,6 +41,8 @@ from intent_aligner.llm import (
     qwen_tokens,
 )
 from intent_aligner.units import (
+    THINKING_SEPARATOR,
+    AIThinking,
     Item,
     Observation,
     Speech,
@@ -61,12 +61,15 @@ from intent_aligner.window import (
     Digests,
     PushedDigest,
     ResultDigest,
+    ThinkingDigest,
     WindowError,
+    call_sources,
+    item_label,
     load_digests,
 )
 
 MAX_ATTEMPTS = 3
-VERBATIM_PUSH_CHARS = 600
+VERBATIM_CHARS = 600
 # Room kept free for the retry feedback a second attempt appends.
 FEEDBACK_ROOM = 1_000
 # Every chunk of a result repeats the call's full text, so a call must leave this much
@@ -79,25 +82,25 @@ MESSAGE_ROOM = 2_000
 LABEL_ROOM = 50
 
 CALL_SYSTEM_PROMPT = """\
-你在提炼 AI 助手一次工具调用的意图，让后面读对话的人不看原文也知道这次调用是做什么的。<调用> 是这次调用的完整原文。
+你在提炼 AI 助手一次工具调用的意图，让后面读对话的人不看原文也知道这次调用是做什么的。<调用> 是这次调用的完整原文，前面若有 <思考>，是 AI 在调用前写下的想法。
 
 回答两项：
 - intents：这次调用想达成什么。只写意图，不写具体怎么做。一次调用通常只有一个意图；同时做了几件意图不同的事时，每个意图各写一项。每项回答四项：
   - text：意图，一句话。
-  - evidence：这个意图在 <调用> 原文里的依据，原样摘录。可以用 … 省略中间的部分，但被 … 分开的每个片段都必须原样出现在 <调用> 里，并且按原文的先后顺序排列。
-  - explicit：调用里写明了这个意图就是 true，比如 Bash 调用的 description 字段、代码里说明用途的注释；意图是从命令、路径和参数推断出来的，就是 false。
-  - note：explicit 为 false 时，写从调用里的什么推断出了这个意图；explicit 为 true 时写空字符串。
+  - evidence：这个意图在 <思考> 或 <调用> 原文里的依据，原样摘录。可以用 … 省略中间的部分，但被 … 分开的每个片段都必须原样出现在原文里，并且按原文的先后顺序排列。
+  - explicit：思考或调用里写明了这个意图就是 true，比如 Bash 调用的 description 字段、代码里说明用途的注释；意图是从命令、路径和参数推断出来的，就是 false。
+  - note：explicit 为 false 时，写从什么推断出了这个意图；explicit 为 true 时写空字符串。
 - targets：这次调用针对的具体对象：路径、文件名、关键参数和数值。
 """
 
 RESULT_SYSTEM_PROMPT = """\
-你在压缩工具结果、系统推送或任务通知，让后面读对话的人不看原文也知道它说了什么。工具结果前的 <调用> 给出 AI 的意图和调用原文。若有 <用户修改>，用户改动提议后才批准，理解结果时以修改后的内容为准。<结果> 是观测的原文；结果太长时，<结果> 只是其中一段，会注明是第几段。
+你在压缩 AI 的思考、工具结果、系统推送或任务通知，让后面读对话的人不看原文也知道它说了什么。工具结果前的 <调用> 给出 AI 的意图和调用原文。若有 <用户修改>，用户改动提议后才批准，理解结果时以修改后的内容为准。<结果> 是待压缩的原文；结果太长时，<结果> 只是其中一段，会注明是第几段。
 
 回答 summary：<结果> 说了什么，一句话。只保留这个结论直接依据的具体信息，例如决定结论的数值、状态、报错的关键原文；其余细节归纳进结论，不逐项列出。
 """
 
 ROUND_SYSTEM_PROMPT = """\
-你在概括 AI 助手连续做的一段工具操作。这段概括会放进对话记录，代替这些操作的逐条记录。后面判断意图的人会读它，要靠它知道 AI 这段时间在为什么事做操作、做到了哪一步、发现了什么。<发言> 是紧挨在这段操作前面的那次发言，开头注明是用户说的还是 AI 说的；发言太长时只保留开头，并会注明。如果这次发言是注明了“AI 工作时发出”的用户消息，AI 可能还在接着做之前的请求。对话开头没有发言时，没有 <发言> 这一项。<轨迹> 按时间顺序列出每次工具调用的意图、对象和结果，或者更细的轨迹已经写成的几段概括；太长时 <轨迹> 只是其中一段，会注明是第几段，这时只概括这一段。
+你在概括 AI 助手连续做的一段工具操作。这段概括会放进对话记录，代替这些操作的逐条记录。后面判断意图的人会读它，要靠它知道 AI 这段时间在为什么事做操作、做到了哪一步、发现了什么。<发言> 是紧挨在这段操作前面的那次发言，开头注明是用户说的还是 AI 说的；发言太长时只保留开头，并会注明。如果这次发言是注明了“AI 工作时发出”的用户消息，AI 可能还在接着做之前的请求。对话开头没有发言时，没有 <发言> 这一项。<轨迹> 按时间顺序列出 AI 的思考和每次工具调用的意图、对象和结果，或者更细的轨迹已经写成的几段概括；太长时 <轨迹> 只是其中一段，会注明是第几段，这时只概括这一段。
 
 回答 summary：一小段话，写出 AI 在为什么事做这些操作、最后的状态和结论、还没解决的问题。只保留和最后结论直接相关的对象和数值，例如结论依据的关键数值、改动或产出的文件；单次操作的细节和其余数值归纳进主线，不逐项列出。只供 AI 自己中转的东西不写，例如后台任务 ID 和临时输出文件名。
 """
@@ -121,7 +124,7 @@ SUMMARY_SCHEMA = {
 
 
 class _CallAnswer(BaseModel):
-    """Validated with the rendered call as context, which every evidence must quote."""
+    """Validate against exactly the visible part of each source."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -130,13 +133,15 @@ class _CallAnswer(BaseModel):
 
     @model_validator(mode="after")
     def _evidence_quotes_the_call(self, info: ValidationInfo) -> _CallAnswer:
-        assert isinstance(info.context, str), "validate with the call text as context"
-        strays = stray_evidence(self.intents, info.context)
-        if strays:
-            raise ValueError(
-                f"这些 evidence 不是 <调用> 原文的摘录：{strays!r}。evidence 被 … 分开的每个片段"
-                "都必须原样出现在 <调用> 里，并且按原文的先后顺序排列。"
-            )
+        sources = info.context
+        assert isinstance(sources, list)
+        for intent in self.intents:
+            try:
+                locate_quote(intent.evidence, sources, unique=False)
+            except ValueError as error:
+                if len(sources) == 1:
+                    raise ValueError(f"这些 evidence 不是 <调用> 原文的摘录：{error}") from error
+                raise ValueError(f"请从 <思考> 或 <调用> 中原样摘录依据。{error}") from error
         return self
 
 
@@ -152,7 +157,7 @@ class _ResultAnswer(_SummaryAnswer):
     @model_validator(mode="after")
     def _nonempty(self) -> _ResultAnswer:
         if not self.summary.strip():
-            raise ValueError("观测的 summary 不能为空。")
+            raise ValueError("summary 不能为空。")
         return self
 
 
@@ -183,7 +188,8 @@ def compress_conversation(
     jobs: list[Callable[[], list[Digest]]] = [
         partial(
             _compress_pair,
-            item,
+            items,
+            index,
             results.get(item.tool_use_id),
             corrections.get(item.tool_use_id),
             done,
@@ -191,16 +197,19 @@ def compress_conversation(
             ask_result,
             count,
         )
-        for item in items
+        for index, item in enumerate(items)
         if isinstance(item, ToolCall)
         and (item.tool_use_id not in done.calls or item.tool_use_id in pending)
     ]
     jobs.extend(
-        partial(_compress_push, item, ask_result, count)
+        partial(_compress_standalone, item, ask_result, count)
         for item in items
-        if isinstance(item, Observation)
-        and item.tool_use_id is None
-        and item.source.uuid not in done.pushed
+        if (isinstance(item, AIThinking) and item.source.uuid not in done.thinking)
+        or (
+            isinstance(item, Observation)
+            and item.tool_use_id is None
+            and item.source.uuid not in done.pushed
+        )
     )
     yield from _run_jobs(jobs, done, workers)
 
@@ -228,7 +237,8 @@ def _run_jobs(
 
 
 def _compress_pair(
-    call: ToolCall,
+    items: Sequence[Item],
+    index: int,
     result: Observation | None,
     correction: str | None,
     done: Digests,
@@ -237,11 +247,13 @@ def _compress_pair(
     count: Count,
 ) -> list[Digest]:
     """A call (unless done) then its result; a rejected or unanswered call has no result."""
+    call = items[index]
+    assert isinstance(call, ToolCall)
     CALL_SUBJECT.set(f"tool:{call.tool_use_id}")
     made: list[Digest] = []
     digest = done.calls.get(call.tool_use_id)
     if digest is None:
-        digest = _compress_call(call, ask_call, count)
+        digest = _compress_call(items, index, ask_call, count)
         made.append(digest)
     if result is not None and call.tool_use_id not in done.results:
         head = f"<调用>\n意图：{digest.purpose}\n原文：\n{call.text}\n</调用>\n\n"
@@ -259,29 +271,64 @@ def _compress_pair(
     return made
 
 
-def _compress_call(item: ToolCall, ask: Ask, count: Count) -> CallDigest:
-    prompt = f"<调用>\n{item.text}\n</调用>"
+def _call_prompt(call: ToolCall, thinking: str, count: Count) -> tuple[str, int]:
+    """Reserve the full call first. Count the label and delimiters with the retained suffix."""
+    prompt = f"<调用>\n{call.text}\n</调用>"
     room = PROMPT_BUDGET - count(CALL_SYSTEM_PROMPT) - FEEDBACK_ROOM
     if count(prompt) > room:
         raise LLMError(
-            f"Tool call {item.tool_use_id} needs {count(prompt):,} tokens but the prompt budget "
+            f"Tool call {call.tool_use_id} needs {count(prompt):,} tokens but the prompt budget "
             f"leaves {room:,}; the largest call in the corpus was 6,116, so check its input."
         )
-    answer, review = _ask_until_valid(ask, prompt, _CallAnswer, item.tool_use_id, item.text)
+    if not thinking:
+        return prompt, 0
+
+    def with_thinking(start: int) -> str:
+        label = "（太长，只保留末尾）" if start else ""
+        return f"<思考>{label}\n{thinking[start:]}\n</思考>\n\n{prompt}"
+
+    full = with_thinking(0)
+    if count(full) <= room:
+        return full, 0
+    low, high = 1, len(thinking)
+    while low < high:
+        middle = (low + high) // 2
+        if count(with_thinking(middle)) <= room:
+            high = middle
+        else:
+            low = middle + 1
+    if low == len(thinking):
+        omitted = f"<思考>（太长，已省略）</思考>\n\n{prompt}"
+        return (omitted if count(omitted) <= room else prompt), low
+    return with_thinking(low), low
+
+
+def _compress_call(items: Sequence[Item], index: int, ask: Ask, count: Count) -> CallDigest:
+    item = items[index]
+    assert isinstance(item, ToolCall)
+    sources = call_sources(items, index)
+    thinking = THINKING_SEPARATOR.join(s.text for s in sources[:-1])
+    prompt, start = _call_prompt(item, thinking, count)
+    if start:
+        sources = call_sources(items, index, start)
+    answer, review = _ask_until_valid(ask, prompt, _CallAnswer, item.tool_use_id, sources)
     return CallDigest(
         tool_use_id=item.tool_use_id,
         intents=answer.intents,
         targets=answer.targets,
+        thinking_start=start,
         review_reason=review,
     )
 
 
-def _compress_push(item: Observation, ask: Ask, count: Count) -> list[Digest]:
-    CALL_SUBJECT.set(f"push:{item.source.uuid}")
-    if len(item.text) <= VERBATIM_PUSH_CHARS:
-        return [PushedDigest(uuid=item.source.uuid, summaries=[item.text])]
-    label = "任务通知" if item.origin == "task_notification" else "系统"
-    return [_compress_result(item, f"【{label}】\n", ask, count)]
+def _compress_standalone(item: Observation | AIThinking, ask: Ask, count: Count) -> list[Digest]:
+    uuid = item.source.uuid
+    if len(item.text) <= VERBATIM_CHARS:
+        digest = ThinkingDigest if isinstance(item, AIThinking) else PushedDigest
+        return [digest(uuid=uuid, summaries=[item.text])]
+    subject = "thinking" if isinstance(item, AIThinking) else "push"
+    CALL_SUBJECT.set(f"{subject}:{uuid}")
+    return [_compress_result(item, f"【{item_label(item)}】\n", ask, count)]
 
 
 def _result_room(head: str, count: Count) -> int:
@@ -289,12 +336,12 @@ def _result_room(head: str, count: Count) -> int:
 
 
 def _compress_result(
-    item: Observation, head: str, ask: Ask, count: Count
-) -> ResultDigest | PushedDigest:
+    item: Observation | AIThinking, head: str, ask: Ask, count: Count
+) -> ResultDigest | PushedDigest | ThinkingDigest:
     room = _result_room(head, count)
     if room < MIN_RESULT_ROOM:
         raise LLMError(
-            f"Observation {item.digest_key} leaves {room:,} tokens for each chunk of its result, "
+            f"Item {item.digest_key} leaves {room:,} tokens for each chunk of its result, "
             f"below {MIN_RESULT_ROOM:,}; check the input."
         )
     parts = chunks(item.text, room, count)
@@ -308,6 +355,8 @@ def _compress_result(
         if review is not None:
             reviews.append(f"chunk {number}/{len(parts)}: {review}")
     reason = "; ".join(reviews) or None
+    if isinstance(item, AIThinking):
+        return ThinkingDigest(uuid=item.source.uuid, summaries=summaries, review_reason=reason)
     if item.tool_use_id is None:
         return PushedDigest(uuid=item.source.uuid, summaries=summaries, review_reason=reason)
     return ResultDigest(tool_use_id=item.tool_use_id, summaries=summaries, review_reason=reason)
@@ -396,7 +445,7 @@ def _longest_prefix(line: str, room: int, count: Count) -> int:
 
 
 def _ask_until_valid[Answer: BaseModel](
-    ask: Ask, prompt: str, schema: type[Answer], key: str, context: str | None = None
+    ask: Ask, prompt: str, schema: type[Answer], key: str, context: list[SourceText] | None = None
 ) -> tuple[Answer, str | None]:
     """The first valid answer, and a review reason when its thinking reached the cap.
 
@@ -437,7 +486,7 @@ def _until(items: list[Item], uuid: str | None) -> list[Item]:
 def main() -> None:
     """CLI entry point: compress one merged conversation, appending digests to --out."""
     parser = argparse.ArgumentParser(
-        description="Compress tool calls and observations with an LLM."
+        description="Compress AI thinking, tool calls and observations with an LLM."
     )
     parser.add_argument("merged", type=Path)
     parser.add_argument("--backend", choices=["claude", "codex", "hive"], default="hive")

@@ -24,6 +24,31 @@ def test_excerpt_order_and_code_points_survive_json() -> None:
         locate_quote("通过…开始", sources)
 
 
+def test_quote_across_thinking_blocks_splits_only_when_no_source_has_it_whole() -> None:
+    sources = [
+        SourceText(2, "r", "先检查", 10),
+        SourceText(3, "r", "再运行"),
+        SourceText(4, "r", "Bash"),
+    ]
+    quote = "检查\n\n再运行…Bash"
+    assert locate_quote(quote, sources) == (
+        Address(2, "r", 11, 13),
+        Address(3, "r", 0, 3),
+        Address(4, "r", 0, 4),
+    )
+    sources.insert(2, SourceText(5, "r", "检查\n\n再运行"))
+    assert locate_quote(quote, sources) == (Address(5, "r", 0, 7), Address(4, "r", 0, 4))
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_retry_quotes_at_most_200_characters_of_evidence(ambiguous: bool) -> None:
+    quote = "长" * 200 + "尾" * 5000
+    sources = [SourceText(0, "r", quote * 2 if ambiguous else "短")]
+    with pytest.raises(ValueError, match="多个可能" if ambiguous else "按顺序") as error:
+        locate_quote(quote, sources)
+    assert "尾" not in str(error.value)
+
+
 def test_ambiguous_or_hidden_quote_is_not_given_an_invented_source() -> None:
     records = [SourceText(0, "r", "甲操作完成"), SourceText(1, "d", "乙操作完成")]
     with pytest.raises(ValueError, match="多个可能"):

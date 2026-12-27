@@ -9,6 +9,7 @@ import pytest
 from intent_aligner.intent import Intent
 from intent_aligner.units import (
     AIText,
+    AIThinking,
     Item,
     Observation,
     Source,
@@ -22,6 +23,7 @@ from intent_aligner.window import (
     CallDigest,
     Digests,
     ResultDigest,
+    ThinkingDigest,
     ToolCompression,
     WindowError,
     render_following,
@@ -144,6 +146,17 @@ def test_following_starts_after_the_unit_and_stops_at_the_item_limit() -> None:
     assert "意图c0" not in text, text
     assert f"意图c{FOLLOWING_ITEMS} " in text, text
     assert f"意图c{FOLLOWING_ITEMS + 1} " not in text, text
+
+
+def test_following_counts_thinking_only_towards_the_token_budget() -> None:
+    items, digests = _many_calls(FOLLOWING_ITEMS + 2)
+    items.insert(1, AIThinking(source=_source("a"), text="目的"))
+    digests.thinking["a"] = ThinkingDigest(uuid="a", summaries=["目的"])
+    text = render_following(items, 0, digests, len)
+    assert text.startswith("【AI 的思考】\n目的")
+    assert f"意图c{FOLLOWING_ITEMS} " in text
+    assert f"意图c{FOLLOWING_ITEMS + 1} " not in text
+    assert render_following(items, 0, digests, lambda _: FOLLOWING_BUDGET) == "【AI 的思考】\n目的"
 
 
 def test_following_keeps_whole_entries_within_its_budget() -> None:

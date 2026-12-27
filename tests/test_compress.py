@@ -11,8 +11,11 @@ import pytest
 
 from intent_aligner import compress
 from intent_aligner.compress import compress_conversation, summarize_trajectory
+from intent_aligner.corpus import TOOL_ROOT
+from intent_aligner.evidence import Address
 from intent_aligner.llm import TRUNCATED_FEEDBACK, Ask, LLMError, ThinkingCapped, TruncatedReply
-from intent_aligner.units import Item, Observation, Relay, UserSignal
+from intent_aligner.store import Stores
+from intent_aligner.units import AIThinking, Item, Observation, Relay, UserSignal
 from intent_aligner.window import (
     PROMPT_BUDGET,
     CallDigest,
@@ -21,7 +24,9 @@ from intent_aligner.window import (
     ResultDigest,
     load_digests,
     render_items,
+    resolve_address,
 )
+from tests.test_extract import _assignments, _new_then_first
 from tests.test_segment import _Script
 from tests.test_window import TIMELINE, _call, _call_digest, _result, _source, _user
 
@@ -326,3 +331,141 @@ def test_oversize_correction_stays_in_the_window_and_the_result_still_compresses
     assert "原文过长" in results.prompts[0]
     assert "c1" in done.results
     assert render_items([signal], 0, 1, done, []) == "【用户修改】\n" + signal.text
+
+
+def _explicit(evidence: str) -> str:
+    intent = {"text": "检查目录", "evidence": evidence, "explicit": True, "note": ""}
+    return json.dumps({"intents": [intent], "targets": "ls"})
+
+
+def test_parallel_calls_share_only_their_leading_thinking(tmp_path: Path) -> None:
+    first = _call("one")
+    second = _call("two").model_copy(update={"source": first.source})
+    third = _call("three")
+    items: list[Item] = [
+        AIThinking(source=_source("a"), text="目的"),
+        AIThinking(source=_source("b"), text="🔍检查目录"),
+        first,
+        second,
+        third,
+    ]
+    calls = _Script(
+        _explicit("目的…检查目录…command: ls"), _explicit("检查目录"), _explicit("Bash")
+    )
+    made = _run(items, Digests(), calls, _Script())
+    assert (
+        calls.prompts[:2]
+        == [f"<思考>\n目的\n\n🔍检查目录\n</思考>\n\n<调用>\n{first.text}\n</调用>"] * 2
+    )
+    assert calls.prompts[2] == f"<调用>\n{third.text}\n</调用>"
+    path = tmp_path / "digests.jsonl"
+    path.write_text("".join(d.model_dump_json() + "\n" for d in made))
+    done = load_digests(path)
+    assert not _run(items, done, _Script(), _Script())
+    stores = Stores(merged_file="demo", items=items)
+    records = _assignments(items, {}, done, _new_then_first([]), stores=stores)
+    assert [r.unit.tool_use_id for r in records] == ["one", "two", "three"]
+    intents = [r.intents[0] for r in records]
+    assert all(i.explicit for i in intents)
+    assert intents[0].evidence == (
+        Address(0, "r", 0, 2),
+        Address(1, "r", 1, 5),
+        Address(2, "r", 6, 17),
+    )
+    assert intents[1].evidence == (Address(1, "r", 1, 5),)
+    assert intents[2].evidence == (Address(4, "r", 0, 4),)
+    assert [stores.resolve(i.evidence) for i in intents] == [
+        "目的…检查目录…command: ls",
+        "检查目录",
+        "Bash",
+    ]
+    assert len(stores.stores["T001"].spans) == 1
+
+
+def test_overlong_thinking_preserves_tail_and_original_offsets() -> None:
+    text = "不要引用开头 检查目录" + "长" * (PROMPT_BUDGET * 2) + "🔍检查目录"
+    items: list[Item] = [
+        AIThinking(source=_source("a"), text="earlier"),
+        AIThinking(source=_source("b"), text=text),
+        _call("tx"),
+    ]
+    prompts: list[str] = []
+
+    def result(prompt: str) -> str:
+        prompts.append(prompt)
+        return '{"summary":"摘要"}'
+
+    calls = _Script(_explicit("不要引用开头"), _explicit("检查目录"))
+    done = Digests()
+    _run(items, done, calls, result)
+    prompt = calls.prompts[0]
+    assert "earlier" not in prompt and "不要引用开头" not in prompt
+    assert prompt.startswith("<思考>（太长，只保留末尾）")
+    assert "🔍检查目录\n</思考>\n\n<调用>\nBash:" in prompt
+    assert len(prompt) + len(compress.CALL_SYSTEM_PROMPT) + compress.FEEDBACK_ROOM <= PROMPT_BUDGET
+    assert "请重新回答" in calls.prompts[1]
+    assert all("【AI 的思考】" in p for p in prompts)
+    assert sum(p.count("长") for p in prompts) == text.count("长")
+    assert len(prompts) == len(done.thinking["b"].summaries) >= 3
+    (record,) = _assignments(items, {}, done, _new_then_first([]))
+    assert record.intents[0].evidence == (Address(1, "r", len(text) - 4, len(text)),)
+
+
+def test_thinking_keeps_its_own_digest_at_the_verbatim_boundary() -> None:
+    items: list[Item] = [
+        AIThinking(source=_source("same"), text="短" * 600),
+        Observation(
+            source=_source("same"), text="系统", origin="system", tool_use_id=None, is_error=False
+        ),
+        AIThinking(source=_source("end"), text="长" * 601),
+    ]
+    done = Digests()
+    ask = _Script('{"summary":"想法"}')
+    _run(items, done, _Script(), ask)
+    assert len(ask.prompts) == 1 and "长" * 601 in ask.prompts[0]
+    assert (
+        render_items(items, 0, 3, done, [])
+        == "【AI 的思考】\n" + "短" * 600 + "\n\n【系统】\n系统\n\n【AI 的思考】\n想法"
+    )
+    assert resolve_address(Address(2, "d", 0, 2), items, done, []) == "想法"
+    assert resolve_address(Address(2, "r", 0, 2), items, done, []) == "长长"
+
+
+def test_call_digest_and_extraction_accept_the_first_matching_source() -> None:
+    items: list[Item] = [AIThinking(source=_source("a"), text="检查 Bash"), _call("t")]
+    calls = _Script(_explicit("Bash\nBash:"), _explicit("Bash"), _explicit("检查 Bash"))
+    done = Digests()
+    _run(items, done, calls, _Script())
+    assert len(calls.prompts) == 2 and "请重新回答" in calls.prompts[1]
+    (record,) = _assignments(items, {}, done, _new_then_first([]))
+    assert record.intents[0].evidence == (Address(0, "r", 3, 7),)
+
+
+@pytest.mark.parametrize(
+    ("readme", "condition", "excluded"),
+    [
+        ("README.md", "timeline is unchanged", "before the extractor read AI thinking"),
+        ("README.zh.md", "时间线不变", "尚未读取 AI 思考"),
+    ],
+)
+def test_digest_copy_instructions_require_the_same_timeline(
+    readme: str, condition: str, excluded: str
+) -> None:
+    paragraphs = (TOOL_ROOT / readme).read_text().split("\n\n")
+    assert any(
+        all(term in p for term in ("digests.jsonl", "calls.jsonl", condition, excluded))
+        for p in paragraphs
+    )
+
+
+def test_thinking_never_displaces_a_call_that_just_fits() -> None:
+    room = PROMPT_BUDGET - len(compress.CALL_SYSTEM_PROMPT) - compress.FEEDBACK_ROOM
+    text = "Bash:" + "x" * (room - len("<调用>\nBash:\n</调用>"))
+    call = _call("only").model_copy(update={"text": text})
+    items: list[Item] = [AIThinking(source=_source("a"), text="目的"), call]
+    calls = _Script(_explicit("Bash"))
+    done = Digests()
+    _run(items, done, calls, _Script())
+    assert calls.prompts == [f"<调用>\n{text}\n</调用>"]
+    assert done.calls["only"].thinking_start == len("目的")
+    assert done.thinking["a"].summaries == ["目的"]

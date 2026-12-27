@@ -14,7 +14,7 @@ import json
 import re
 from bisect import bisect_right
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -24,6 +24,8 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from intent_aligner.jsonl import DamagedLine, read_jsonl
 from intent_aligner.merge import missing_record
 from intent_aligner.seeds import BERLIN
+
+THINKING_SEPARATOR = "\n\n"
 
 
 class Source(BaseModel):
@@ -88,6 +90,7 @@ class ToolCall(BaseModel):
     name: str
     input: dict[str, Any]
     text: str
+    message_id: str | None = None
 
 
 PushedOrigin = Literal["task_notification", "system"]
@@ -109,6 +112,22 @@ class Observation(BaseModel):
     def digest_key(self) -> str:
         """The tool call id for a result, or the item key for a push."""
         return self.tool_use_id if self.tool_use_id is not None else self.source.uuid
+
+
+class AIThinking(BaseModel):
+    """Readable context for the next action, outside the speech and intent passes."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["ai_thinking"] = "ai_thinking"
+    source: Source
+    text: str
+    message_id: str | None = None
+
+    @property
+    def digest_key(self) -> str:
+        """The item key distinguishes multiple thinking blocks in one message."""
+        return self.source.uuid
 
 
 class AIText(BaseModel):
@@ -179,10 +198,52 @@ def speaker_label(message: Segmentable) -> str:
 
 
 Item = Annotated[
-    Segmentable | UserSignal | ToolCall | Observation,
+    Segmentable | AIThinking | UserSignal | ToolCall | Observation,
     Field(discriminator="kind"),
 ]
 ITEM_ADAPTER: TypeAdapter[Item] = TypeAdapter(Item)
+
+
+def _answers_same_message(
+    items: Sequence[Item], index: int, result: Observation, action: ToolCall
+) -> bool:
+    """A result carries the tool use ID but omits the assistant message ID."""
+    if result.origin != "tool_result" or result.tool_use_id is None or action.message_id is None:
+        return False
+    for pos in range(index - 1, -1, -1):
+        item = items[pos]
+        if item.source.session != action.source.session:
+            break
+        if isinstance(item, ToolCall) and item.tool_use_id == result.tool_use_id:
+            return item.message_id == action.message_id
+    return False
+
+
+def thinking_before(items: Sequence[Item], index: int) -> list[int]:
+    """Parallel calls can occupy separate records of one Claude message."""
+    action = items[index]
+    if not isinstance(action, ToolCall | AIText):
+        return []
+    found = []
+    for pos in range(index - 1, -1, -1):
+        previous = items[pos]
+        if previous.source.session != action.source.session:
+            break
+        if isinstance(previous, AIThinking):
+            found.append(pos)
+            continue
+        if not isinstance(action, ToolCall):
+            break
+        if isinstance(previous, Observation) and _answers_same_message(
+            items, pos, previous, action
+        ):
+            continue
+        if not isinstance(previous, ToolCall) or (previous.message_id or previous.source.uuid) != (
+            action.message_id or action.source.uuid
+        ):
+            break
+    return found[::-1]
+
 
 INTERRUPT_MARKERS = (
     "[Request interrupted by user]",
@@ -360,7 +421,7 @@ _CODEX_STATE_TYPES = frozenset(
 _CODEX_STATE_EVENTS = frozenset(
     {"task_complete", "token_count", "thread_settings_applied", "item_completed"}
 )
-# The UI copies of model-side items; ContextCompaction and Reasoning are not content.
+# The UI copies of model-side items and compaction metadata.
 _CODEX_SKIPPED_ITEMS = frozenset(
     {
         "AgentMessage",
@@ -374,7 +435,7 @@ _CODEX_SKIPPED_ITEMS = frozenset(
         "WebSearch",
     }
 )
-_CODEX_SKIPPED_RESPONSES = frozenset({"reasoning", "additional_tools", "configuration_update"})
+_CODEX_SKIPPED_RESPONSES = frozenset({"additional_tools", "configuration_update"})
 _QUESTION_TOOL = "request_user_input_async"
 # The question tool returns this at once; the answers arrive later as a user message.
 _QUESTION_ACK = '{"accepted":true}'
@@ -512,6 +573,22 @@ def _codex_response_items(
 ) -> Iterator[Item]:
     response = payload["type"]
     if response in _CODEX_SKIPPED_RESPONSES:
+        return
+    if response == "reasoning":
+        text = THINKING_SEPARATOR.join(
+            part["text"]
+            for part in payload.get("summary") or ()
+            if part.get("type") == "summary_text" and (part.get("text") or "").strip()
+        )
+        if text:
+            uuid = payload.get("id")
+            if not uuid:
+                origin = record["_merge"]
+                position = record.get("ordinal")
+                if position is None:
+                    position = f"{origin['file']}:{origin['line']}"
+                uuid = f"{origin['session']}:{position}"
+            yield AIThinking(source=_codex_source(record, uuid), text=text)
         return
     source = _codex_source(record, payload["id"])
     if response == "message":

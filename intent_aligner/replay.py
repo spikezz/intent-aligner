@@ -34,6 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from intent_aligner import compress, expand, extract, llm, segment, window
 from intent_aligner.corpus import TOOL_ROOT
+from intent_aligner.evidence import Address, locate_quote
 from intent_aligner.extract import (
     Assignment,
     TextSegment,
@@ -59,6 +60,7 @@ from intent_aligner.parts import PART_FILE, Part, unit_start
 from intent_aligner.segment import Segment
 from intent_aligner.store import IntentNode, Stores, completed
 from intent_aligner.units import (
+    AIThinking,
     Item,
     Observation,
     Segmentable,
@@ -69,6 +71,7 @@ from intent_aligner.units import (
     UserSignal,
     conversation_units,
     speaker_label,
+    thinking_before,
 )
 from intent_aligner.window import Digests, load_digests, round_entry
 
@@ -406,7 +409,7 @@ def _unit_block(unit: Unit, digests: Digests) -> str:
 class Call:
     """One endpoint call placed in the run.
 
-    `subject` is the job it served: "tool:<id>", "push:<uuid>",
+    `subject` is the job it served: "tool:<id>", "push:<uuid>", "thinking:<uuid>",
     "message:<uuid>:<start>" or "unit:<position>". `started` is known only from calls.jsonl.
     `origin` is the run directory that made the call when it is another run's: results
     copied from there come with their calls.jsonl lines.
@@ -713,6 +716,7 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
             conversation.digests.calls,
             conversation.digests.results,
             conversation.digests.pushed,
+            conversation.digests.thinking,
         )
         for d in digests.values()
         if d.review_reason
@@ -1177,13 +1181,13 @@ def window_rules(window_rounds: int) -> list[str]:
         f"window.PROMPT_BUDGET = {window.PROMPT_BUDGET:,} token（提示词的上限，header 里的图谱全部计入；"
         f"单槽 {window.SLOT_TOKENS:,} 扣掉思考预算 {llm.HIVE_THINKING_BUDGET:,} 和留给回答的 "
         f"{window.ANSWER_ROOM:,}）",
-        "系统规则不计轮次，也不占用对话窗口。推送观测使用第一级概括。",
+        "系统规则不计轮次，也不占用对话窗口。推送观测和 AI 的思考使用第一级概括。思考随工具操作一起压缩。",
         f"--window-rounds = {window_rounds}（这次运行的值。放不下时先压缩最旧的工具记录，"
         "固定内容已超预算或压缩后仍放不下时逐轮减少，1 轮也放不下时这个单元标记 needs_review）",
         f"window.COMPRESSION_BATCH = {window.COMPRESSION_BATCH:,}（一次压缩至少累积这么多 token 的工具记录）",
         f"compress.MESSAGE_ROOM = {compress.MESSAGE_ROOM:,}（压缩提示词里的发言超过这么多 token 时只给开头）",
         f"window.FOLLOWING_ITEMS = {window.FOLLOWING_ITEMS}，window.FOLLOWING_BUDGET = "
-        f"{window.FOLLOWING_BUDGET:,}（调用 G 的 <此后的对话>）",
+        f"{window.FOLLOWING_BUDGET:,}（调用 G 的 <此后的对话>，AI 的思考只计 token，不占条数）",
         f"FEEDBACK_ROOM：compress {compress.FEEDBACK_ROOM:,}，segment {segment.FEEDBACK_ROOM:,}，"
         f"extract {extract.FEEDBACK_ROOM:,}",
     ]
@@ -1215,6 +1219,7 @@ class Job(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str
+    item: int
     stage: str
     label: str
     column: int
@@ -1245,13 +1250,27 @@ def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> l
     made: list[Job] = []
     column = 0
     columns: list[int] = []
-    for item in items:
+    for index, item in enumerate(items):
         if isinstance(item, Speech):
             column += 1
+        elif isinstance(item, AIThinking):
+            made.append(
+                Job(
+                    id=f"thinking:{item.source.uuid}",
+                    item=index,
+                    stage="L1",
+                    label=window.item_label(item),
+                    column=column,
+                    after=[],
+                    text=item.text,
+                    record={"result": _dump(digests.thinking.get(item.source.uuid))},
+                )
+            )
         elif isinstance(item, Observation) and item.tool_use_id is None:
             made.append(
                 Job(
                     id=f"push:{item.source.uuid}",
+                    item=index,
                     stage="L1",
                     label="系统观测" if item.origin == "system" else "任务通知",
                     column=column,
@@ -1267,6 +1286,7 @@ def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> l
             made.append(
                 Job(
                     id=f"tool:{item.tool_use_id}",
+                    item=index,
                     stage="L1",
                     label=item.name,
                     column=column,
@@ -1285,6 +1305,7 @@ def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> l
             made.append(
                 Job(
                     id=job_id,
+                    item=index,
                     stage="SEG",
                     label=f"{part.start}–{part.end}",
                     column=columns[index],
@@ -1318,6 +1339,7 @@ def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> l
         made.append(
             Job(
                 id=f"unit:{position}",
+                item=index,
                 stage="LOOP",
                 label=window.displayed_source(index, step.unit, digests)[0]
                 if isinstance(step.unit, UserSignal)
@@ -1467,6 +1489,53 @@ def graph_changes(run: Run, conversation: Conversation) -> list[GraphChange]:
     return changes
 
 
+class TimelineEntry(BaseModel):
+    """The conversation order is independent of the order in which L1 jobs finish."""
+
+    model_config = ConfigDict(frozen=True)
+
+    label: str
+    preview: str
+    thinking: list[int]
+    evidence: list[Address]
+
+
+def _timeline(conversation: Conversation) -> list[TimelineEntry]:
+    items = conversation.items
+    cited: dict[int, list[Address]] = defaultdict(list)
+    for index, record in zip(conversation.unit_items, conversation.assignments, strict=False):
+        for pointers in [i.evidence for i in record.intents] + [e.evidence for e in record.edges]:
+            for address in pointers:
+                if address.source != "c" and isinstance(items[address.item], AIThinking):
+                    cited[index].append(address)
+    entries = []
+    for index, item in enumerate(items):
+        leading = thinking_before(items, index)
+        if leading and isinstance(item, ToolCall):
+            # A digest can already be inspected before the call has an assignment.
+            digest = conversation.digests.calls.get(item.tool_use_id)
+            if digest:
+                sources = window.call_sources(items, index, digest.thinking_start)
+                for intent in digest.intents:
+                    cited[index].extend(
+                        a
+                        for a in locate_quote(intent.evidence, sources, unique=False)
+                        if a.item != index
+                    )
+        text = window.raw_text(item)
+        entries.append(
+            TimelineEntry(
+                label=window.item_label(item),
+                preview=""
+                if isinstance(item, AIThinking)
+                else text[:80] + ("…" if len(text) > 80 else ""),
+                thinking=leading,
+                evidence=list(dict.fromkeys(cited[index])),
+            )
+        )
+    return entries
+
+
 class Page(BaseModel):
     """What the page's script reads; systems, schemas and rules are stored once per ask.
 
@@ -1488,6 +1557,8 @@ class Page(BaseModel):
     window_rounds: int
     calls: list[Attempt]
     jobs: list[Job]
+    timeline: list[TimelineEntry]
+    verbatim_chars: int = compress.VERBATIM_CHARS
     empty_relays: dict[int, tuple[str, str]]
     graphs: list[GraphChange]
     topics: dict[str, str]
@@ -1519,22 +1590,23 @@ def build_page(run: Run) -> Page:
         conversation, run.extract, Stores(merged_file=str(run.merged), items=conversation.items)
     )
     known_jobs = {j.id for j in jobs}
-    positions: dict[str, tuple[Segmentable, int]] = {}
+    positions: dict[str, tuple[Segmentable, int, int]] = {}
     column = 0
-    for item in conversation.items:
+    for index, item in enumerate(conversation.items):
         if isinstance(item, Speech):
             column += 1
         if isinstance(item, Segmentable):
-            positions[item.source.uuid] = (item, column)
+            positions[item.source.uuid] = (item, column, index)
     for c in calls:
         if c.stage == "SEG" and c.subject not in known_jobs:
             uuid, offset = c.subject.removeprefix("message:").rsplit(":", 1)
             if uuid not in positions:
                 continue
-            message, column = positions[uuid]
+            message, column, index = positions[uuid]
             jobs.append(
                 Job(
                     id=c.subject,
+                    item=index,
                     stage="SEG",
                     column=column,
                     label=offset + "–…",
@@ -1558,9 +1630,10 @@ def build_page(run: Run) -> Page:
         window_rounds=conversation.window_rounds,
         calls=judge(calls, conversation),
         jobs=jobs,
+        timeline=_timeline(conversation),
         empty_relays={
             number: (speaker_label(item), item.relay.envelope)
-            for item, number in positions.values()
+            for item, number, _ in positions.values()
             if isinstance(item, UserMessage) and item.relay and not item.body
         },
         graphs=graph_changes(run, conversation),

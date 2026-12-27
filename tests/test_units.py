@@ -653,6 +653,49 @@ def test_codex_unknown_event_raises(tmp_path: Path) -> None:
         list(codex_units(_write(tmp_path, record)))
 
 
+def test_codex_uses_only_readable_reasoning_summaries_once(tmp_path: Path) -> None:
+    record = {"type": "reasoning", "encrypted_content": "opaque"}
+    summary = [{"type": "summary_text", "text": text} for text in ("One", " ", "Two")]
+    unnumbered = _codex("response_item", {**record, "id": None, "summary": summary[-1:]}, 6)
+    del unnumbered["ordinal"]
+    unnumbered["_merge"].update(file="segment", line=3)
+    path = _write(
+        tmp_path,
+        _codex("response_item", record, 0),
+        _codex("response_item", {**record, "summary": []}, 1),
+        _codex("response_item", {**record, "summary": summary, "id": "rs"}, 2),
+        _codex("event_msg", {"type": "item_completed", "item": {"type": "Reasoning"}}, 3),
+        _codex_user("Another", 4),
+        _codex("response_item", {**record, "summary": summary[:1]}, 5),
+        unnumbered,
+    )
+    first, user, numbered, last = codex_units(path)
+    assert isinstance(first, units.AIThinking) and first.source.uuid == "rs"
+    assert first.text == "One\n\nTwo"
+    assert isinstance(user, UserMessage) and not user.queued
+    assert isinstance(numbered, units.AIThinking) and numbered.source.uuid == "s:5"
+    assert numbered.text == "One"
+    assert isinstance(last, units.AIThinking) and last.source.uuid == "s:segment:3"
+    assert last.text == "Two"
+
+
+def test_codex_reasoning_reaches_only_the_first_call(tmp_path: Path) -> None:
+    record = {"type": "reasoning", "summary": [{"type": "summary_text", "text": "inspect"}]}
+    call = {"type": "function_call", "name": "read", "arguments": "{}"}
+    path = _write(
+        tmp_path,
+        _codex("response_item", record, 0),
+        _codex("response_item", {**call, "id": "a", "call_id": "c1"}, 1),
+        _codex("response_item", {**call, "id": "b", "call_id": "c2"}, 2),
+        _codex_user("More", 3),
+    )
+    items = list(codex_units(path))
+    assert isinstance(items[0], units.AIThinking) and items[0].message_id is None
+    assert units.thinking_before(items, 1) == [0]
+    assert units.thinking_before(items, 2) == []
+    assert isinstance(items[3], UserMessage) and items[3].queued
+
+
 def test_codex_question_answer_replaces_the_acknowledgement(tmp_path: Path) -> None:
     call = {
         "type": "function_call",
@@ -750,6 +793,11 @@ def _codex_expected(path: Path) -> Counter[str]:
                     expected["UserMessage"] += 1
             elif kind == "turn_aborted":
                 expected["UserSignal"] += 1
+            elif record["type"] == "response_item" and kind == "reasoning":
+                expected["AIThinking"] += any(
+                    b["type"] == "summary_text" and b["text"].strip()
+                    for b in payload.get("summary") or []
+                )
             elif record["type"] == "response_item" and kind in (
                 "custom_tool_call",
                 "function_call",

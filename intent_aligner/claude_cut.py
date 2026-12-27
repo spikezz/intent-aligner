@@ -18,7 +18,9 @@ from intent_aligner.seeds import BERLIN
 from intent_aligner.units import (
     _SYSTEM_REMINDER,
     INTERRUPT_MARKERS,
+    THINKING_SEPARATOR,
     AIText,
+    AIThinking,
     Item,
     Observation,
     PushedOrigin,
@@ -161,6 +163,7 @@ class _ClaudeState:
     settings: dict[str, str] = attrs.Factory(dict)
     goals: dict[str, re.Pattern[str]] = attrs.Factory(dict)
     opened_files: set[str] = attrs.Factory(set)
+    thinking: list[str] = attrs.Factory(list)
 
     def repeated(self, row: dict[str, Any], where: str) -> bool:
         """Ignore reserialized messages only after comparing their conversation content."""
@@ -358,7 +361,7 @@ def _image_sources(record: dict[str, Any]) -> list[str] | None:
 
 def _record_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
     """The items of one record; the harness's repeats of a /goal objective become a citation."""
-    pushes = speeches = 0
+    pushes = speeches = thoughts = 0
     for item in _record_items_as_written(record, where, state):
         if isinstance(item, Observation) and item.origin != "tool_result":
             pushes += 1
@@ -366,6 +369,13 @@ def _record_items(record: dict[str, Any], where: str, state: _ClaudeState) -> It
             if pushes > 1:
                 source = source.model_copy(update={"uuid": f"{source.uuid}#push-{pushes}"})
             item = item.model_copy(update={"source": source, "text": state.cite_goals(item.text)})
+        elif isinstance(item, AIThinking):
+            thoughts += 1
+            if thoughts > 1:
+                key = item.source.model_copy(
+                    update={"uuid": f"{item.source.uuid}#thinking-{thoughts}"}
+                )
+                item = item.model_copy(update={"source": key})
         elif isinstance(item, UserMessage | AIText):
             speeches += 1
             if speeches > 1:
@@ -712,7 +722,17 @@ def _local_items(record: dict[str, Any], raw: str, state: _ClaudeState) -> Itera
 def _assistant_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[Item]:
     message = record["message"]
     for block in message["content"]:
-        if block["type"] == "tool_use":
+        if block["type"] == "thinking":
+            text = block.get("thinking") or ""
+            if not text.strip():
+                continue
+            if message.get("model") == "<synthetic>" and text.strip() in THINKING_SEPARATOR.join(
+                state.thinking
+            ):
+                continue
+            state.thinking.append(text)
+            yield AIThinking(source=_source(record), text=text, message_id=message.get("id"))
+        elif block["type"] == "tool_use":
             call_id, name, args = block["id"], block["name"], block["input"]
             state.names[call_id] = name
             if name in ("ScheduleWakeup", "CronCreate") and args.get("prompt"):
@@ -729,7 +749,12 @@ def _assistant_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[It
                 _remember_paths(state, original, call_id)
                 text += "\n" + render_tool_call("Original arguments", original)
             yield ToolCall(
-                source=_source(record), tool_use_id=call_id, name=name, input=args, text=text
+                source=_source(record),
+                tool_use_id=call_id,
+                name=name,
+                input=args,
+                text=text,
+                message_id=message.get("id"),
             )
         elif block["type"] == "fallback":
             switch = {"from": block["from"]["model"], "to": block["to"]["model"]}

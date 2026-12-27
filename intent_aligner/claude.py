@@ -49,7 +49,7 @@ def aside_records(path: Path) -> Iterator[Record | DamagedLine]:
                 attrs.evolve(row, data={**record, "message": message, "isSidechain": False})
             ]
         elif exchange and record.get("type") == "assistant":
-            blocks = [b for b in content if b["type"] == "text"]
+            blocks = [b for b in content if b["type"] in ("text", "thinking")]
             if blocks:
                 message = {**record["message"], "content": blocks}
                 exchange.append(attrs.evolve(row, data={**record, "message": message}))
