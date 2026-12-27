@@ -31,9 +31,10 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["intent_aligner"]
+packages = ["intent_aligner", "cli_tracking", "scripts"]
 
 [tool.setuptools.package-data]
+cli_tracking = ["systemd/*.service", "systemd/*.timer"]
 intent_aligner = [
     "py.typed",
     "claude_schema.yaml",
@@ -65,7 +66,7 @@ ignore = [
 "tests/**" = ["B011"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["intent_aligner"]
+known-first-party = ["intent_aligner", "cli_tracking"]
 
 [tool.ruff.format]
 docstring-code-format = true
