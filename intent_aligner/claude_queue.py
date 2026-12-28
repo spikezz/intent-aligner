@@ -94,6 +94,10 @@ class Ledger:
             )
         )
 
+    def withdraw(self, line: Position) -> None:
+        """A goal status stands in for its prompt until the prompt itself appears."""
+        self._deliveries[:] = [d for d in self._deliveries if d.line != line]
+
     def resolve(self) -> None:
         """Reserve identified deliveries before resolving any positional exits."""
         by_id: dict[tuple[int, str], list[int]] = defaultdict(list)

@@ -12,6 +12,7 @@ from intent_aligner.units import _SYSTEM_REMINDER, INTERRUPT_MARKERS, Relay, str
 
 type Row = dict[str, Any]
 UTTERANCES = frozenset({"speech", "command", "shell", "goal"})
+AUTHORS = {"app": "the app", "other": "someone else"}
 type Kind = Literal[
     "speech",
     "command",
@@ -24,6 +25,8 @@ type Kind = Literal[
     "task_notification",
     "scheduled",
     "host",
+    "app",
+    "other",
     "skill",
     "shell_output",
     "meta",
@@ -51,6 +54,10 @@ _LOCAL_OUT = re.compile(r"<local-command-(stdout|stderr)>(.*?)</local-command-\1
 _LEADING = re.compile(r"<[\w-]+[\s>]")
 _CHANNEL = re.compile(r"<channel\s")
 _IDE = ("<ide_opened_file>", "<ide_selection>", "<pasted_content>", "<pasted_content ")
+_WRAPPER = re.compile(
+    r"<(?:system-reminder\b|command-|bash-(?:input|stdout|stderr)>|bridge_context>|"
+    r"channel\s|local-command-|task-notification>)"
+)
 
 
 def text_of(content: str | list[Row]) -> str:
@@ -121,20 +128,25 @@ def _command(raw: str, queued: bool) -> list[Part]:
     return result
 
 
+def _trailing_reminders(text: str) -> list[re.Match[str]]:
+    result: list[re.Match[str]] = []
+    end = len(text)
+    for block in reversed(list(_SYSTEM_REMINDER.finditer(text))):
+        if text[block.end() : end].strip():
+            break
+        result.insert(0, block)
+        end = block.start()
+    return result
+
+
 def _plain(raw: str, queued: bool, literal: bool) -> list[Part]:
-    result = []
+    result: list[Part] = []
     original = raw
     if literal or queued:
         # A quoted example in the middle of a sentence belongs to its author.
-        end = len(raw)
-        for block in reversed(list(_SYSTEM_REMINDER.finditer(raw))):
-            if raw[block.end() : end].strip():
-                break
-            result.append(Part(kind="reminder", body=block[0], raw=block[0]))
-            end = block.start()
-        if result:
-            result.reverse()
-            raw = raw[:end].rstrip()
+        if trailing := _trailing_reminders(raw):
+            result.extend(Part(kind="reminder", body=b[0], raw=b[0]) for b in trailing)
+            raw = raw[: trailing[0].start()].rstrip()
     elif blocks := _SYSTEM_REMINDER.findall(raw):
         result.append(Part(kind="reminder", body="\n".join(blocks), raw=raw))
         raw = strip_system_reminders(raw)
@@ -216,12 +228,95 @@ def _markup(raw: str, queued: bool, human: bool, channel: bool) -> list[Part]:
     return _plain(raw, queued, human)
 
 
+type _Spans = dict[int, list[tuple[int, int, Literal["app", "other", "pressed"]]]]
+
+
+def _read_spans(
+    blocks: list[Row], spans: dict[int, list[Row]], encoding: str, width: int
+) -> _Spans | None:
+    """Decode consecutive slices so both endpoints must fall on character boundaries."""
+    reading: _Spans = {}
+    for index, labels in spans.items():
+        data = blocks[index]["text"].encode(encoding)
+        reading[index] = []
+        cursor = position = 0
+        for label in labels:
+            start, end = width * label["from"], width * label["to"]
+            if end > len(data):
+                return None
+            try:
+                left = position + len(data[cursor:start].decode(encoding))
+                position = left + len(data[start:end].decode(encoding))
+            except UnicodeDecodeError:
+                return None
+            reading[index].append((left, position, label["author"]))
+            cursor = end
+    return reading
+
+
+def _whole(text: str, start: int, end: int) -> bool:
+    return not text[:start].strip() and not text[end:].strip()
+
+
+def _author_spans(blocks: list[Row], labels: list[Row]) -> _Spans:
+    """Resolve the unit across all text blocks before splitting at tool results."""
+    spans: dict[int, list[Row]] = {}
+    for label in sorted(labels, key=lambda span: (span["block"], span["from"])):
+        index = label["block"]
+        if not 0 <= index < len(blocks) or blocks[index]["type"] != "text":
+            raise ValueError(f"textAuthors block {index} does not identify a text block.")
+        text = blocks[index]["text"]
+        if _WRAPPER.match(text.lstrip()) or text in INTERRUPT_MARKERS:
+            continue
+        if not 0 <= label["from"] < label["to"]:
+            raise ValueError(f"textAuthors span out of range in block {index}.")
+        group = spans.setdefault(index, [])
+        if group and group[-1]["to"] > label["from"]:
+            raise ValueError(f"textAuthors spans overlap in block {index}.")
+        group.append(label)
+
+    utf8 = _read_spans(blocks, spans, "utf-8", 1)
+    utf16 = _read_spans(blocks, spans, "utf-16-le", 2)
+    if utf8 is None:
+        if utf16 is None:
+            raise ValueError(
+                "No common textAuthors offset unit. Spans out of range or split a character."
+            )
+        return utf16
+    if utf16 is None or utf8 == utf16:
+        return utf8
+
+    prefer_bytes = prefer_units = differs = False
+    for index in spans:
+        text = blocks[index]["text"]
+        for (a, b, author), (c, d, _) in zip(utf8[index], utf16[index], strict=True):
+            if text[a:b] != text[c:d]:
+                differs |= author != "pressed"
+                prefer_bytes |= _whole(text, a, b)
+                prefer_units |= _whole(text, c, d)
+    if differs and prefer_bytes == prefer_units:
+        raise ValueError("The textAuthors span is ambiguous between UTF-8 and UTF-16.")
+    return utf16 if prefer_units else utf8
+
+
+def _tool_result(block: Row) -> Part:
+    text = text_of(block.get("content") or "")
+    return Part(kind="tool_result", body=text, raw=text, block=block)
+
+
 def _run(row: Row, content: str | list[Row], queued: bool) -> list[Part]:
+    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+    results = [i for i, block in enumerate(blocks) if block["type"] == "tool_result"]
+    if len(results) > 1:
+        _check_decisions(row)
+    if results and len(results) == len(blocks):
+        return [_tool_result(block) for block in blocks]
+
     origin = (row.get("origin") or {}).get("kind")
     if origin not in (None, "peer", "task-notification", "auto-continuation", "human", "channel"):
         raise ValueError("Unknown origin.kind.")
+    kind: Kind | None = None
     if origin not in ("human", "channel"):
-        kind: Kind | None = None
         if origin == "peer":
             kind = "peer"
         elif origin == "task-notification" or row.get("commandMode") == "task-notification":
@@ -236,52 +331,104 @@ def _run(row: Row, content: str | list[Row], queued: bool) -> list[Part]:
             if not row.get("agentId"):
                 raise ValueError("Cannot attribute a subagent prompt without its agent id.")
             kind = "peer"
-        elif row.get("hostSaysNotTyped"):
+        elif (
+            row.get("hostSaysNotTyped")
+            or row.get("appContinue")
+            or (row.get("textNotTyped") and not row.get("mayNotBeTyped"))
+        ):
             kind = "host"
-        if kind:
-            if (
-                kind == "meta"
-                and isinstance(content, list)
-                and all(b["type"] in ("image", "document") for b in content)
-            ):
-                return []
-            text = text_of(content)
-            if (
-                kind == "meta"
-                and text
-                and all(_IMAGE.fullmatch(line) for line in text.splitlines())
-            ):
-                return [
-                    Part(
-                        kind="image_source", raw=text, body=text, images=tuple(_IMAGE.findall(text))
-                    )
-                ]
-            return [Part(kind=kind, raw=text, body=text)]
-    texts = (
-        [content]
-        if isinstance(content, str)
-        else [b["text"] for b in content if b["type"] == "text"]
-    )
+
+    spans: _Spans = {}
+    if kind is None and origin != "channel" and row.get("textAuthors"):
+        spans = _author_spans(blocks, row["textAuthors"])
+    pieces: list[Part] = []
+    start = 0
+    for end in [*results, len(blocks)]:
+        if start < end or not results:
+            run = blocks[start:end]
+            if kind and not (kind == "host" and text_of(run) in INTERRUPT_MARKERS):
+                pieces.extend(_non_speech(kind, run))
+            else:
+                pieces.extend(_speech(run, start, spans, queued or bool(results), origin))
+        if end < len(blocks):
+            pieces.append(_tool_result(blocks[end]))
+            start = end + 1
+    return pieces
+
+
+def _non_speech(kind: Kind, blocks: list[Row]) -> list[Part]:
+    if kind == "meta" and all(b["type"] in ("image", "document") for b in blocks):
+        return []
+    text = text_of(blocks)
+    if kind == "meta" and text and all(_IMAGE.fullmatch(line) for line in text.splitlines()):
+        return [Part(kind="image_source", raw=text, body=text, images=tuple(_IMAGE.findall(text)))]
+    return [Part(kind=kind, raw=text, body=text)]
+
+
+def _speech(
+    blocks: list[Row], start: int, spans: _Spans, queued: bool, origin: str | None
+) -> list[Part]:
+    texts = [(i, b["text"]) for i, b in enumerate(blocks, start) if b["type"] == "text"]
     if not texts:
-        texts = [text_of(content)]
+        return _typed(text_of(blocks), queued, origin == "human", origin == "channel")
+    attributed = bool(spans) and any(
+        author != "pressed" for i, _ in texts for _, _, author in spans.get(i, ())
+    )
     result: list[Part] = []
     buffered: list[str] = []
+    after_speech: list[Part] = []
 
     def flush() -> None:
-        if buffered:
-            result.extend(
-                _typed("\n".join(buffered), queued, origin == "human", origin == "channel")
-            )
-            buffered.clear()
+        text = "\n".join(buffered)
+        if buffered and (text.strip() or not attributed):
+            result.extend(_typed(text, queued, origin == "human", origin == "channel"))
+        buffered.clear()
+        result.extend(after_speech)
+        after_speech.clear()
 
-    for block in texts:
+    for index, block in texts:
+        if attributed and _SYSTEM_REMINDER.fullmatch(block.strip()):
+            notes = after_speech if buffered else result
+            notes.extend(_typed(block, queued, origin == "human", origin == "channel"))
+            continue
         if _COMMAND.match(block.lstrip()) or (
             origin != "human" and block.lstrip().startswith("<bridge_context>")
         ):
             flush()
             result.extend(_typed(block, queued, origin == "human", origin == "channel"))
-        else:
+            continue
+        if index not in spans:
             buffered.append(block)
+            continue
+
+        trailing = _trailing_reminders(block)
+        end = trailing[0].start() if trailing else len(block)
+        cursor = 0
+        kept = marked = ""
+        for left, right, author in spans[index]:
+            body = block[left:right]
+            if author == "pressed" or left >= end or not block[left:end].strip():
+                continue
+            kept += block[cursor:left]
+            marked += f"{block[cursor:left]}[text by {AUTHORS[author]}]"
+            notes = after_speech if "".join([*buffered, kept]).strip() else result
+            notes.append(Part(kind=author, body=body, raw=body))
+            cursor = right
+        if (kept + block[cursor:end]).strip():
+            buffered.append(marked + block[cursor:])
+        else:
+            notes = after_speech if "".join(buffered).strip() else result
+            notes.extend(_typed(block[max(cursor, end) :], queued, True, False))
+
+    images = [b for b in blocks if b["type"] != "text"]
+    if (
+        attributed
+        and images
+        and not "".join(buffered).strip()
+        and not any(p.kind in UTTERANCES for p in result)
+    ):
+        # The user attached the images even when the app wrote all the text.
+        buffered[:] = [text_of(images)]
     flush()
     return result
 
@@ -338,45 +485,26 @@ def parts(record: Row) -> list[Part]:
     if record.get("isCompactSummary"):
         text = text_of(content)
         return [Part(kind="summary", body=text, raw=text)]
-    if isinstance(content, str) or not any(b["type"] == "tool_result" for b in content):
-        pieces = _run(record, content, record.get("promptSource") == "queued")
-    else:
-        pieces = _result_runs(record, content)
+    pieces = _run(record, content, record.get("promptSource") == "queued")
     return _with_report(record, pieces)
 
 
-def _result_runs(record: Row, content: list[Row]) -> list[Part]:
+def _check_decisions(record: Row) -> None:
     data = record.get("toolUseResult")
-    if sum(b["type"] == "tool_result" for b in content) > 1 and (
-        any(
-            record.get(k)
-            for k in (
-                "permissionDecision",
-                "toolDenialKind",
-                "toolDenialByPerson",
-                "interruptedBySendNow",
-                "toolCallEnded",
-                "userFeedback",
-            )
+    if any(
+        record.get(k)
+        for k in (
+            "permissionDecision",
+            "toolDenialKind",
+            "toolDenialByPerson",
+            "interruptedBySendNow",
+            "toolCallEnded",
+            "userFeedback",
         )
-        or (
-            isinstance(data, dict)
-            and any(
-                data.get(k)
-                for k in ("answers", "annotations", "userModified", "interrupted", "plan")
-            )
+    ) or (
+        isinstance(data, dict)
+        and any(
+            data.get(k) for k in ("answers", "annotations", "userModified", "interrupted", "plan")
         )
     ):
         raise ValueError("Ambiguous decision across multiple tool results.")
-    result = []
-    start = 0
-    for i, block in enumerate(content):
-        if block["type"] == "tool_result":
-            if start < i:
-                result.extend(_run(record, content[start:i], True))
-            text = text_of(block.get("content") or "")
-            result.append(Part(kind="tool_result", body=text, raw=text, block=block))
-            start = i + 1
-    if start < len(content):
-        result.extend(_run(record, content[start:], True))
-    return result

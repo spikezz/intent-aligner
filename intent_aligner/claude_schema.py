@@ -90,6 +90,14 @@ def _blocks(owner: str, content: Any) -> Iterator[tuple[str, dict[str, Any]]]:
                 yield from _blocks("tool_result", block.get("content"))
 
 
+def _text_authors(obj: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    spans = obj.get("textAuthors")
+    if isinstance(spans, list):
+        for span in spans:
+            if isinstance(span, dict):
+                yield "textAuthor", span
+
+
 def objects(record: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
     """Visit schema levels in parent-first order, including nested typed content."""
     kind = record.get("type")
@@ -102,6 +110,7 @@ def objects(record: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
     if kind == "attachment" and isinstance(attachment, dict):
         yield f"attachment:{attachment.get('type')}", attachment
         if attachment.get("type") == "queued_command":
+            yield from _text_authors(attachment)
             yield from _blocks("queued", attachment.get("prompt"))
             if isinstance(attachment.get("reportPointer"), dict):
                 yield "reportPointer", attachment["reportPointer"]
@@ -111,8 +120,10 @@ def objects(record: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
         for call in record["declinedCalls"]:
             if isinstance(call, dict):
                 yield "declined:call", call
-    if kind == "user" and isinstance(record.get("reportPointer"), dict):
-        yield "reportPointer", record["reportPointer"]
+    if kind == "user":
+        yield from _text_authors(record)
+        if isinstance(record.get("reportPointer"), dict):
+            yield "reportPointer", record["reportPointer"]
     if kind == "system":
         yield f"system:{record.get('subtype')}", record
 
@@ -261,6 +272,12 @@ def unclassified(record: dict[str, Any]) -> list[str]:
         ):
             errors.append(Structural(f"record:{kind}.toolLimits: expected a tool allow-list"))
     for shape, obj in objects(record):
+        if "textAuthors" in obj:
+            spans = obj["textAuthors"]
+            if not isinstance(spans, list) or not all(isinstance(s, dict) for s in spans):
+                errors.append(Structural(f"{shape}.textAuthors: expected a list of spans"))
+        if shape == "textAuthor" and not {"author", "block", "from", "to"} <= obj.keys():
+            errors.append(Structural("textAuthor: expected author, block, from and to"))
         if shape == "attachment:environment" and not isinstance(obj.get("snapshot"), dict):
             errors.append(Structural(f"{shape}.snapshot: expected object"))
         if shape == "attachment:queued_command":

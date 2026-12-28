@@ -15,7 +15,7 @@ import attrs
 
 from intent_aligner.claude_queue import Ledger, Position, canonical
 from intent_aligner.claude_schema import conversation_payload, same_json, unclassified
-from intent_aligner.claude_speech import UTTERANCES, Part, parts
+from intent_aligner.claude_speech import AUTHORS, UTTERANCES, Part, parts
 from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
 from intent_aligner.merge import duplicate, missing_record
 
@@ -151,8 +151,8 @@ class Timeline:
                 and all(p.kind in ("meta", "shell_output", "reminder") for p in pieces)
             ):
                 self._parents[row["uuid"]] = row["parentUuid"]
-            if any(p.kind == "host" for p in pieces):
-                self._index_host_prompt(row, line)
+            needs_unmarked = any(p.kind == "host" or p.kind in AUTHORS for p in pieces)
+            full_goal = self._index_unmarked_prompt(row, line) if needs_unmarked else ""
             for index, part in enumerate(pieces):
                 if part.kind == "tool_result":
                     assert part.block is not None
@@ -162,7 +162,8 @@ class Timeline:
                 if part.kind == "goal":
                     if not part.body.strip():
                         raise ValueError("Blank goal condition.")
-                    goal = self._current_goal = " ".join(part.body.split())
+                    goal = " ".join(part.body.split())
+                    self._current_goal = full_goal or goal
                     status = kind == "attachment" and row["attachment"]["type"] == "goal_status"
                     if (status and goal in self._goal_sources) or (
                         not status and goal in self._pending_goals
@@ -181,7 +182,8 @@ class Timeline:
                     "task_notification",
                     "scheduled",
                 ):
-                    self.ledger.delivery(line, part, row.get("attachment", {}))
+                    if not needs_unmarked:
+                        self.ledger.delivery(line, part, row.get("attachment", {}))
                     if part.kind in UTTERANCES:
                         self.words.update((canonical(part), part.body, part.raw))
                         if "uuid" in row:
@@ -193,21 +195,39 @@ class Timeline:
                 if part.kind == "interrupt" and stopped:
                     self.repeated_stops.add(line)
 
-    def _index_host_prompt(self, row: Row, line: Position) -> None:
-        """Queue, last-prompt and goal rows repeat the prompt without the host's flag.
+    def _index_unmarked_prompt(self, row: Row, line: Position) -> str:
+        """Queue, last-prompt and goal rows repeat the full text without attribution.
 
-        They must find it here, or its words would come back as the user's. The prompt is
-        read the way an enqueue row is, so that both sides yield the same parts.
+        Returns the full goal condition, which later feedback names.
         """
-        for part in parts({**row, "hostSaysNotTyped": False, "promptSource": "queued"}):
+        goal = ""
+        prompt = row.get("attachment", row).copy()
+        for field in (
+            "hostSaysNotTyped",
+            "appContinue",
+            "textNotTyped",
+            "mayNotBeTyped",
+            "mayBeFromLink",
+            "textAuthors",
+        ):
+            prompt.pop(field, None)
+        if "attachment" in row:
+            prompt = {**row, "attachment": prompt}
+        else:
+            prompt["promptSource"] = "queued"
+        for part in parts(prompt):
+            if part.kind not in UTTERANCES and part.kind != "task_notification":
+                continue
+            self.words.update((canonical(part), part.body, part.raw))
             if part.kind == "goal":
                 goal = self._current_goal = " ".join(part.body.split())
                 if goal in self._pending_goals:
-                    self.goal_echoes.add(self._pending_goals.pop(goal))
-                self._goal_sources.setdefault(goal, row["uuid"])
-            if part.kind in UTTERANCES or part.kind == "task_notification":
-                self.ledger.delivery(line, part, {})
-                self.words.update((canonical(part), part.body, part.raw))
+                    status = self._pending_goals.pop(goal)
+                    self.goal_echoes.add(status)
+                    self.ledger.withdraw(status[0])
+                self._goal_sources.setdefault(goal, row.get("uuid", ""))
+            self.ledger.delivery(line, part, row.get("attachment", {}))
+        return goal
 
     def finish(self, tools: _ToolHistory) -> None:
         """Resolve links only within the original session, including slice prefixes."""

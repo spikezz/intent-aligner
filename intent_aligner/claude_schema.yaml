@@ -429,6 +429,7 @@ attachment:queued_command:
     rowSource: &rowSource_2_1_353 {since: 2.1.353, owner: none, handling: bookkeeping, values: text, note: "Turn configuration or provenance label. Message authorship is recorded separately."}
     runId: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Delivery identifiers, routing flags or timestamps. Original text is read from prompt."}
     source_uuid: {since: 2.1.158, owner: none, handling: captured, note: "Matches the command identifier on the queue exit."}
+    textAuthors: &textAuthors {since: 2.1.346, owner: none, handling: captured, note: "Separate attributed spans in ordinary speech. Keep command and relay markup under its own rules."}
     timestamp: &timestamp_2_1_220 {since: 2.1.220, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
     type: *type_2_1_112
     usage: {since: 2.1.358, owner: none, handling: bookkeeping, note: "Token, tool and elapsed time counters only."}
@@ -979,6 +980,17 @@ declined:call:
     personSentAt: {since: 2.1.358, owner: none, handling: bookkeeping, note: "Submission timestamp associated with the log."}
     personPostedAtMs: {since: 2.1.358, owner: none, handling: bookkeeping, values: empty, note: "Reserved posting times."}
 
+textAuthor:
+  what: Authorship of a span in a user message or queued prompt.
+  since: 2.1.346
+  owner: none
+  fields:
+    author: {since: 2.1.346, owner: none, handling: captured, values: ["app", "other", "pressed"], note: "Button presses belong to the user. App and third-party text become separate system observations."}
+    block: {since: 2.1.346, owner: none, handling: captured, values: integer, note: "Index in the entire content list, or zero for a string."}
+    from: {since: 2.1.346, owner: none, handling: captured, values: integer, note: "Inclusive start. All spans in a record share one offset unit."}
+    to: {since: 2.1.346, owner: none, handling: captured, values: integer, note: "Exclusive end in UTF-8 bytes or UTF-16 code units."}
+    sum: {since: 2.1.346, owner: none, handling: bookkeeping, values: text, note: "Hash of the attributed text."}
+
 reportPointer:
   what: A task report reference accompanying a notification.
   since: 2.1.358
@@ -1212,13 +1224,14 @@ record:user:
     brief: {since: 2.1.358, owner: none, handling: bookkeeping, values: ["other"], note: "Task prompt category. The message holds the actual prompt."}
     forkedFrom: *forkedFrom
     agentId: *agentId_2_0_74
+    appContinue: {since: 2.1.358, owner: none, handling: captured, values: boolean, note: "The desktop app supplied a continuation. Explicit origins take precedence."}
     classifierBoundary: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Classifier routing, directory, platform and repository status metadata. No extra message body."}
     classifierMetaLines: {since: 2.1.220, owner: none, handling: bookkeeping, values: text, note: "Directory and repository context supplied to the classifier outside the exchange."}
     cwd: *cwd_2_0_74
     dataFlowOn: *dataFlowOn_2_1_353
     entrypoint: *entrypoint_2_1_91
     gitBranch: *gitBranch_2_0_74
-    hostSaysNotTyped: {since: 2.1.354, owner: none, handling: captured, values: boolean, note: "True means no person typed the prompt. Human and channel origins still identify user speech. With no origin, capture the host or another session's prompt as a system observation. False leaves attribution unchanged."}
+    hostSaysNotTyped: {since: 2.1.352, owner: none, handling: captured, values: boolean, note: "The host supplied the prompt. Human and channel origins still identify user speech."}
     imagePasteIds: {since: 2.1.112, owner: none, handling: bookkeeping, note: "Image identifiers. The source paths arrive in separate meta records."}
     interruptedBySendNow: {since: 2.1.299, owner: user, handling: captured, values: boolean, note: "Explicit user decisions become signals. Automatic decisions add no user speech."}
     interruptedMessageId: {since: 2.1.158, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
@@ -1228,6 +1241,8 @@ record:user:
     isSidechain: *isSidechain_2_0_74
     isVirtual: {since: 2.1.322, owner: none, handling: captured, values: boolean, note: "A display flag. A virtual notice is marked outside the model context."}
     isVisibleInTranscriptOnly: {since: 2.1.91, owner: none, handling: bookkeeping, values: boolean, note: "A visibility flag on compaction recaps."}
+    mayBeFromLink: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "The user sent the message even if a link prefilled it."}
+    mayNotBeTyped: {since: 2.1.352, owner: none, handling: captured, values: boolean, note: "Remote Control may mark typed messages this way. Suppress the textNotTyped inference when true."}
     mcpMeta: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Execution flags, write category or MCP transport metadata. The response is in the result block."}
     message: {since: 2.0.74, owner: user, handling: captured, note: "Dispatch by origin and flags. Keep only the sender’s text in each relayed message. Store channel or bridge_context metadata separately and add image_path to images. Separate harness reminders and attach pasted image paths. Image size notes and local command caveats are system announcements."}
     nestedSession: *nestedSession_2_1_353
@@ -1280,6 +1295,8 @@ record:user:
     sourceToolAssistantUUID: {since: 2.1.32, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
     sourceToolUseID: {since: 2.1.91, owner: system, handling: captured, note: "Identifies a loaded skill. The meta message supplies its rule text."}
     summarizedTurnPromptUuids: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    textAuthors: *textAuthors
+    textNotTyped: {since: 2.1.334, owner: none, handling: captured, values: boolean, note: "Attribute the prompt to the host when true unless mayNotBeTyped is true or an explicit origin decides."}
     thinkingMetadata: {since: 2.1.32, owner: none, handling: bookkeeping, note: "Reasoning budget outside the message."}
     thinkingMetadata.maxThinkingTokens: {since: 2.1.32, owner: none, handling: bookkeeping, values: integer, note: "Checked within the enclosing field."}
     timestamp: *timestamp_2_0_74
