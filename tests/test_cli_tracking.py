@@ -1422,3 +1422,31 @@ def test_failed_proof_does_not_freeze_a_new_classification(
     monkeypatch.setattr(review, "_recut", lambda *args: review.Evidence())
     review._verify(work, start, start, before, protected, item, answer, Progress())
     assert "record:demo" in protected
+
+
+@pytest.mark.parametrize(
+    "drawn",
+    [
+        b"Trust this folder?",
+        b"\x1b[38;5;220m\x1b[1mTrust\x1b[8Gthis\x1b[13Gfolder?\x1b[22m",
+    ],
+)
+def test_trust_dialog_is_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drawn: bytes
+) -> None:
+    screen, terminal = os.pipe()
+    typed: list[bytes] = []
+
+    def keyboard(fd: int, keys: bytes) -> int:
+        typed.append(keys)
+        return len(keys)
+
+    monkeypatch.setattr(probe, "_pause", lambda seconds: None)
+    os.write(terminal, drawn[:20])
+    os.write(terminal, drawn[20:])
+    os.close(terminal)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", keyboard)
+        probe._drain(screen, tmp_path / "terminal.log")
+    os.close(screen)
+    assert typed == [probe.DOWN.encode(), probe.ENTER.encode()]
