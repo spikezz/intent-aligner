@@ -1242,7 +1242,8 @@ def test_browser_final_frame_fits_the_committed_graph(graph_frames: Page, tmp_pa
       document.body.dataset.testResult = "ok";
     })().catch(e => document.body.dataset.testResult = String(e));
     </script>""",
-        virtual_time_ms=3000,
+        # The resize step waits for a real screen refresh, which a short budget can outrun.
+        virtual_time_ms=20_000,
     )
 
 
