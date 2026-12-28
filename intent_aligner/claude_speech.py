@@ -243,6 +243,8 @@ def _run(row: Row, content: str | list[Row], queued: bool) -> list[Part]:
             ):
                 return []
             text = text_of(content)
+            if kind == "meta" and row.get("interruptedByCancel") and text in INTERRUPT_MARKERS:
+                kind = "interrupt"
             if (
                 kind == "meta"
                 and text
@@ -337,6 +339,9 @@ def parts(record: Row) -> list[Part]:
         return [Part(kind="summary", body=text, raw=text)]
     if isinstance(content, str) or not any(b["type"] == "tool_result" for b in content):
         pieces = _run(record, content, record.get("promptSource") == "queued")
+        if record.get("interruptedByCancel") and not any(p.kind == "interrupt" for p in pieces):
+            # Keep accompanying words separate from the user's action.
+            pieces.insert(0, Part(kind="interrupt", body=INTERRUPT_MARKERS[0], raw=""))
     else:
         pieces = _result_runs(record, content)
     return _with_report(record, pieces)
@@ -351,6 +356,7 @@ def _result_runs(record: Row, content: list[Row]) -> list[Part]:
                 "permissionDecision",
                 "toolDenialKind",
                 "toolDenialByPerson",
+                "interruptedByCancel",
                 "interruptedBySendNow",
                 "toolCallEnded",
                 "userFeedback",

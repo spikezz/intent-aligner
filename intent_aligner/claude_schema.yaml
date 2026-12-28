@@ -1210,6 +1210,7 @@ record:user:
     entrypoint: *entrypoint_2_1_91
     gitBranch: *gitBranch_2_0_74
     imagePasteIds: {since: 2.1.112, owner: none, handling: bookkeeping, note: "Image identifiers. The source paths arrive in separate meta records."}
+    interruptedByCancel: {since: 2.1.358, owner: user, handling: captured, values: boolean, note: "Cancel identifies the cause of a user interrupt. Keep one signal with the tool result when available."}
     interruptedBySendNow: {since: 2.1.299, owner: user, handling: captured, values: boolean, note: "Explicit user decisions become signals. Automatic decisions add no user speech."}
     interruptedMessageId: {since: 2.1.158, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
     invokedSkill: {since: 2.1.358, owner: system, handling: captured, note: "Identifies a loaded skill. The meta message supplies its rule text."}
@@ -1237,6 +1238,7 @@ record:user:
     origin.verifiedPeerPid: {since: 2.1.299, owner: none, handling: bookkeeping, values: integer, note: "Transport identifiers of the sending process."}
     origin.verifiedPeerProcStart: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Transport identifiers of the sending process."}
     origin.handback: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Marks the final report of a subagent. The delivered text says so."}
+    ownNote: {since: 2.1.358, owner: none, handling: captured, values: boolean, note: "Preserve the note flag on the item source. It supplies no words and does not establish authorship or delivery."}
     parentUuid: *parentUuid_2_0_74
     permissionDecision: {since: 2.1.299, owner: user, handling: captured, note: "Explicit acceptance gives one approval unless the user answered a question or changed the proposal. A correction already includes approval."}
     permissionDecision.source: {since: 2.1.299, owner: none, handling: captured, values: ["user_temporary", "user_abort", "user_reject", "config"], note: "Checked within the enclosing field."}

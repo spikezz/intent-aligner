@@ -75,11 +75,12 @@ class Timeline:
     queued_next: set[Position] = attrs.Factory(set)
     skipped: set[Position] = attrs.Factory(set)
     repeated_stops: set[Position] = attrs.Factory(set)
+    cancelled: set[Position] = attrs.Factory(set)
     commands: dict[Position, str] = attrs.Factory(dict)
     tool_logs: dict[Position, list[Row]] = attrs.Factory(dict)
     ledger: Ledger = attrs.Factory(Ledger)
     _previous_user: Position | None = None
-    _stopped: bool = False
+    _stopped: Position | None = None
     _unknown: Position | None = None
     images: dict[str, list[str]] = attrs.Factory(dict)
     _parents: dict[str, str] = attrs.Factory(dict)
@@ -95,7 +96,6 @@ class Timeline:
             )
         previous = self._unknown
         self._unknown = None
-        stopped = self._stopped
         kind = row["type"]
         if kind == "call-started":
             self.tool_logs[line] = [
@@ -104,6 +104,7 @@ class Timeline:
         elif kind == "declined-call":
             self.tool_logs[line] = [row["call"]]
         elif kind == "assistant":
+            self._stopped = None
             for block in row["message"]["content"]:
                 if block["type"] == "tool_use":
                     tools.calls[block["id"]] = block
@@ -114,12 +115,10 @@ class Timeline:
         elif kind == "attachment":
             if "uuid" in row and row.get("parentUuid"):
                 self._parents[row["uuid"]] = row["parentUuid"]
-
         elif kind == "user":
             if self._previous_user is not None and row.get("promptSource") == "queued":
                 self.queued_next.add(self._previous_user)
             self._previous_user = line
-            self._stopped = row.get("toolCallEnded") == "stopped_during_run"
         elif kind == "system":
             text = row.get("content") or ""
             if row["subtype"] in ("model_refusal_fallback", "model_refusal_no_fallback") and (
@@ -143,14 +142,15 @@ class Timeline:
 
         if kind in ("attachment", "user", "system"):
             pieces = parts(row)
-            if (
-                kind == "user"
-                and row.get("parentUuid")
-                and "uuid" in row
-                and pieces
-                and all(p.kind in ("meta", "shell_output", "reminder") for p in pieces)
-            ):
-                self._parents[row["uuid"]] = row["parentUuid"]
+            if kind == "user":
+                self._link_interrupt(row, line, pieces)
+                if (
+                    row.get("parentUuid")
+                    and "uuid" in row
+                    and pieces
+                    and all(p.kind in ("meta", "shell_output", "reminder") for p in pieces)
+                ):
+                    self._parents[row["uuid"]] = row["parentUuid"]
             for index, part in enumerate(pieces):
                 if part.kind == "tool_result":
                     assert part.block is not None
@@ -190,8 +190,24 @@ class Timeline:
                     self._sources.append((line, row.get("parentUuid", ""), part.images))
                 if part.kind == "meta" and part.body.lstrip().startswith("Stop hook feedback"):
                     self.feedback.setdefault(self._current_goal, []).append(part.body)
-                if part.kind == "interrupt" and stopped:
-                    self.repeated_stops.add(line)
+
+    def _link_interrupt(self, row: Row, line: Position, pieces: list[Part]) -> None:
+        """A harness marker can repeat a tool stop in this or the preceding user record."""
+        previous = self._stopped
+        self._stopped = None
+        cancelled = row.get("interruptedByCancel")
+        if (cancelled or row.get("toolCallEnded") == "stopped_during_run") and any(
+            p.kind == "tool_result" for p in pieces
+        ):
+            self._stopped = line
+        stopped = self._stopped or previous
+        # A flag alongside new words has no raw marker to match against an earlier stop.
+        if stopped is not None and any(p.kind == "interrupt" and p.raw for p in pieces):
+            self.repeated_stops.add(line)
+            if cancelled:
+                self.cancelled.add(stopped)
+        elif cancelled:
+            self.cancelled.add(line)
 
     def finish(self, tools: _ToolHistory) -> None:
         """Resolve links only within the original session, including slice prefixes."""

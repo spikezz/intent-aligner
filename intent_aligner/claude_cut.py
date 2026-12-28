@@ -248,7 +248,12 @@ def cut(merged: Path, nudges: Counter[str] | None = None) -> Iterator[Item]:
 
 def _source(record: dict[str, Any]) -> Source:
     stamp = datetime.fromisoformat(record["timestamp"]).astimezone(BERLIN)
-    return Source(session=record["sessionId"], uuid=record["uuid"], timestamp=stamp)
+    return Source(
+        session=record["sessionId"],
+        uuid=record["uuid"],
+        timestamp=stamp,
+        own_note=record.get("ownNote"),
+    )
 
 
 def _record_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
@@ -877,7 +882,13 @@ def _emit(
             yield from _event(record, state, text)
         elif kind == "interrupt":
             if state.line not in state.timeline.repeated_stops:
-                yield UserSignal(source=source, signal="interrupt", text=text, tool_use_id=None)
+                yield UserSignal(
+                    source=source,
+                    signal="interrupt",
+                    text=text,
+                    tool_use_id=None,
+                    interrupted_by_cancel=state.line in state.timeline.cancelled,
+                )
         elif kind == "peer":
             origin = record.get("attachment", record).get("origin") or {}
             yield _observation(
@@ -1011,8 +1022,10 @@ def _result_items(
     accepted = decision.get("decision") == "accept"
     approved = accepted and decision.get("source") == "user_temporary"
     error = bool(block.get("is_error"))
+    cancelled = state.line in state.timeline.cancelled
     interrupt = (
-        denial == "cancelled"
+        cancelled
+        or denial == "cancelled"
         or record.get("interruptedBySendNow")
         or record.get("toolCallEnded") == "stopped_during_run"
         or (denial == "interrupted" and text.startswith("Claude in Chrome tool call aborted"))
@@ -1043,7 +1056,13 @@ def _result_items(
     )
     words = ""
     if interrupt:
-        yield UserSignal(source=source, signal="interrupt", text=text, tool_use_id=call)
+        yield UserSignal(
+            source=source,
+            signal="interrupt",
+            text=text,
+            tool_use_id=call,
+            interrupted_by_cancel=cancelled,
+        )
     elif rejected:
         template, words = (
             _rejection(text, answers)

@@ -31,13 +31,14 @@ THINKING_SEPARATOR = "\n\n"
 
 
 class Source(BaseModel):
-    """The session, item key (record UUID with an optional suffix) and Berlin-local time."""
+    """The session, optionally suffixed record UUID, Berlin-local time and any Claude note flag."""
 
     model_config = ConfigDict(frozen=True)
 
     session: str
     uuid: str
     timestamp: datetime
+    own_note: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Relay(BaseModel):
@@ -79,6 +80,7 @@ class UserSignal(BaseModel):
     signal: Literal["interrupt", "rejection", "approval", "correction"]
     text: str
     tool_use_id: str | None
+    interrupted_by_cancel: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ToolCall(BaseModel):

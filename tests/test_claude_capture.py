@@ -145,6 +145,84 @@ def test_interrupt_conditions(tmp_path: Path, text: str, flags: Row, signal: str
         assert isinstance(item, Observation)
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_cancel_flag_on_tool_result(tmp_path: Path, cancelled: bool) -> None:
+    row = _result("Stopped", is_error=True, interruptedByCancel=cancelled)
+    (item,) = claude_units(_write(tmp_path, row))
+    if cancelled:
+        assert item.kind == "user_signal" and item.signal == "interrupt"
+        assert item.interrupted_by_cancel
+    else:
+        assert item.kind == "observation" and item.origin == "tool_result"
+    assert item.text == "Stopped" and item.tool_use_id == "tx"
+
+
+@pytest.mark.parametrize("flag_on", ["result", "marker", "mixed"])
+def test_cancel_and_stop_marker_share_one_signal(tmp_path: Path, flag_on: str) -> None:
+    marker = _text("[Request interrupted by user for tool use]")
+    if flag_on == "marker":
+        rows = [
+            _result("Stopped", toolCallEnded="stopped_during_run"),
+            _claude_user("m", [marker], interruptedByCancel=True),
+        ]
+    else:
+        rows = [_result("Stopped", interruptedByCancel=True)]
+        if flag_on == "mixed":
+            rows[0]["message"]["content"].append(marker)
+        else:
+            rows.append(_claude_user("m", [marker]))
+    (signal,) = claude_units(_write(tmp_path, *rows))
+    assert signal.kind == "user_signal" and signal.signal == "interrupt"
+    assert signal.interrupted_by_cancel and signal.tool_use_id == "tx" and signal.text == "Stopped"
+
+
+def test_cancel_after_new_reply_is_another_interrupt(tmp_path: Path) -> None:
+    rows = [
+        _result("Stopped", interruptedByCancel=True),
+        _assistant(_text("Another reply")),
+        _claude_user("m", "[Request interrupted by user]", isMeta=True, interruptedByCancel=True),
+    ]
+    first, reply, second = claude_units(_write(tmp_path, *rows))
+    assert first.kind == "user_signal" and first.tool_use_id == "tx"
+    assert reply.kind == "ai_text"
+    assert second.kind == "user_signal" and second.interrupted_by_cancel
+    assert second.tool_use_id is None and second.text == "[Request interrupted by user]"
+
+
+def test_cancel_keeps_accompanying_user_words(tmp_path: Path) -> None:
+    row = _claude_user("u", "Change course", interruptedByCancel=True)
+    signal, message = claude_units(_write(tmp_path, row))
+    assert signal.kind == "user_signal" and signal.signal == "interrupt"
+    assert signal.interrupted_by_cancel and signal.tool_use_id is None
+    assert message.kind == "user_message" and message.body == "Change course"
+
+
+def test_cancel_with_multiple_results_is_ambiguous(tmp_path: Path) -> None:
+    row = _result("Stopped", interruptedByCancel=True)
+    row["message"]["content"].append({"type": "tool_result", "tool_use_id": "ty", "content": "ok"})
+    with pytest.raises(ValueError, match="Ambiguous decision"):
+        list(claude_units(_write(tmp_path, row)))
+
+
+@pytest.mark.parametrize("own_note", [False, True])
+def test_note_flag_preserves_relay_authorship(tmp_path: Path, own_note: bool) -> None:
+    envelope = '<channel source="telegram" user="Sam">'
+    row = _claude_user(
+        "u", envelope + "Keep this note</channel>", origin={"kind": "channel"}, ownNote=own_note
+    )
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "user_message" and item.body == "Keep this note"
+    assert item.relay == Relay(via="telegram", sender="Sam", envelope=envelope)
+    assert item.source.own_note is own_note
+
+
+@pytest.mark.parametrize("field", ["interruptedByCancel", "ownNote"])
+def test_user_flags_require_booleans(tmp_path: Path, field: str) -> None:
+    row = _claude_user("u", "text", **{field: 1})
+    with pytest.raises(ValueError, match=rf"record:user\.{field}: expected boolean"):
+        list(claude_units(_write(tmp_path, row)))
+
+
 @pytest.mark.parametrize("queued", [True, False])
 def test_bash_abort_depends_on_next_user_input(tmp_path: Path, queued: bool) -> None:
     abort = _result(
