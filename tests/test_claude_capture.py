@@ -285,6 +285,50 @@ def test_host_delivery_consumes_the_enqueue(tmp_path: Path, operations: tuple[st
     assert item.text == "Message from the host application, not typed by a person:\nresume"
 
 
+_COMMAND_ROW = "<command-name>/foo</command-name><command-args>a</command-args>"
+
+
+@pytest.mark.parametrize(
+    ("typed", "recorded"),
+    [
+        ("resume", "resume"),
+        ("/compact", "/compact"),
+        ("/foo a", _COMMAND_ROW),
+        ("!ls", "<bash-input>ls</bash-input>"),
+        ("resume", "<system-reminder>ctx</system-reminder>\nresume"),
+        ("resume", "resume\n<system-reminder>ctx</system-reminder>"),
+        ("<task>go</task>", "<task>go</task>"),
+        ("/goal ship it", "/goal ship it"),
+    ],
+)
+def test_echoes_of_a_host_prompt_are_not_the_users(
+    tmp_path: Path, typed: str, recorded: str
+) -> None:
+    path = _write(
+        tmp_path,
+        _queue("enqueue", typed),
+        _queue("dequeue"),
+        _claude_user("h", recorded, hostSaysNotTyped=True),
+        {"type": "last-prompt", "sessionId": "s", "lastPrompt": typed},
+    )
+
+    (item,) = claude_units(path)
+
+    assert isinstance(item, Observation) and item.source.uuid == "h"
+
+
+@pytest.mark.parametrize("status_first", [True, False])
+def test_the_status_of_a_host_goal_is_not_the_users(tmp_path: Path, status_first: bool) -> None:
+    goal = _claude_user("h", "/goal ship it", hostSaysNotTyped=True)
+    status = _attachment("goal_status", uuid="g", condition="ship it", met=False, sentinel=True)
+
+    rows = (status, goal) if status_first else (goal, status)
+
+    items = list(claude_units(_write(tmp_path, *rows)))
+
+    assert [item.source.uuid for item in items] == ["h"] and isinstance(items[0], Observation)
+
+
 def test_image_source_after_a_host_prompt_raises(tmp_path: Path) -> None:
     path = _write(
         tmp_path,

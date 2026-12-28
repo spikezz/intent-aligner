@@ -69,7 +69,7 @@ class Timeline:
     feedback: dict[str, list[str]] = attrs.Factory(dict)
     _current_goal: str = ""
     _goal_sources: dict[str, str] = attrs.Factory(dict)
-    _pending_goals: set[str] = attrs.Factory(set)
+    _pending_goals: dict[str, tuple[Position, int]] = attrs.Factory(dict)
     goal_echoes: set[tuple[Position, int]] = attrs.Factory(set)
     refusals: set[tuple[str, str]] = attrs.Factory(set)
     queued_next: set[Position] = attrs.Factory(set)
@@ -151,6 +151,8 @@ class Timeline:
                 and all(p.kind in ("meta", "shell_output", "reminder") for p in pieces)
             ):
                 self._parents[row["uuid"]] = row["parentUuid"]
+            if any(p.kind == "host" for p in pieces):
+                self._index_host_prompt(row, line)
             for index, part in enumerate(pieces):
                 if part.kind == "tool_result":
                     assert part.block is not None
@@ -166,25 +168,22 @@ class Timeline:
                         not status and goal in self._pending_goals
                     ):
                         if not status:
-                            self._pending_goals.remove(goal)
+                            del self._pending_goals[goal]
                         self.goal_echoes.add((line, index))
                         if "uuid" in row:
                             self._parents[row["uuid"]] = self._goal_sources[goal]
                         continue
                     if status:
-                        self._pending_goals.add(goal)
+                        self._pending_goals[goal] = (line, index)
                     self._goal_sources[goal] = row.get("uuid", "")
                 if part.kind in UTTERANCES or part.kind in (
                     "peer",
                     "task_notification",
                     "scheduled",
-                    "host",
                 ):
                     self.ledger.delivery(line, part, row.get("attachment", {}))
                     if part.kind in UTTERANCES:
-                        self.words.add(canonical(part))
-                        self.words.add(part.body)
-                        self.words.add(part.raw)
+                        self.words.update((canonical(part), part.body, part.raw))
                         if "uuid" in row:
                             self._utterances.add(row["uuid"])
                 if part.kind == "image_source":
@@ -193,6 +192,22 @@ class Timeline:
                     self.feedback.setdefault(self._current_goal, []).append(part.body)
                 if part.kind == "interrupt" and stopped:
                     self.repeated_stops.add(line)
+
+    def _index_host_prompt(self, row: Row, line: Position) -> None:
+        """Queue, last-prompt and goal rows repeat the prompt without the host's flag.
+
+        They must find it here, or its words would come back as the user's. The prompt is
+        read the way an enqueue row is, so that both sides yield the same parts.
+        """
+        for part in parts({**row, "hostSaysNotTyped": False, "promptSource": "queued"}):
+            if part.kind == "goal":
+                goal = self._current_goal = " ".join(part.body.split())
+                if goal in self._pending_goals:
+                    self.goal_echoes.add(self._pending_goals.pop(goal))
+                self._goal_sources.setdefault(goal, row["uuid"])
+            if part.kind in UTTERANCES or part.kind == "task_notification":
+                self.ledger.delivery(line, part, {})
+                self.words.update((canonical(part), part.body, part.raw))
 
     def finish(self, tools: _ToolHistory) -> None:
         """Resolve links only within the original session, including slice prefixes."""
