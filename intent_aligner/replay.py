@@ -50,6 +50,7 @@ from intent_aligner.parts import PART_FILE, Part, initial_standing, next_part_di
 from intent_aligner.saved_run import (
     CUT_FILE,
     Assignment,
+    SavedRunMismatch,
     TextSegment,
     Unit,
     _Step,
@@ -1746,6 +1747,8 @@ def build_page(run: Run) -> Page:
             conversation.digests,
             conversation.assignments,
         )
+    except SavedRunMismatch:
+        raise
     except ValueError:
         finished = False
     else:

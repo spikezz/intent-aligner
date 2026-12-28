@@ -1131,6 +1131,14 @@ def test_page_requires_the_last_assignment(graph_frames: Page) -> None:
     assert not page.finished and page.next_part is None
 
 
+def test_page_rejects_a_record_beyond_the_cut(graph_frames: Page) -> None:
+    cut = Path(graph_frames.files["LOOP"]).parent / CUT_FILE
+    cut.parent.mkdir()
+    cut.write_text(Cut(index=1, uuid="u").model_dump_json() + "\n")
+    with pytest.raises(SavedRunMismatch, match="beyond the cut"):
+        build_page(parse_run(Path(graph_frames.directory)))
+
+
 @pytest.fixture
 def moved_frames(graph_frames: Page) -> Page:
     directory = Path(graph_frames.directory)
@@ -1205,6 +1213,8 @@ def test_browser_final_frame_fits_the_committed_graph(graph_frames: Page, tmp_pa
         || byId("fmeta").textContent !== "全部单元都已处理完，图里是最后提交的结果。"
         || !byId("gtitle").textContent.endsWith("完整图谱")
         || ["verdict", "freason", "unit"].some(id => byId(id).textContent)) throw Error("overview header");
+      const units = [...document.querySelectorAll('#dag rect[data-id^="unit:"]')];
+      if (!units.length || units.some(r => r.getAttribute("fill") === "var(--pending)")) throw Error("unit not passed");
       if (getComputedStyle(stage).display !== "none" || document.querySelector('#dag [stroke="var(--active)"]')) throw Error("active call");
       for (const change of PAGE.graphs) {
         for (const id of Object.keys(change.nodes)) {
@@ -1217,7 +1227,15 @@ def test_browser_final_frame_fits_the_committed_graph(graph_frames: Page, tmp_pa
       byId("bench").scrollIntoView();
       byId("bench").dispatchEvent(new WheelEvent("wheel"));
       cy.pan({x: -2000, y: -2000});
+      byId("prev").click();
+      byId("next").click();
+      if (cy.animated() || cy.pan().x !== -2000) throw Error("free camera moved");
       document.dispatchEvent(new KeyboardEvent("keydown", {key: "f"}));
+      await checkFit();
+      const floor = cy.minZoom();
+      byId("bench").style.height = "60px";
+      byId("bench").style.minHeight = "0";
+      while (cy.minZoom() === floor) await new Promise(resolve => setTimeout(resolve, 20));
       await checkFit();
       byId("prev").click();
       if (getComputedStyle(stage).display === "none" || last.getAttribute("stroke-width") !== "2") throw Error("last call");

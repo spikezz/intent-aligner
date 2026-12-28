@@ -1176,11 +1176,14 @@ function layoutGraph() {
     const at = dragged[dragKey(n)];
     if (at?.[n.id()]) n.position(at[n.id()]);
   });
-  /* A fixed floor on the zoom leaves a large topic too big to see whole, so the floor follows the graph: zooming out
-     goes on to half the zoom that fits it, or MIN_ZOOM for a graph small enough to fit there. */
+  setZoomFloor();
+  return centre;
+}
+/* A fixed floor on the zoom leaves a large topic too big to see whole, so the floor follows the graph: zooming out
+   goes on to half the zoom that fits it, or MIN_ZOOM for a graph small enough to fit there. */
+function setZoomFloor() {
   const all = cy.elements().boundingBox(), fit = Math.min(cy.width() / all.w, cy.height() / all.h);
   cy.minZoom(Math.max(Math.min(MIN_ZOOM, fit / 2), 0.005));
-  return centre;
 }
 /* Sized once per topic, so the page does not jump on every relayout and a height the viewer dragged to stays. */
 function fitBench() {
@@ -1249,9 +1252,9 @@ function ensureGraph() {
   });
   observer = new ResizeObserver(entries => {
     syncFullscreenBoxes();
-    if (frames[current].final && entries.some(e => e.target === $("bench"))) {
-      cameraKey = ""; followCamera();
-    }
+    if (!entries.some(e => e.target === $("bench"))) return;
+    cy.resize(); setZoomFloor();
+    if (frames[current].final) { cameraKey = ""; followCamera(); }
   });
   observer.observe($("bench")); observer.observe($("callbox")); observer.observe(document.querySelector(".controls"));
   listen(matchMedia("(prefers-color-scheme: dark)"),"change", () => {
