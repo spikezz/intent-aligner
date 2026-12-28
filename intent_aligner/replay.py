@@ -1360,6 +1360,7 @@ class Job(BaseModel):
     speaker: str = ""
     envelope: str | None = None
     route: list[str] = []
+    is_system_message: bool = False
     text: str = ""
     record: Any
 
@@ -1398,7 +1399,7 @@ def run_jobs(conversation: Conversation, stores: Stores) -> list[Job]:
                     record={"result": _dump(digests.thinking.get(item.source.uuid))},
                 )
             )
-        elif isinstance(item, Observation) and item.tool_use_id is None:
+        elif isinstance(item, Observation) and item.is_system_message:
             made.append(
                 Job(
                     id=f"push:{item.source.uuid}",
@@ -1475,6 +1476,8 @@ def run_jobs(conversation: Conversation, stores: Stores) -> list[Job]:
                 column=columns[index],
                 after=[f"unit:{position - 1}"] if position else [],
                 route=route,
+                is_system_message=isinstance(step.unit, Observation)
+                and step.unit.is_system_message,
                 text=block,
                 actor=extract.unit_actor(step.unit),
                 record={
@@ -1501,7 +1504,7 @@ def _route(unit: Unit, record: Assignment, stores: Stores) -> list[str]:
     if isinstance(unit, UserSignal) and unit.signal == "approval":
         return []
     if isinstance(unit, Observation):
-        return ["D"] if unit.tool_use_id is not None else ["T", "D"]
+        return ["D"]
     links = ["C", "S"] if stores.standing.graph.nodes else ["C"]
     if isinstance(unit, ToolCall):
         may_match = record.topic is None or (store is not None and store.meta.tool_intents)
@@ -1583,7 +1586,7 @@ def graph_view(stores: Stores, graph: Graph, topic: str | None) -> GraphView:
 
 
 class GraphChange(GraphView):
-    """A unit changes one topic, the unassigned graph (null), or the standing registry."""
+    """A change belongs to the box of the unit that made it, including cross-box edges."""
 
     topic: str | None
     removed: list[str]
@@ -1591,13 +1594,29 @@ class GraphChange(GraphView):
 
 
 def graph_changes(run: Run, conversation: Conversation) -> list[GraphChange]:
-    """Keep standing changes separate so a new rule can affect several topics at once."""
+    """Show each system message once, even when it changes several topics."""
     stores = conversation.empty_stores(run)
     before: dict[str | None, Graph] = {"standing": stores.standing.graph}
     changes: list[GraphChange] = []
     for position, (step, record) in enumerate(conversation.assigned):
         fold_saved(stores, position, step, record)
         topic = record.topic
+        if record.unit.is_system_message:
+            (message,) = record.observations
+            graph = Graph(
+                nodes={message.id: stores.system_messages[message.id]}, edges=record.edges
+            )
+            view = graph_view(stores, graph, "system")
+            changes.append(
+                GraphChange(
+                    topic="system", nodes=view.nodes, edges=view.edges, removed=[], removed_edges=[]
+                )
+            )
+            # The next topic delta must exclude the edges just shown with the message.
+            for edge in record.edges:
+                target = stores.topic_of(edge.to)
+                before[target] = stores.stores[target].meta.graph
+            continue
         if record.unit.kind == "system_segment":
             topic = "standing"
             graph = stores.standing.graph

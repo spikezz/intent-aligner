@@ -869,6 +869,7 @@ function drawHead(f, job) {
     $("fmeta").textContent = "这个单元没有调用模型，记录直接由代码写出。";
     $("freason").innerHTML = `<div class="reason skip">${esc(a?.review_reason ? "代码把它标成 needs_review：" + a.review_reason
       : a?.placeholder ? (a.unit.kind === "system_segment" ? "整节规则没有意图，已保留占位记录。" : "整次发言没有意图，已保留占位记录。")
+      : job.is_system_message ? SYSTEM_MESSAGE
       : a?.unit.kind === "system_segment" ? "这一段写入常驻规则库。"
       : a?.topic ? `它的 topic ${a.topic} 由代码直接确定，没有需要模型判断的内容。` : "它不属于任何 topic，代码直接写下空记录。")}</div>`;
   }
@@ -878,11 +879,14 @@ function drawHead(f, job) {
     : "");
 }
 
+const SYSTEM_MESSAGE = "系统消息，不属于任何 topic";
 function unitHtml(c, job) {
   if (!job) return "";
   if (job.stage === "LOOP") {
-    const topic = job.record?.assignment?.topic;
-    return `<div class="kv">当前单元 ${esc(job.id)} · ${job.record?.assignment?.unit.kind === "system_segment" ? "常驻规则" : "topic " + (topic ? esc(topic + "：" + (PAGE.topics[topic] ?? "")) : "无")}</div><pre>${esc(job.text)}</pre>`;
+    const a = job.record?.assignment;
+    const place = job.is_system_message ? SYSTEM_MESSAGE : a?.unit.kind === "system_segment" ? "常驻规则"
+      : a?.topic ? `topic ${a.topic}：${PAGE.topics[a.topic] ?? ""}` : a ? "未归属" : "尚未写入";
+    return `<div class="kv">当前单元 ${esc(job.id)} · ${esc(place)}</div><pre>${esc(job.text)}</pre>`;
   }
   if (job.stage === "SEG" && job.record?.end != null) {
     const [a, b] = [job.record.start, job.record.end];
@@ -1016,7 +1020,10 @@ function graphsAfter(units) {
   return graphs;
 }
 function lastTopic(units) {
-  for (let k = Math.min(units, PAGE.graphs.length) - 1; k >= 0; k--) if (PAGE.graphs[k]?.topic) return PAGE.graphs[k].topic;
+  for (let k = Math.min(units, PAGE.graphs.length) - 1; k >= 0; k--) {
+    const topic = PAGE.graphs[k]?.topic;
+    if (topic && topic in PAGE.topics) return topic;
+  }
   return null;
 }
 /* Graph drawing: Cytoscape with the dagre layered layout, or rings around a node the viewer double-clicked.
@@ -1294,7 +1301,7 @@ function noteOf(el) {
     : el.isEdge() ? `${d.source} → ${d.target} · ${d.label}：${d.evidence || "没有证据文字"}` : `${d.id}：${d.full}`;
   const node = el.isEdge() ? el.source() : el;
   const topic = node.data("parent")?.startsWith("topic:") ? node.data("parent").slice(6) : null;
-  const history = topic === null || el.isParent() ? [] : el.isEdge() && !el.hasClass("owner") ? edgeHistory(topic, d.id) : nodeHistory(topic, node.id());
+  const history = topic === null || el.isParent() ? [] : el.isEdge() && !el.hasClass("owner") ? edgeHistory(d.id) : nodeHistory(topic, node.id());
   $("gnote").innerHTML = esc(text) + (history.length ? `<br>改动过它的单元（点击跳到这个单元提交记录的那一帧）：${history.join(" ")}` : "");
 }
 function unitLink(u, what) { const k = lastFrameOf["unit:" + u]; return k === undefined ? esc(`unit:${u} ${what}`) : frameLink(k, `unit:${u} ${what}`); }
@@ -1307,10 +1314,9 @@ function nodeHistory(topic, id) {
   });
   return out;
 }
-function edgeHistory(topic, key) {
+function edgeHistory(key) {
   const out = [];
   PAGE.graphs.forEach((g, u) => {
-    if (g?.topic !== topic) return;
     if (g.removed_edges.some(e => keyOf(e) === key)) out.push(unitLink(u, "删除"));
     if (g.edges.some(e => keyOf(e) === key)) out.push(unitLink(u, "新建"));
   });
@@ -1373,9 +1379,15 @@ function frameGraph(record, header, reply, call, job) {
   const sent = new Map(), supplied = {...header?.graphs, ...header?.other_graphs};
   if (header?.graph) supplied[header.current_topic] = header.graph;
   for (const g of Object.values(supplied)) for (const e of g.edges ?? []) sent.set(keyOf(e), e);
-  const {standing, ...graphs} = record.graphs;
+  const {standing, system, ...graphs} = record.graphs;
   /* During a live call the header can already name a graph missing from the checkpoint. */
   for (const [topic, g] of Object.entries(supplied)) graphs[topic] ??= g;
+  if (system || header?.system_messages) {
+    const nodes = {...system?.nodes};
+    for (const [id, message] of Object.entries(header?.system_messages ?? {}))
+      nodes[id] ??= {type: "observation", ...message};
+    graphs.system = {nodes, edges: system?.edges ?? []};
+  }
   const links = Object.values(graphs).flatMap(g => g.edges).concat(record.links);
   const reached = connectedRules(standing, links);
   const hidden = showStanding(standing, reached);
@@ -1413,16 +1425,16 @@ function frameGraph(record, header, reply, call, job) {
       classes: [classes, round !== undefined && !classes.includes("answer") ? "expanded" : "",
         classes.includes("answer") || record.freshEdges.has(keyOf(e)) ? "focus" : ""].join(" ")});
   }
-  function graphNodes(topic, nodes, edges) {
-    const done = new Set(edges.filter(e => e.relation === "satisfies").map(e => e.to));
-    const isDone = (id, n) => n.actor !== "system" && (n.status ? n.status === "已完成" : n.done_when_said || done.has(id));
+  const done = new Set(links.filter(e => e.relation === "satisfies").map(e => e.to));
+  const isDone = (id, n) => n.actor !== "system" && (n.status === "已完成" || n.done_when_said || done.has(id));
+  function graphNodes(topic, nodes) {
     const status = (id, n) => n.actor === "system" ? " · 常驻" :
       (n.type === "intent" || n.type === "aggregate") && !isDone(id, n) ? " · 待完成" : "";
     const nameOf = (id, n) => id + " · " + nodeKindName(n) + status(id, n);
     /* An empty compound node collapses to a small box that the layout lays over its neighbours. A topic a call has
        just opened has no nodes until its unit commits, and the topic answer already names it. */
     if (!Object.keys(nodes).length) return;
-    group("topic:" + topic, topic === "standing" ? "常驻规则" : `${topic} ${PAGE.topics[topic] ?? titles.get(topic) ?? ""}`);
+    group("topic:" + topic, topic === "standing" ? "常驻规则" : topic === "system" ? "系统消息" : `${topic} ${PAGE.topics[topic] ?? titles.get(topic) ?? ""}`);
     for (const [id, n] of Object.entries(nodes))
       node(id, nameOf(id, n), n.label, nodeDetails(n), "topic:" + topic,
         [candidates.has(id) ? "hot" : "", isDone(id, n) ? "done" : ""].join(" "), cssVar("--" + kindOf(n)), kindOf(n));
@@ -1434,7 +1446,7 @@ function frameGraph(record, header, reply, call, job) {
       elements.push({group: "edges", data: {id: "owner:" + id, source: id, target: n.aggregate, label: "validates", evidence: ""}, classes: "owner"});
   }
 
-  for (const [topic, g] of Object.entries(graphs)) graphNodes(topic, g.nodes, g.edges);
+  for (const [topic, g] of Object.entries(graphs)) graphNodes(topic, g.nodes);
   for (const [i, n] of (header?.unit_intents ?? []).entries()) if (!present.has(n.id)) {
     group("group:unit", movedToNextPart(job) ? "当前单元的意图（移到下一块重新处理）" : "当前单元的意图（还没有登记进图谱）");
     node(n.id ?? "unit-intent:" + i, n.id ?? `意图 ${i + 1}`, n.text, JSON.stringify(n, null, 2), "group:unit", "pending", cssVar("--signal"));
@@ -1527,7 +1539,7 @@ function drawBench(f, job) {
   /* Before commit, a new unit can still change its topic and its ids. */
   const committed = !c || callsOf[c.subject].at(-1) === f.i;
   const committedTopic = committed && g ? g.topic ?? "未归属" : null;
-  const own = committedTopic ?? header?.current_topic;
+  const own = committedTopic ?? (job?.is_system_message ? "system" : header?.current_topic);
   const topic = own ?? lastTopic(unitsDone);
   const changes = committedTopic && (Object.keys(g.nodes).length || g.edges.length || g.removed.length || g.removed_edges.length) ? g : null;
   const graphs = graphsAfter(committedTopic ? k + 1 : Math.max(0, unitsDone));
@@ -1826,7 +1838,7 @@ function graphSize(v) {
 const tokRows = calls.flatMap((c, i) => {
   if (c.tokens === null) return [];
   const h = headerOf(c), graph = h !== null && ("graph" in h || "graphs" in h || "standing" in h), t = c.tokens;
-  return [{c, i, graph, size: graph ? graphSize([h.graph, h.graphs, h.other_graphs, h.standing]) : 0, ...t, context: t.prompt + t.thinking + t.answer}];
+  return [{c, i, graph, size: graph ? graphSize([h.graph, h.graphs, h.other_graphs, h.standing]) + Object.keys(h.system_messages ?? {}).length : 0, ...t, context: t.prompt + t.thinking + t.answer}];
 });
 /* A run whose calls were sent under different caps draws only the highest; each call is still judged against its own. */
 const sentBudgets = tokRows.map(r => r.c.thinking_budget).filter(b => b !== null);

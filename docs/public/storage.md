@@ -1,4 +1,4 @@
-# Topic 和常驻规则存储
+# Topic、常驻规则和系统消息存储
 
 `intent_aligner.store` 中的 Pydantic 模型定义实际格式。合成示例见 [topic 文件](../../examples/topic.yaml)和[常驻库](../../examples/standing.yaml)。
 所有来源路径相对于仓库根目录。真实 topic 文件写入本地结果目录。
@@ -7,11 +7,17 @@
 
 `standing.yaml` 位于提取输出目录。`graph.nodes` 按登记顺序保存系统意图，从 `R001` 开始独立编号。`graph.edges` 保存规则之间的 `serves` 边，由具体规则指向它细化的规则。`spans` 按顺序保存 `RS001` 起的 `system_text` 段落，包含原文、来源、标题路径、字符范围和意图引用。读取时校验编号、角色、段落、边和证据。规则不属于任何 topic。
 
+## 系统消息
+
+`system_messages.yaml` 和 `standing.yaml` 位于同一目录。文件只有一个 `nodes` 字段，按收到消息的顺序保存全部系统消息，包括没有边的消息。每条消息对应一个 `observation` 节点，和工具结果共用从 `O001` 开始的编号。节点的 `origin` 是 `system` 或 `task_notification`，`source.uuid` 指向原记录，`label` 保存 D 的摘要。D 失败时保留第一级摘要并标记 `needs_review`。
+
+系统消息不属于任何 topic。从系统消息出发的 `satisfies`、`blocks` 和 `triggers` 边保存在目标节点所属的 topic 中。同一条消息可以连到多个 topic。指向常驻规则的 topic 边保存在起点所属的 topic 中。
+
 ## Topic 文件结构
 
-用户和 AI 的意图从 `I001` 开始编号。每个文件都包含图中每条边的两个端点。写出文件时，从本 topic 的规则链接出发，沿规则边双向纳入全部相连的规则和这些规则之间的边。规则原文段落只保存在常驻库。普通调用的提示词只使用本地节点和内部边。只有规则 B 和 S 按批读取常驻库。
+用户和 AI 的意图从 `I001` 开始编号。每个文件都包含图中每条边的两个端点。写出文件时，纳入连到本 topic 的系统消息节点。从本 topic 的规则链接出发，沿规则边双向纳入全部相连的规则和这些规则之间的边。规则原文段落只保存在常驻库。回放和拼接把系统消息画在 topic 框外。
 
-- `meta.topic`：topic 编号；未归属文件使用 null。
+- `meta.topic` 保存 topic 编号。`topics/unassigned.yaml` 的编号为 null，只收录 T 分配失败的单元和这些工具调用的结果。
 - `meta.graph.nodes`：以节点编号为键，存储意图、聚合及观测。
 - `meta.graph.edges`：节点之间的关系、来源段落及证据。一端是聚合、由这个聚合后来的某一步工具调用确立的边，还用 `via` 列出那一步的底层意图，说明这条边说的是那一步，不是整个聚合。
 - `meta.tool_intents`：每个聚合内的底层工具意图。
@@ -22,7 +28,7 @@
 
 意图节点 `intent` 带 `actor`（`user`、`ai` 或 `system`）及 `label`。系统规则常驻，永远不会完成。用户和 AI 说出来就已经做成的意图（告知、说明、建议、汇报、提问）另带 `done_when_said: true`。
 工具聚合 `aggregate` 表示一组操作的目的。`approved_tool_use_ids` 按批准顺序列出调用编号，包含用户修改后批准的调用。即使修改意图归入其他 topic，批准仍记在原调用的聚合上。`aggregate_observation` 记录该聚合的最新结果。
-每条推送都有独立的 `observation`，即使没有边也写入图谱。`origin` 是 `system` 或 `task_notification`，`source.uuid` 指向原记录，`label` 保存 D 的摘要。失败时用第一级摘要并标记 `needs_review`。处理失败的工具结果也保留为独立观测，来源带 `tool_use_id`，归入 `system`。
+处理失败的工具结果在调用所属的 topic 中保留为独立的 `observation`。这类节点的 `origin` 也写作 `system`，可通过 `source.tool_use_id` 区分工具结果和系统消息。
 
 | 关系 | 含义 |
 |---|---|
@@ -75,6 +81,8 @@ Claude 同一条记录里第一块思考沿用记录 UUID，后续各块追加 `
 ## 检查点和派生文件
 
 - `segments.jsonl` 可分多行记录同一正文。区间从 0 开始，连续、非空、止于正文内，文本逐字匹配对应区间。只有空正文可以对应空列表。运行中允许只切出前缀。
-- `assignments.jsonl` 按单元顺序记录类型、来源编号、工具编号和字符范围。每行须带有 `format: standing-v1`。格式不符时须使用新的输出目录。`system_segment` 的 `topic` 固定为 null，无需因此复核。规则 B 有批次失败时，`review_reason` 列出错误和未能登记的意图文本。其他单元的 null 表示未归属。续跑按顺序回放分配记录，重建常驻库及 topic。每条推送有一个独立观测。工具结果按聚合更新观测，失败时保留一个待复核的独立观测。发言、规则、信号和调用没有观测。分配、切分、窗口概括记录拒绝未知字段。
-- 提取每提交一个单元和每次成功结束时，都从当前存储重写 `standing.yaml`、`topics.yaml`、topic 文件和 `evidence.jsonl`。即使检查点包含全部单元，续跑也会恢复这些文件。日志可由分配记录重建。
-- 自动切块保留输入文件，在 `after-cut/cut.json` 记录下一块首条发言在本块输入中的下标和编号。同目录保存移走的分配记录和移出本块的 topic 文件。下一块的 `part.json` 记录语料行范围和首条待处理发言。同目录的 `standing-start.yaml` 保存切点前的常驻库，作为下一块提取、续跑、回放及拼接的初始状态。
+- `assignments.jsonl` 按单元顺序记录类型、来源编号、工具编号和字符范围。每行须带有 `format: system-messages-v1`。旧格式须换用新的输出目录。分配、切分、窗口概括记录拒绝未知字段。
+- `system_segment` 和系统消息的 `topic`、`new_title` 固定为 null，`attempts` 为 0。规则 B 有批次失败时，`review_reason` 列出错误和未能登记的意图文本。系统消息的 `observations` 恰好有一个节点，成功时可以有边。其他单元的 null topic 表示分配失败或跟随分配失败的调用，不能有边。
+- 工具结果按聚合更新观测，失败时保留一个待复核的独立观测。发言、规则、信号和调用没有观测。续跑按顺序回放分配记录，重建常驻库、系统消息和各 topic。
+- 提取每提交一个单元和每次成功结束时，都从当前存储重写 `standing.yaml`、`system_messages.yaml`、`topics.yaml`、topic 文件和 `evidence.jsonl`。即使检查点包含全部单元，续跑也会恢复这些文件。日志可由分配记录重建。
+- 自动切块保留输入文件，在 `after-cut/cut.json` 记录下一块首条发言在本块输入中的下标和编号。同目录保存移走的分配记录和移出本块的 topic 文件。本块的 `system_messages.yaml` 只保留切点前的系统消息。下一块的系统消息从空开始。下一块的 `part.json` 记录语料行范围和首条待处理发言。同目录的 `standing-start.yaml` 保存切点前的常驻库，作为下一块提取、续跑、回放及拼接的初始状态。

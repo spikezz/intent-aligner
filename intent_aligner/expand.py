@@ -15,9 +15,10 @@ from intent_aligner.settle import Round, run_rounds
 EVIDENCE_NOTE = (
     "图谱里每条边的 evidence 是一个编号（如 E003），指向这条边依据的原文；"
     "已经展开的边，evidence 就是原文，expanded_round 是要求展开它的轮次。若有 other_graphs，它列出其他 topic 的图谱，供理解上下文；候选范围仍以本次任务为准。"
-    "observation 和 aggregate_observation 节点也可以展开，展开的内容列在 <展开的工具记录> 里："
+    "若有 system_messages，它列出系统推送的消息，不属于任何 topic，图谱里的边可以从它们出发。"
+    "系统消息、observation 和 aggregate_observation 节点也可以展开，展开的内容列在 <展开的工具记录> 里："
     "展开 aggregate_observation，列出这个聚合每一次工具调用和工具结果的概括，每条前面有记录编号（如 X412）；"
-    "展开记录编号或 observation 节点，列出这条记录的原文；原文较长时分页，先列出第 1 页，并写明其余各页的编号（如 X412.2）。"
+    "展开记录编号、系统消息或 observation 节点，列出这条记录的原文；原文较长时分页，先列出第 1 页，并写明其余各页的编号（如 X412.2）。"
 )
 
 _RULES = """\

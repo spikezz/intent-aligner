@@ -178,7 +178,7 @@ def compress_conversation(
     results = {
         item.tool_use_id: item
         for item in items
-        if isinstance(item, Observation) and item.origin == "tool_result"
+        if isinstance(item, Observation) and not item.is_system_message
     }
     corrections = {
         item.tool_use_id: item.text
@@ -208,7 +208,7 @@ def compress_conversation(
         if (isinstance(item, AIThinking) and item.source.uuid not in done.thinking)
         or (
             isinstance(item, Observation)
-            and item.tool_use_id is None
+            and item.is_system_message
             and item.source.uuid not in done.pushed
         )
     )
@@ -388,9 +388,9 @@ def _compress_result(
     reason = "; ".join(reviews) or None
     if isinstance(item, AIThinking):
         return ThinkingDigest(uuid=item.source.uuid, summaries=summaries, review_reason=reason)
-    if item.tool_use_id is None:
+    if item.is_system_message:
         return PushedDigest(uuid=item.source.uuid, summaries=summaries, review_reason=reason)
-    return ResultDigest(tool_use_id=item.tool_use_id, summaries=summaries, review_reason=reason)
+    return ResultDigest(tool_use_id=item.digest_key, summaries=summaries, review_reason=reason)
 
 
 def summarize_trajectory(

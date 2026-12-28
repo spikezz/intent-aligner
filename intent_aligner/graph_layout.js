@@ -46,7 +46,7 @@ function nodeKindName(n) {
     return "聚合 · 已批准 " + n.approved_tool_use_ids.length;
   if (n.type === "aggregate_observation") return n.aggregate + " 的观测";
   if (n.type === "observation") {
-    if (n.source.tool_use_id) return "工具结果";
+    if (n.source?.tool_use_id != null) return "工具结果";
     return n.origin === "system" ? "系统观测" : "任务通知";
   }
   return KIND_NAMES[kindOf(n)];

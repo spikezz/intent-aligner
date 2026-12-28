@@ -40,6 +40,11 @@ meta:
         relation: serves
         span: S002
         evidence: [[2, r, 0, 19]]
+      - from: O001
+        to: G001
+        relation: triggers
+        span: S002
+        evidence: [[1, d, 0, 30]]
       - from: O002
         to: I001
         relation: satisfies
