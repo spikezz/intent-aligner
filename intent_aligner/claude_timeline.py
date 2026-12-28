@@ -178,6 +178,7 @@ class Timeline:
                     "peer",
                     "task_notification",
                     "scheduled",
+                    "host",
                 ):
                     self.ledger.delivery(line, part, row.get("attachment", {}))
                     if part.kind in UTTERANCES:

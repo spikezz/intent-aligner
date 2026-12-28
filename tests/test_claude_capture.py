@@ -243,6 +243,60 @@ def test_queue_fallback_is_addressable_across_parts(tmp_path: Path, op: str) -> 
     assert list(claude_units(part)) == [item] and record_line(part, item.source.uuid) == 0
 
 
+def test_host_prompt_preserves_all_text_in_one_system_observation(tmp_path: Path) -> None:
+    reminder = "<system-reminder>context</system-reminder>"
+    prompt = _claude_user("h", [_text(reminder), _text("resume")], hostSaysNotTyped=True)
+
+    (item,) = claude_units(_write(tmp_path, prompt))
+
+    assert isinstance(item, Observation) and item.origin == "system"
+    assert (
+        item.text
+        == f"Message from the host application, not typed by a person:\n{reminder}\nresume"
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"hostSaysNotTyped": True, "origin": {"kind": "human"}},
+        {"hostSaysNotTyped": True, "origin": {"kind": "channel"}},
+        {"hostSaysNotTyped": False},
+    ],
+)
+def test_host_flag_preserves_user_authorship(tmp_path: Path, fields: Row) -> None:
+    (item,) = claude_units(_write(tmp_path, _claude_user("u", "hello", **fields)))
+
+    assert isinstance(item, UserMessage) and item.body == "hello"
+
+
+@pytest.mark.parametrize("operations", [("enqueue", "dequeue"), ("enqueue",)])
+def test_host_delivery_consumes_the_enqueue(tmp_path: Path, operations: tuple[str, ...]) -> None:
+    path = _write(
+        tmp_path,
+        *(_queue(op, "resume") for op in operations),
+        _claude_user("h", "resume", hostSaysNotTyped=True),
+    )
+
+    (item,) = claude_units(path)
+
+    assert isinstance(item, Observation) and item.origin == "system"
+    assert item.source.uuid == "h"
+    assert item.text == "Message from the host application, not typed by a person:\nresume"
+
+
+def test_image_source_after_a_host_prompt_raises(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        _claude_user("u", "look"),
+        _claude_user("h", "resume", hostSaysNotTyped=True, parentUuid="u"),
+        _claude_user("i", "[Image: source: /demo.png]", isMeta=True, parentUuid="h"),
+    )
+
+    with pytest.raises(ValueError, match="follows no user message"):
+        list(claude_units(path))
+
+
 def test_fifo_distinct_queued_deliveries_and_notifications(tmp_path: Path) -> None:
     task = "<task-notification>finished</task-notification>"
     path = _write(

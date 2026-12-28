@@ -885,6 +885,12 @@ def _emit(
                 "system",
                 f"Message from {origin.get('name') or 'another Claude session'}:\n{text}",
             )
+        elif kind == "host":
+            yield _observation(
+                record,
+                "system",
+                f"Message from the host application, not typed by a person:\n{text}",
+            )
         elif kind == "task_notification":
             yield _observation(record, "task_notification", text if delivered else _UNSEEN + text)
         elif kind == "skill":

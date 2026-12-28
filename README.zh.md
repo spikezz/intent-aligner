@@ -28,7 +28,7 @@ cp examples/sessions.example.yaml sessions.yaml
 #    再把 fork 和重复的 session 合并成 corpus/merged/<platform>-<seed>.jsonl
 $PY -m intent_aligner.corpus
 
-# 2. 取出合并文件里第 N 条用户亲手发送的消息（从 0 开始计数）
+# 2. 取出第 3 步切分出的第 N 条用户消息（从 0 开始计数）
 mkdir -p corpus/turns
 $PY -m intent_aligner.turns corpus/merged/claude-demo.jsonl --index 0 --out corpus/turns/claude-demo-0.json
 

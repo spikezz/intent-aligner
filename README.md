@@ -28,7 +28,7 @@ cp examples/sessions.example.yaml sessions.yaml
 #    then merge forks and duplicate sessions into corpus/merged/<platform>-<seed>.jsonl
 $PY -m intent_aligner.corpus
 
-# 2. Retrieve the Nth message the user personally sent in the merged file (counting from 0)
+# 2. Write the Nth user message as step 3 cuts it (counting from 0)
 mkdir -p corpus/turns
 $PY -m intent_aligner.turns corpus/merged/claude-demo.jsonl --index 0 --out corpus/turns/claude-demo-0.json
 

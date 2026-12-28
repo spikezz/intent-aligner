@@ -23,6 +23,7 @@ type Kind = Literal[
     "peer",
     "task_notification",
     "scheduled",
+    "host",
     "skill",
     "shell_output",
     "meta",
@@ -235,6 +236,8 @@ def _run(row: Row, content: str | list[Row], queued: bool) -> list[Part]:
             if not row.get("agentId"):
                 raise ValueError("Cannot attribute a subagent prompt without its agent id.")
             kind = "peer"
+        elif row.get("hostSaysNotTyped"):
+            kind = "host"
         if kind:
             if (
                 kind == "meta"

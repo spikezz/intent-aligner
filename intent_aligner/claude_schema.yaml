@@ -1108,6 +1108,15 @@ record:queue-operation:
     timestamp: *timestamp_2_1_91
     type: *type_2_1_91
 
+record:relocated:
+  what: The session transcript moved to the project folder for a new working directory.
+  since: 2.1.204
+  owner: none
+  fields:
+    relocatedCwd: {since: 2.1.204, owner: none, handling: bookkeeping, values: text, note: "The directory the session moved to. Contains no conversation text."}
+    sessionId: {since: 2.1.204, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: {since: 2.1.204, owner: none, handling: captured, note: "A routing label without message text."}
+
 record:session-owner:
   what: Account and organization identifiers.
   since: 2.1.318
@@ -1209,6 +1218,7 @@ record:user:
     dataFlowOn: *dataFlowOn_2_1_353
     entrypoint: *entrypoint_2_1_91
     gitBranch: *gitBranch_2_0_74
+    hostSaysNotTyped: {since: 2.1.354, owner: none, handling: captured, values: boolean, note: "True means no person typed the prompt. Human and channel origins still identify user speech. With no origin, capture the host or another session's prompt as a system observation. False leaves attribution unchanged."}
     imagePasteIds: {since: 2.1.112, owner: none, handling: bookkeeping, note: "Image identifiers. The source paths arrive in separate meta records."}
     interruptedBySendNow: {since: 2.1.299, owner: user, handling: captured, values: boolean, note: "Explicit user decisions become signals. Automatic decisions add no user speech."}
     interruptedMessageId: {since: 2.1.158, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}

@@ -275,20 +275,6 @@ def strip_system_reminders(text: str) -> str:
     return text if stripped == text else stripped.strip()
 
 
-def holds_only_reminders(text: str) -> bool:
-    """Whether `text` is <system-reminder> blocks and nothing else, so the user typed none of it.
-
-    Examples:
-        >>> holds_only_reminders("<system-reminder>ctx</system-reminder>\\n")
-        True
-        >>> holds_only_reminders("<system-reminder>ctx</system-reminder>hi")
-        False
-        >>> holds_only_reminders("")
-        False
-    """
-    return bool(text) and not strip_system_reminders(text)
-
-
 def render_tool_call(name: str, args: dict[str, Any]) -> str:
     """Render a call as "Name:" plus one "key: value" line per argument, values in full.
 
