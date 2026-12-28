@@ -256,6 +256,23 @@ attachment:hook_non_blocking_error:
     toolUseID: *toolUseID_2_1_114
     type: *type_2_1_114
 
+attachment:hook_success:
+  what: Output from a successful hook, including context supplied to the model.
+  since: 2.1.358
+  owner: system
+  fields:
+    command: {since: 2.1.358, owner: system, handling: captured, note: "Keep the hook invocation with the raw output when no rendering is available."}
+    content: {since: 2.1.358, owner: system, handling: captured, note: "The hook supplies this context. Prefer the wording in record:attachment.rendered when present."}
+    durationMs: {since: 2.1.358, owner: none, handling: bookkeeping, values: integer, note: "Elapsed milliseconds measure execution time and carry no message text."}
+    exitCode: {since: 2.1.358, owner: system, handling: captured, values: integer, note: "Keep the numeric process result, including zero, with unrendered hook output."}
+    hookEvent: {since: 2.1.358, owner: system, handling: captured, note: "Identifies the event that triggered the hook when no rendering supplies the context."}
+    hookKinds: {since: 2.1.358, owner: system, handling: captured, note: "Keep the list of hook kinds with the raw event because the labels may add context."}
+    hookName: {since: 2.1.358, owner: system, handling: captured, note: "Identifies the source of the hook output when no rendering supplies the name."}
+    stderr: {since: 2.1.358, owner: system, handling: captured, note: "A successful hook can still emit diagnostic text. Keep it when there is no rendering."}
+    stdout: {since: 2.1.358, owner: system, handling: captured, note: "Keep distinct raw output. Omit a copy of content with an optional final line ending."}
+    toolUseID: {since: 2.1.358, owner: none, handling: bookkeeping, note: "A correlation ID links the hook to its execution and contains no message."}
+    type: {since: 2.1.358, owner: none, handling: bookkeeping, note: "The attachment shape fixes this routing tag. It has no independent wording."}
+
 attachment:hook_system_message:
   what: A hook notice shown only to the user.
   since: 2.1.252

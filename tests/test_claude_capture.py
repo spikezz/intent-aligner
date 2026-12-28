@@ -751,6 +751,63 @@ def test_goal_verdict_looks_ahead(tmp_path: Path, met: bool) -> None:
     assert sum(isinstance(i, Observation) and "reason: result" in i.text for i in items) == int(met)
 
 
+def test_hook_success_preserves_distinct_output(tmp_path: Path) -> None:
+    row = _attachment(
+        "hook_success",
+        hookName="Project context",
+        toolUseID="run-1",
+        hookEvent="UserPromptSubmit",
+        content="Use the new template.",
+        stdout="Template loaded",
+        stderr="Optional file missing",
+        exitCode=0,
+        command="load template",
+        durationMs=15,
+        hookKinds=["command"],
+    )
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "observation" and item.origin == "system" and item.tool_use_id is None
+    assert item.text == (
+        "hook_success:\nhookName: Project context\nhookEvent: UserPromptSubmit\n"
+        "content: Use the new template.\nstdout: Template loaded\nstderr: Optional file missing\n"
+        'exitCode: 0\ncommand: load template\nhookKinds: ["command"]'
+    )
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n"])
+def test_hook_success_removes_only_matching_output(tmp_path: Path, ending: str) -> None:
+    first = _attachment(
+        "hook_success", "first", content="Ready", stdout="Ready" + ending, stderr=""
+    )
+    again = _attachment("hook_success", "again", content="Ready", stdout="Ready")
+    changed = _attachment("hook_success", "changed", content="Ready", stdout="Ready now")
+    items = list(claude_units(_write(tmp_path, first, again, changed)))
+    assert [item.source.uuid for item in items] == ["first", "changed"]
+    assert _texts(items) == [
+        ("observation", "hook_success:\ncontent: Ready"),
+        ("observation", "hook_success:\ncontent: Ready\nstdout: Ready now"),
+    ]
+
+
+@pytest.mark.parametrize("field", ["durationMs", "exitCode"])
+def test_hook_success_requires_integer_fields(tmp_path: Path, field: str) -> None:
+    row = _attachment("hook_success", "hook", **{field: True})
+    with pytest.raises(ValueError, match=rf"attachment:hook_success\.{field}: expected integer"):
+        list(claude_units(_write(tmp_path, row)))
+
+
+def test_rendered_hook_success_before_cancel(tmp_path: Path) -> None:
+    hook = _attachment("hook_success", content="Raw output") | {
+        "rendered": [{"content": "<system-reminder>Project rules loaded</system-reminder>"}]
+    }
+    cancel = _claude_user("u", "[Request interrupted by user]", interruptedByCancel=True)
+    event, signal = claude_units(_write(tmp_path, hook, cancel))
+    assert event.kind == "observation" and event.origin == "system"
+    assert event.text == "Project rules loaded"
+    assert signal.kind == "user_signal" and signal.signal == "interrupt"
+    assert signal.interrupted_by_cancel and signal.text == "[Request interrupted by user]"
+
+
 def test_notices_hook_errors_and_untimed_state(tmp_path: Path) -> None:
     mode = {"type": "permission-mode", "sessionId": "s", "permissionMode": "default"}
     title = {"type": "custom-title", "sessionId": "s", "customTitle": "Example"}

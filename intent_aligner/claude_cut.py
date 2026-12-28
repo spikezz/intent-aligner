@@ -84,6 +84,7 @@ _EVENT_ATTACHMENTS = {
     "read_truncation_notice",
     "hook_non_blocking_error",
     "hook_cancelled",
+    "hook_success",
     "hook_system_message",
     "hook_additional_context",
     "ultrathink_effort",
@@ -734,6 +735,11 @@ def _attachment_text(attachment: dict[str, Any]) -> str:
         fields["addedLines"] = "\n".join(fields.get("addedLines") or [])
     elif kind == "hook_additional_context":
         fields["content"] = "\n".join(fields["content"])
+    elif kind == "hook_success":
+        content = fields.get("content")
+        stdout = fields.get("stdout")
+        if isinstance(content, str) and stdout in (content, content + "\n", content + "\r\n"):
+            del fields["stdout"]
     values = _present(fields)
     if not values and kind in _RULE_TEXT and kind not in _MODES:
         return ""
