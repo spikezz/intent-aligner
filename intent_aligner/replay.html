@@ -88,6 +88,7 @@ a.jump, a.nid, .summary td.pick { color: var(--signal); cursor: pointer; text-de
 .reason.review { background: var(--review); color: #fff; font-weight: 600; }
 .reason { background: var(--feedback); padding: 6px 8px; border-radius: 4px; white-space: pre-wrap; font-size: 12px; margin: 6px 0; }
 .stage { display: grid; grid-template-columns: minmax(0, 1.5fr) 96px minmax(0, 1.1fr) minmax(0, 1fr); align-items: stretch; }
+.stage[hidden] { display: none; }
 @media (max-width: 1000px) { .stage { grid-template-columns: minmax(0, 1fr); gap: 8px; } .wire { height: 90px; } .wire::before, .pkt { display: none; } }
 .col { overflow: auto; resize: vertical; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 10px 12px; min-width: 0; transition: border-color .25s; }
 .col.live { border-color: var(--signal); box-shadow: 0 0 0 1px var(--signal); }
@@ -357,8 +358,8 @@ const unsentMark = step => step.endsWith("?") ? step : step + "✗";
    had to take. Null when the unit stopped on a model answer, which has a frame of its own. */
 const stoppedAt = job => reviewOf(job) ? unsentOf(job).find(step => !step.endsWith("?")) ?? null : null;
 
-/* ---------- frames: every call, plus one frame for each extract unit that called nothing,
-   and one after the last call of a unit that stopped at a step it never sent ---------- */
+/* ---------- frames: calls, silent units and stops at unsent steps, then the whole map.
+   An unfinished live replay ends on the latest work so the viewer can follow it. ---------- */
 const called = new Set(calls.map(c => c.subject));
 /* A unit without an assignment has not run yet, so it is waiting, not silent. */
 const silentJobs = jobs.filter(j => !called.has(j.id) && (
@@ -376,12 +377,15 @@ const frames = [];
     if (c.stage === "LOOP" && callsOf[c.subject].at(-1) === i && stoppedAt(job)) frames.push({skip: job, unsent: stoppedAt(job)});
   });
   flushBefore(Infinity);
+  if (frames.length && (!live || PAGE.finished)) frames.push({final: true});
 }
 /* ---------- jumping from what a frame shows to the frames behind it ---------- */
 const frameOfCall = [], firstFrameOf = {}, lastFrameOf = {};
+const subjectOf = f => f.call?.subject ?? f.skip?.id;
 frames.forEach((f, k) => {
   if (f.call) frameOfCall[f.i] = k;
-  const id = f.call?.subject ?? f.skip.id;
+  const id = subjectOf(f);
+  if (!id) return;
   firstFrameOf[id] ??= k; lastFrameOf[id] = k;
 });
 const jobOfFrame = f => f.call ? jobById[f.call.subject] : f.skip;
@@ -507,7 +511,7 @@ function beatMs() { return 700 / speed; }
 function stop() { clearTimeout(timer); timer = null; const b = document.getElementById("play"); b.textContent = "播放"; b.classList.remove("on"); document.dispatchEvent(new Event("replay-stopped")); }
 function tick() {
   beat++;
-  if (beat > 3 || frames[current].skip) {
+  if (beat > 3 || !frames[current].call) {
     if (current >= frames.length - 1) { stop(); beat = 3; draw(); return; }
     current++; beat = 0;
   }
@@ -693,7 +697,7 @@ function bar(groups, unsent, x, yb, w, tall, jobId) {
     if (e.target.dataset?.call !== undefined) return go(frameOfCall[+e.target.dataset.call]);
     const id = e.target.dataset?.id; if (!id) return;
     const ask = e.target.dataset.ask;
-    const k = frames.findIndex(f => f.call ? f.call.subject === id && (!ask || f.call.ask === ask) : f.skip.id === id);
+    const k = frames.findIndex(f => subjectOf(f) === id && (!f.call || !ask || f.call.ask === ask));
     if (k >= 0) go(k);
   };
 
@@ -711,16 +715,16 @@ function bar(groups, unsent, x, yb, w, tall, jobId) {
 })();
 
 function paintDag(f) {
-  const c = f.call, now = c ? c.subject : f.skip.id;
+  const c = f.call, now = subjectOf(f);
   const latest = {};
-  const upTo = c ? f.i : (frames.slice(0, current).reverse().find(x => x.call)?.i ?? -1);
+  const upTo = f.final ? calls.length - 1 : f.i ?? frames.slice(0, current).reverse().find(x => x.call)?.i ?? -1;
   for (let i = 0; i <= upTo; i++) { latest[calls[i].subject] = calls[i]; latest[calls[i].subject + "|" + roleOf(calls[i])] = calls[i]; }
   const inFlight = new Set();
   if (c?.started) {
     const t = new Date(c.started).getTime();
     for (const x of calls) if (x.started && new Date(x.started).getTime() <= t && new Date(x.ended).getTime() > t) inFlight.add(x.subject);
   }
-  const reachedUnit = unitOf(now);
+  const reachedUnit = f.final ? Infinity : unitOf(now);
   cells.forEach((cell, n) => {
     const el = document.getElementById("n-" + n), j = jobById[cell.id];
     const last = latest[cell.ask ? cell.id + "|" + cell.ask : cell.id];
@@ -768,14 +772,14 @@ function paintDag(f) {
 const $ = id => document.getElementById(id);
 function draw() {
   if (!frames.length) { $("counter").textContent="等待第一次调用"; return; }
-  const f = frames[current], c = f.call, job = c ? jobById[c.subject] : f.skip;
+  const f = frames[current], c = f.call, job = jobOfFrame(f);
   slider.value = current;
   $("counter").textContent = `第 ${current + 1} / ${frames.length} 帧`;
   markTokens();
   history.replaceState(null, "", `#frame=${current + 1}`);
   const cur = $("cursor");
   if (cur) { const x = stripX(times[current], strip.clientWidth || 800); cur.setAttribute("x1", x); cur.setAttribute("x2", x); }
-  const letter = c?.stage === "LOOP" ? LETTER[c.ask] : (c?.stage ?? null);
+  const letter = letterOf(f);
   const unsent = job ? unsentOf(job).map(step => step.replace("?", "")) : [];
   document.querySelectorAll(".rail .stop").forEach(s => {
     s.classList.toggle("on", s.dataset.k === letter);
@@ -783,9 +787,10 @@ function draw() {
   });
   paintDag(f);
   drawHead(f, job);
-  if (c) drawCall(c, job); else if (f.unsent) drawUnsent(f.unsent, job); else drawSkip(job);
+  document.querySelector(".stage").hidden = !!f.final;
+  if (c) drawCall(c, job); else if (f.unsent) drawUnsent(f.unsent, job); else if (f.skip) drawSkip(job);
   drawBench(f, job);
-  linkNodeIds();
+  if (!f.final) linkNodeIds();
   applyOpened();
   animate(!!c);
 }
@@ -827,6 +832,15 @@ function reviewBanner(job, k) {
 }
 
 function drawHead(f, job) {
+  if (f.final) {
+    $("badge").textContent = "完成"; $("badge").style.background = "var(--ok)";
+    $("ftitle").textContent = PAGE.finished ? "这次运行的完整图谱" : "到目前为止的完整图谱";
+    $("verdict").textContent = $("freason").textContent = $("unit").textContent = "";
+    const moved = PAGE.next_part ? `上下文已满，从 unit:${PAGE.graphs.length} 开始的内容移到了下一块 ${PAGE.next_part}，在那里重新处理，所以不在这张图里。` : "";
+    $("fmeta").textContent = PAGE.finished ? moved || "全部单元都已处理完，图里是最后提交的结果。"
+      : "还有单元没有处理完，图里是已经提交的结果。" + moved;
+    return;
+  }
   const c = f.call;
   const stage = c?.stage ?? job.stage;
   $("badge").textContent = stage; $("badge").style.background = STAGE_COLORS[stage];
@@ -1233,7 +1247,12 @@ function ensureGraph() {
     layoutGraph();
     focusOn(n); lookAt(n);
   });
-  observer = new ResizeObserver(syncFullscreenBoxes);
+  observer = new ResizeObserver(entries => {
+    syncFullscreenBoxes();
+    if (frames[current].final && entries.some(e => e.target === $("bench"))) {
+      cameraKey = ""; followCamera();
+    }
+  });
   observer.observe($("bench")); observer.observe($("callbox")); observer.observe(document.querySelector(".controls"));
   listen(matchMedia("(prefers-color-scheme: dark)"),"change", () => {
     cy.style(graphStyle());
@@ -1341,6 +1360,7 @@ function acceptedLinks(call, index, change) {
 function promptLines(prompt, tag) {
   return (prompt?.match(new RegExp(`<${tag}>\\n([\\s\\S]*?)</${tag}>`))?.[1] ?? "").split("\n").filter(Boolean);
 }
+const movedToNextPart = job => PAGE.next_part && job?.stage === "LOOP" && !job.record.assignment;
 function frameGraph(record, header, reply, call, job) {
   const {prompt, verdict, aggregate} = call ?? {}, ask = roleOf(call);
   const refused = !valid(call);
@@ -1413,7 +1433,7 @@ function frameGraph(record, header, reply, call, job) {
 
   for (const [topic, g] of Object.entries(graphs)) graphNodes(topic, g.nodes, g.edges);
   for (const [i, n] of (header?.unit_intents ?? []).entries()) if (!present.has(n.id)) {
-    group("group:unit", "当前单元的意图（还没有登记进图谱）");
+    group("group:unit", movedToNextPart(job) ? "当前单元的意图（移到下一块重新处理）" : "当前单元的意图（还没有登记进图谱）");
     node(n.id ?? "unit-intent:" + i, n.id ?? `意图 ${i + 1}`, n.text, JSON.stringify(n, null, 2), "group:unit", "pending", cssVar("--signal"));
   }
   /* Calls B, G and L take the intents they answer, in order, from the prompt's <本单元的意图> instead of the header,
@@ -1499,7 +1519,8 @@ function drawBench(f, job) {
   if (["accepted", "revised", "rejected", "failed"].includes(c?.verdict) && c.reply) {
     try { reply = answerOf(c); } catch { /* Non-JSON replies have no graph output. */ }
   }
-  const k = job?.stage === "LOOP" ? unitOf(job.id) : -1, g = k >= 0 ? PAGE.graphs[k] : null, unitsDone = c ? c.committed_before : k;
+  const k = job?.stage === "LOOP" ? unitOf(job.id) : -1, g = k >= 0 ? PAGE.graphs[k] : null;
+  const unitsDone = f.final ? PAGE.graphs.length : c?.committed_before ?? k;
   /* Before commit, a new unit can still change its topic and its ids. */
   const committed = !c || callsOf[c.subject].at(-1) === f.i;
   const committedTopic = committed && g ? g.topic ?? "未归属" : null;
@@ -1510,7 +1531,9 @@ function drawBench(f, job) {
   const fresh = new Set(Object.keys(changes?.nodes ?? {})), freshEdges = new Set((changes?.edges ?? []).map(keyOf));
   const {elements, hidden, answered} = frameGraph({graphs, fresh, freshEdges, links: acceptedLinks(c, f.i, g)}, header, reply, c, job);
   const expanded = elements.filter(e => e.classes?.includes("expanded")).length;
-  const state = changes ? "本单元的改动已提交"
+  const state = f.final ? "完整图谱"
+    : movedToNextPart(job) ? "这个单元移到了下一块，不会写进这张图"
+    : changes ? "本单元的改动已提交"
     : roleOf(c) === "standing" ? "已显示本单元采纳的规则连接"
     : k >= 0 && !g ? "这个单元还没有落盘，显示它开始前的图谱"
     : k >= 0 && !committed ? "本单元的改动在提交的那一帧画出，现在显示它开始前的图谱"
@@ -1530,8 +1553,8 @@ function drawBench(f, job) {
     followCamera();
     return;
   }
-  /* Within a topic the camera moves on from where it was; a fresh fit would flash the overview first. */
-  const kept = topic === shownTopic && cy.elements().length ? {zoom: cy.zoom(), pan: cy.pan()} : null;
+  /* A fresh fit would flash the overview before the camera could move from its previous position. */
+  const kept = (f.final || topic === shownTopic) && cy.elements().length ? {zoom: cy.zoom(), pan: cy.pan()} : null;
   shownGraph = shape; shownTopic = topic;
   shownLooks = new Map(elements.map(x => [x.data.id, JSON.stringify([x.data, x.classes ?? ""])]));
   cy.elements().remove(); cy.add(elements);
@@ -1612,12 +1635,18 @@ function followCamera() {
   cy.elements().forEach(x => { if (x.hasClass("faded") === lit.has(x)) x.toggleClass("faded", !lit.has(x)); });
   /* The key leaves out the layout, so a node opened by hand does not send the camera round again, but names each
      node's box, since a header box joining the graph on commit moves to another place. */
-  const key = shownTopic + "|" + nodes.map(n => n.id() + "@" + n.data("parent")).sort().join(",");
+  const final = frames[current].final;
+  const key = final ? "final" : shownTopic + "|" + nodes.map(n => n.id() + "@" + n.data("parent")).sort().join(",");
   if (key === cameraKey) { drawMinimap(); return; }
   cameraKey = key; dwellFrame = current; cameraSince = Date.now(); tabAt = -1; currentStop = -1;
   if (!freeCamera) haltCamera();
-  /* Nothing in focus leaves the camera where it was: the whole graph fitted is too small to read. */
-  if (!nodes.length) { cameraStops = []; cameraDwell = 0; drawMinimap(); return; }
+  /* The overview is useful at the end, but too small to read between calls. */
+  if (!nodes.length) {
+    cameraStops = []; cameraDwell = 0;
+    if (final && !freeCamera && cy.elements().length)
+      cy.animate({fit: {eles: cy.elements(), padding: 24}}, {duration: motionMs(CAMERA_MS), easing: "ease-in-out-cubic"});
+    drawMinimap(); return;
+  }
   /* When the changes do not fit in one view, only the changed nodes get stops; the far ends of a changed edge would be
      stops with nothing to read. */
   const read = nodes.filter(".focus"), stops = shot(nodes.boundingBox()).zoom >= READ_ZOOM ? [nodes] : stopsOf(read.length ? read : nodes);
@@ -1979,7 +2008,8 @@ function markTokens() {
 drawTokens();
 
 drawStrip();
-const frameKey = f => !f ? "" : JSON.stringify(f.call ? [f.call.subject, f.call.ask, f.call.started, f.call.attempt] : [f.skip.id,f.unsent]);
+const frameKey = f => !f ? "" : f.final ? "final" : JSON.stringify(
+  f.call ? [f.call.subject, f.call.ask, f.call.started, f.call.attempt] : [subjectOf(f), f.unsent]);
 if (previous?.speed) { speed = previous.speed; $("speed").textContent = speed + "×"; }
 const selected = previous ? frames.findIndex(f => frameKey(f) === previous.key) : -1;
 const requested = Number(new URLSearchParams(location.hash.slice(1)).get("frame") ?? 1)-1;

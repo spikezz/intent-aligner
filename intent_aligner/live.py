@@ -21,6 +21,7 @@ from intent_aligner.replay import (
     render,
     write_atomic,
 )
+from intent_aligner.saved_run import CUT_FILE
 
 _POLL_SECONDS = 0.5
 
@@ -33,6 +34,7 @@ def inputs(run: Run) -> Iterator[Path]:
     yield run.digests
     yield run.segments
     yield run.extract / "assignments.jsonl"
+    yield run.extract / CUT_FILE
     yield run.extract / "tool_compressions.jsonl"
     yield run.extract / "run.log"
     yield run.digests.parent / CALLS_FILE

@@ -46,16 +46,19 @@ from intent_aligner.llm import (
     producer_identity,
     qwen_tokens,
 )
-from intent_aligner.parts import PART_FILE, Part, initial_standing, unit_start
+from intent_aligner.parts import PART_FILE, Part, initial_standing, next_part_dir, unit_start
 from intent_aligner.saved_run import (
+    CUT_FILE,
     Assignment,
     TextSegment,
     Unit,
     _Step,
+    block_stop,
     load_assignments,
     load_compressions,
     load_segments,
     paired,
+    require_complete,
     walk_so_far,
 )
 from intent_aligner.segment import Segment
@@ -1676,7 +1679,9 @@ class Page(BaseModel):
 
     `graphs` has one change per extract unit with a record; `files` names
     the file each stage writes its records to. `empty_relays` maps rounds without
-    a segment to their sender label and envelope.
+    a segment to their sender label and envelope. `finished` means every unit
+    up to this run's boundary has a record. After a cut, `next_part` names
+    the directory where the remaining units run again.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -1698,6 +1703,8 @@ class Page(BaseModel):
     empty_relays: dict[int, tuple[str, str]]
     standing: GraphView
     graphs: list[GraphChange]
+    finished: bool
+    next_part: str | None
     topics: dict[str, str]
     files: dict[str, str]
     attempts: dict[str, int]
@@ -1729,6 +1736,20 @@ def build_page(run: Run) -> Page:
     """Load the run, place its calls and judge them."""
     calls = logged_calls(run)
     conversation = Conversation.load(run)
+    stop = block_stop(run.extract, conversation.items)
+    try:
+        require_complete(
+            conversation.items,
+            conversation.start,
+            stop,
+            conversation.segments,
+            conversation.digests,
+            conversation.assignments,
+        )
+    except ValueError:
+        finished = False
+    else:
+        finished = True
     asks = {c.ask for c in calls}
     stores = conversation.empty_stores(run)
     standing = graph_view(stores, stores.standing.graph, "standing")
@@ -1784,6 +1805,10 @@ def build_page(run: Run) -> Page:
         },
         standing=standing,
         graphs=graph_changes(run, conversation),
+        finished=finished,
+        next_part=str(next_part_dir(run.extract.parent))
+        if (run.extract / CUT_FILE).exists()
+        else None,
         topics={a.topic: a.new_title for a in conversation.assignments if a.topic and a.new_title},
         files={
             "L1": str(run.digests),
