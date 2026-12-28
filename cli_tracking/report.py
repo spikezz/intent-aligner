@@ -11,6 +11,7 @@ import attrs
 from cli_tracking.ledger import Observation, version_key
 from cli_tracking.network import release_request
 from cli_tracking.probe import Probe
+from scripts.privacy_check import content_findings
 
 CHANGELOG = "https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md"
 
@@ -34,7 +35,14 @@ def changelog(previous: str | None, latest: str) -> str:
                 previous is not None
                 and version_key(previous) < version_key(release) <= version_key(latest)
             ):
-                selected.append(section.strip())
+                selected.append(
+                    "\n".join(
+                        "[line omitted by the privacy check]"
+                        if content_findings(line.encode())
+                        else line
+                        for line in section.strip().splitlines()
+                    )
+                )
     return "\n\n".join(selected) or "No matching changelog entry."
 
 
@@ -50,6 +58,8 @@ class Report:
     probe: Probe
     errors: tuple[str, ...]
     local: tuple[Path, ...]
+    sizes: dict[Path, int] = attrs.Factory(dict)
+    started_ns: int = 0
 
     def markdown(self) -> str:
         """Render samples only from the privacy-filtered observation."""
@@ -65,6 +75,10 @@ class Report:
             self.notes,
             "",
         ]
+        if self.observed.manual:
+            lines.extend(["## 需要人工处理", ""])
+            lines.extend(f"- {issue}" for issue in sorted(self.observed.manual))
+            lines.append("")
         lines.extend(["## Unclassified shapes and fields", ""])
         lines.extend(
             [

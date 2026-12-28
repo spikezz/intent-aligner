@@ -27,10 +27,10 @@ def resolve(obj: dict[str, Any], field: str) -> Iterator[tuple[tuple[str, ...], 
                 yield (child, *path), leaf
 
 
-def rows(path: Path) -> Iterator[Record | DamagedLine]:
+def rows(path: Path, size: int | None = None) -> Iterator[Record | DamagedLine]:
     """The CLI can prune a session between discovery and open."""
     with suppress(FileNotFoundError):
-        yield from read_jsonl(path)
+        yield from read_jsonl(path, byte_limit=size)
 
 
 def record_lines(path: Path) -> Iterator[tuple[int, list[Record]]]:
@@ -47,21 +47,39 @@ def encode_line(records: list[Record]) -> bytes:
 
 @contextmanager
 def visible(
-    paths: Iterable[Path], hidden: dict[Path, frozenset[int]]
-) -> Iterator[tuple[Path, ...]]:
-    """Withhold only the affected rows so other changes in the same file can proceed."""
+    paths: Iterable[Path],
+    hidden: dict[Path, frozenset[int]],
+    sizes: dict[Path, int],
+    started_ns: int,
+) -> Iterator[dict[Path, Path]]:
+    """Freeze active transcripts and retain the original names for private diagnostics."""
     with tempfile.TemporaryDirectory() as directory:
-        result = []
+        result = {}
         for index, path in enumerate(paths):
-            if not path.is_file() or path.is_symlink():
+            if path.is_symlink() or not path.is_file():
                 continue
-            if path not in hidden:
-                result.append(path)
-                continue
-            copy = Path(directory) / str(index) / path.name
-            copy.parent.mkdir()
-            with suppress(FileNotFoundError), path.open("rb") as source, copy.open("wb") as target:
-                for line, raw in enumerate(source):
-                    target.write(b"\n" if line in hidden[path] else raw)
-                result.append(copy)
-        yield tuple(result)
+            with suppress(FileNotFoundError):
+                stat = path.stat()
+                size = sizes[path]
+                if stat.st_size < size:
+                    continue
+                if (
+                    path not in hidden
+                    and stat.st_size == size
+                    and stat.st_mtime_ns < started_ns - 3600_000_000_000
+                ):
+                    result[path] = path
+                    continue
+                copy = Path(directory) / str(index) / path.name
+                copy.parent.mkdir()
+                withheld = hidden.get(path, frozenset())
+                with path.open("rb") as source, copy.open("wb") as target:
+                    remaining = size
+                    line = 0
+                    while remaining and (raw := source.readline(remaining)):
+                        target.write(b"\n" if line in withheld else raw)
+                        line += 1
+                        remaining -= len(raw)
+                if not remaining:
+                    result[copy] = path
+        yield result

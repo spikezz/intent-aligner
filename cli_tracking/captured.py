@@ -6,9 +6,9 @@ import argparse
 import tempfile
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from itertools import groupby
-from multiprocessing import get_context
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -16,13 +16,13 @@ from uuid import uuid4
 import attrs
 from pydantic import BaseModel, ConfigDict
 
+from cli_tracking.client import Client, Cut
 from cli_tracking.transcripts import encode_line, record_lines, resolve, rows
 from intent_aligner.claude_schema import SCHEMA, objects
 from intent_aligner.jsonl import Record
-from intent_aligner.units import Item, Segmentable, claude_units
 
 type LeafPath = tuple[str | int, ...]
-type Outcome = Literal["proven", "not proven", "no occurrence"]
+type Outcome = Literal["proven", "not proven", "not testable", "no occurrence"]
 _ATTEMPTS = 4
 
 
@@ -46,12 +46,14 @@ def _leaves(value: Any) -> Iterator[tuple[LeafPath, str | float | int]]:
         yield (), value
 
 
-def _change(value: Any, path: LeafPath, marker: str) -> Any:
+def _change(value: Any, path: LeafPath, marker: str, choice: str | None = None) -> Any:
     if path:
         copy = value.copy()
         key = path[0]
-        copy[key] = _change(value[key], path[1:], marker)
+        copy[key] = _change(value[key], path[1:], marker, choice)
         return copy
+    if choice is not None:
+        return choice
     if isinstance(value, str):
         return value + " " + marker
     if isinstance(value, bool):
@@ -59,20 +61,10 @@ def _change(value: Any, path: LeafPath, marker: str) -> Any:
     return value + 1
 
 
-def _text(items: tuple[Item, ...]) -> Iterator[str]:
-    for item in items:
-        if isinstance(item, Segmentable):
-            yield item.body
-            yield from item.images
-        else:
-            yield item.text
-
-
-def _cut(path: Path) -> tuple[Item, ...] | None:
-    try:
-        return tuple(claude_units(path))
-    except Exception:
-        return None
+def _free_text(value: object) -> bool:
+    return isinstance(value, str) and any(
+        c.isspace() or (c.isalpha() and not c.isascii()) for c in value
+    )
 
 
 @attrs.frozen
@@ -84,6 +76,7 @@ class _Occurrence:
     key: str
     leaf: LeafPath
     rank: int
+    choices: tuple[str, ...] | None
 
 
 @attrs.define
@@ -110,6 +103,7 @@ class _Evidence:
     captured: set[str]
     repeats: set[str]
     bookkeeping: set[str]
+    client: Client
     seen: set[str] = attrs.Factory(set)
     free: set[str] = attrs.Factory(set)
     repeated: dict[str, Outcome] = attrs.Factory(dict)
@@ -137,17 +131,22 @@ class _Evidence:
             shape, key = name.split(".", 1)
             wanted[shape].add(key)
         samples: dict[str, dict[LeafPath, _Samples]] = defaultdict(dict)
+        if not wanted and not shapes:
+            return samples
         for path in paths:
             counts: dict[tuple[str, LeafPath, bool], int] = defaultdict(int)
             texts: tuple[str, ...] | None = None
             for name, row, index, concrete, raw in self._values(path, shapes, wanted):
                 for leaf, value in _leaves(raw):
-                    text = isinstance(value, str) and any(c.isspace() for c in value)
+                    text = _free_text(value)
                     if name in self.captured:
                         # Only the path below the matched field distinguishes wildcard children.
                         route = tuple(0 if isinstance(k, int) else k for k in leaf)
                         slot = (name, route, text)
                         if counts[slot] < _ATTEMPTS:
+                            shape, key = name.split(".", 1)
+                            field = SCHEMA.root[shape].fields.get(".".join([key, *map(str, leaf)]))
+                            rule = field.values if field else None
                             hit = _Occurrence(
                                 path,
                                 row.line,
@@ -156,6 +155,9 @@ class _Evidence:
                                 concrete[0],
                                 concrete[1:] + leaf,
                                 counts[slot],
+                                tuple(v for v in rule if v != value)
+                                if isinstance(rule, list)
+                                else None,
                             )
                             samples[name].setdefault(route, _Samples()).offer(hit, text)
                             counts[slot] += 1
@@ -164,10 +166,12 @@ class _Evidence:
                             self.free.add(name)
                             break
                         if texts is None:
-                            items = _cut(path)
-                            if items is None and not path.exists():
+                            result = self.client.cut(path)
+                            if result.failure:
+                                if path.exists() and self.repeated.get(name) != "not proven":
+                                    self.repeated[name] = "not testable"
                                 continue
-                            texts = tuple(" ".join(t.split()) for t in _text(items or ()))
+                            texts = tuple(" ".join(t.split()) for t in result.texts)
                         words = " ".join(value.split())
                         if words:
                             self.repeated.setdefault(name, "proven")
@@ -176,16 +180,19 @@ class _Evidence:
         return samples
 
 
-def _session(path: Path, hits: list[_Occurrence], scratch: Path, require_marker: bool) -> bool:
+def _session(
+    client: Client, path: Path, hits: list[_Occurrence], scratch: Path, require_marker: bool
+) -> Outcome:
     # Freeze the file across comparisons. Both cuts need the same basename for generated IDs.
     copy = scratch / path.name
     with path.open("rb") as source:
         lines = list(source)
     with copy.open("wb") as stream:
         stream.writelines(lines)
-    baseline = _cut(copy)
-    if baseline is None:
-        return False
+    baseline = client.cut(copy)
+    if baseline.failure:
+        return "not testable"
+    outcome: Outcome = "not testable"
 
     wanted = {h.line for h in hits}
     records = {}
@@ -195,13 +202,13 @@ def _session(path: Path, hits: list[_Occurrence], scratch: Path, require_marker:
             if len(records) == len(wanted):
                 break
 
-    def cut(row: Record) -> tuple[Item, ...] | None:
+    def cut(row: Record) -> Cut:
         original = lines[row.line]
         lines[row.line] = encode_line(records[row.line])
         with copy.open("wb") as stream:
             stream.writelines(lines)
         lines[row.line] = original
-        return _cut(copy)
+        return client.cut(copy)
 
     for hit in hits:
         group = records.get(hit.line, [])
@@ -211,9 +218,6 @@ def _session(path: Path, hits: list[_Occurrence], scratch: Path, require_marker:
         _, obj = list(objects(row.data))[hit.position]
         original = obj[hit.key]
         marker = f"[capture-{uuid4().hex}]"
-        changed = _change(original, hit.leaf, marker)
-        if changed == original:
-            continue
         for raw in (False, True):
             if raw:
                 if "rendered" not in row.data or (obj is row.data and hit.key == "rendered"):
@@ -221,47 +225,53 @@ def _session(path: Path, hits: list[_Occurrence], scratch: Path, require_marker:
                 rendered = row.data.pop("rendered")
             # Reserializing a salvaged record drops the torn prefix. Match that on both sides.
             before = cut(row) if raw or row.salvaged or len(group) > 1 else baseline
-            obj[hit.key] = changed
-            after = cut(row)
-            obj[hit.key] = original
+            if not before.failure:
+                for choice in hit.choices if hit.choices is not None else (None,):
+                    changed = _change(original, hit.leaf, marker, choice)
+                    if changed == original:
+                        continue
+                    obj[hit.key] = changed
+                    after = cut(row)
+                    obj[hit.key] = original
+                    if after.failure:
+                        continue
+                    outcome = "not proven"
+                    if before.digest != after.digest and (
+                        not require_marker
+                        or any((choice or marker) in text for text in after.texts)
+                    ):
+                        return "proven"
             if raw:
                 row.data["rendered"] = rendered
-            if (
-                before is not None
-                and after != before
-                and (
-                    not require_marker
-                    or (after is not None and any(marker in text for text in _text(after)))
-                )
-            ):
-                return True
-    return False
+    return outcome
 
 
-def _proves(groups: list[_Samples]) -> Outcome:
+def _proves(client: Client, groups: list[_Samples]) -> Outcome:
     text = any(group.text for group in groups)
-    missing = False
+    outcomes: set[Outcome] = set()
     for group in groups:
         if text and not group.text:
             continue
+        attempts: set[Outcome] = set()
         for path, hits in groupby(group.hits, key=lambda hit: hit.path):
             try:
                 with tempfile.TemporaryDirectory() as directory:
-                    if _session(path, list(hits), Path(directory), text):
-                        if not text:
-                            return "proven"
-                        break
+                    result = _session(client, path, list(hits), Path(directory), text)
             except FileNotFoundError:
                 if path.exists():
                     raise
-        else:
-            if text:
-                if any(h.path.exists() for h in group.hits):
-                    return "not proven"
-                missing = True
-    if missing or not any(h.path.exists() for group in groups for h in group.hits):
-        return "no occurrence"
-    return "proven" if text else "not proven"
+                continue
+            if result == "proven":
+                if not text:
+                    return result
+                attempts = {result}
+                break
+            attempts.add(result)
+        outcomes.update(attempts or {"no occurrence"})
+    for status in ("not proven", "not testable", "no occurrence"):
+        if status in outcomes:
+            return status
+    return "proven"
 
 
 def check(
@@ -271,27 +281,28 @@ def check(
     bookkeeping: set[str],
     repeats: frozenset[str] = frozenset(),
     shapes: frozenset[str] = frozenset(),
+    *,
+    client: Client | None = None,
 ) -> Findings:
     """Require every free-text path, including paths found only in later sessions."""
-    evidence = _Evidence(captured, set(repeats), bookkeeping)
-    samples = evidence.sample(probes, set(shapes))
-    for name, routes in evidence.sample(local, set(shapes)).items():
-        for route, bucket in routes.items():
-            first = samples[name].get(route)
-            if first is None or (bucket.text and not first.text):
-                samples[name][route] = bucket
-            elif first.text == bucket.text:
-                first.hits.extend(bucket.hits)
-    outcomes: dict[str, Outcome] = dict.fromkeys(captured, "no occurrence")
-    names = list(samples)
-    groups = [list(samples[name].values()) for name in names]
-    if len(names) <= 2:
-        outcomes.update(zip(names, map(_proves, groups), strict=True))
-    else:
-        with ProcessPoolExecutor(
-            max_workers=min(8, len(groups)), mp_context=get_context("spawn")
-        ) as pool:
-            outcomes.update(zip(names, pool.map(_proves, groups), strict=True))
+    with (
+        nullcontext(client) if client else Client() as cutters,
+        ThreadPoolExecutor(max_workers=cutters.size) as pool,
+    ):
+        evidence = _Evidence(captured, set(repeats), bookkeeping, cutters)
+        samples = evidence.sample(probes, set(shapes))
+        for name, routes in evidence.sample(local, set(shapes)).items():
+            for route, bucket in routes.items():
+                first = samples[name].get(route)
+                if first is None or (bucket.text and not first.text):
+                    samples[name][route] = bucket
+                elif first.text == bucket.text:
+                    first.hits.extend(bucket.hits)
+        outcomes: dict[str, Outcome] = {
+            name: "not testable" if name in evidence.seen else "no occurrence" for name in captured
+        }
+        results = pool.map(lambda routes: _proves(cutters, list(routes.values())), samples.values())
+        outcomes.update(zip(samples, results, strict=True))
     return Findings(
         captured=outcomes,
         repeats={n: evidence.repeated.get(n, "no occurrence") for n in repeats},

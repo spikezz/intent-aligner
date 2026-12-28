@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
 
 from cli_tracking import candidate, captured
-from cli_tracking.cuts import cut_errors, diagnostic
+from cli_tracking.client import Client, Cut, Failure
+from cli_tracking.cuts import cut_errors, diagnostic, verified_location
 from intent_aligner.claude_schema import SCHEMA
 from intent_aligner.units import claude_units
 from tests.test_claude_capture import _call, _result
@@ -62,7 +63,7 @@ def test_ignored_fields_and_missing_occurrences_are_distinct(tmp_path: Path) -> 
     result = captured.check((), [path], fields, bookkeeping)
     assert result.captured == {
         "message:user.content": "proven",
-        "message:user.role": "proven",
+        "message:user.role": "not testable",
         "record:user.cwd": "not proven",
         "record:user.origin": "no occurrence",
     }
@@ -78,16 +79,17 @@ def test_original_must_cut_even_without_rendered(tmp_path: Path) -> None:
     bad = _write(tmp_path, row, name="rendered.jsonl")
     broken = _write(tmp_path, _claude_user("u", "<unknown>"), name="broken.jsonl")
     fields = {"record:attachment.cwd", "message:user.content"}
-    assert captured.check([bad], [broken], fields, set()).captured == dict.fromkeys(
-        fields, "not proven"
-    )
+    assert captured.check([bad], [broken], fields, set()).captured == {
+        "record:attachment.cwd": "not proven",
+        "message:user.content": "not testable",
+    }
 
 
-def test_change_alone_may_raise(tmp_path: Path) -> None:
+def test_successful_unchanged_enum_substitution_is_not_proof(tmp_path: Path) -> None:
     row = {"type": "queue-operation", "operation": "dequeue"}
     path = _write(tmp_path, row)
     field = "record:queue-operation.operation"
-    assert captured.check([path], [], {field}, set()).captured == {field: "proven"}
+    assert captured.check([path], [], {field}, set()).captured == {field: "not proven"}
 
 
 def test_retry_hidden_then_visible_content_and_each_block(tmp_path: Path) -> None:
@@ -150,28 +152,29 @@ def test_cut_exceptions_expose_only_location(tmp_path: Path, row: dict[str, Any]
     with pytest.raises(ValueError) as error:
         list(claude_units(path))
     assert failure.private == f"{path} ValueError: {error.value}"
-    assert re.fullmatch(r"ValueError in intent_aligner\.\w+\.\w+:\d+", failure.public)
+    assert re.fullmatch(r"ValueError in intent_aligner\.\w+:\d+", failure.public)
     (filtered,) = cut_errors((path,))
     assert filtered.public == failure.public and filtered.private is None
-    with pytest.raises(ValidationError):
-        candidate.Result(
-            errors=(failure.public + " arbitrary exception text",), strict=True, findings=None
-        )
+    root = Path(__file__).parents[1]
+    assert (
+        verified_location(root, failure.public + " arbitrary exception text")
+        == "cut failed at an unknown location"
+    )
 
 
 def test_validation_and_external_value_errors_expose_location_only(tmp_path: Path) -> None:
     path = _write(tmp_path, _claude_user("u", "hi", sessionId=123))
     (error,) = cut_errors((path,), keep_private=True)
-    assert error.public.startswith("ValidationError in ")
+    assert error.public.startswith("Error in intent_aligner.")
     assert (
         error.private and "input_value=123" in error.private and "input_value" not in error.public
     )
-    try:
-        raise ValueError("confidential")
-    except ValueError as exc:
-        public = diagnostic(exc)
-    assert "confidential" not in public and "test_validation_and_external" in public
-    assert public.rsplit(":", 1)[-1].isdigit()
+    raw = Failure(kind="Secret", module="intent_aligner.claude_cut", line=1, message="confidential")
+    assert diagnostic(raw) == "Error in intent_aligner.claude_cut:1"
+    assert (
+        diagnostic(raw.model_copy(update={"module": "external"}))
+        == "cut failed at an unknown location"
+    )
 
 
 def test_all_distinct_free_text_paths_need_markers(tmp_path: Path) -> None:
@@ -196,23 +199,20 @@ def test_free_text_cannot_be_proven_by_a_changed_id_or_exception(
     record = _claude_user("u", "visible text", cwd="private words")
     path = _write(tmp_path, record)
     name = "record:user.cwd"
-    real = claude_units
+    real = Client.cut
+    changed = Cut(failure=None, texts=(), digest="different")
 
-    def changed_only(path: Path) -> Any:
+    def change_only(client: Client, path: Path) -> Cut:
         if "capture-" in path.read_text():
-            return iter(())
-        return real(path)
+            return changed
+        return real(client, path)
 
-    monkeypatch.setattr(captured, "claude_units", changed_only)
+    monkeypatch.setattr(Client, "cut", change_only)
     assert captured.check([path], [], {name}, set()).captured[name] == "not proven"
-
-    def rejects(path: Path) -> Any:
-        if "capture-" in path.read_text():
-            raise ValueError
-        return real(path)
-
-    monkeypatch.setattr(captured, "claude_units", rejects)
-    assert captured.check([path], [], {name}, set()).captured[name] == "not proven"
+    changed = Cut(
+        failure=Failure(kind="ValueError", module="", line=0, message=""), texts=(), digest=""
+    )
+    assert captured.check([path], [], {name}, set()).captured[name] == "not testable"
 
 
 def test_repeats_requires_every_text_in_the_same_session(tmp_path: Path) -> None:
@@ -259,12 +259,23 @@ def test_nested_proof_and_controls_preserve_adjacent_records(
     name = "record:user.origin.kind"
     assert captured.check([path], [], {name}, set()).captured[name] == "proven"
 
-    def cut(copy: Path) -> Any:
-        assert "first" in copy.read_text() and "second" in copy.read_text()
-        return claude_units(copy)
+    real = Client.cut
+    retried = []
 
-    monkeypatch.setattr(candidate, "claude_units", cut)
-    assert candidate._unknown(path)
+    def cut(client: Client, copy: Path) -> Cut:
+        if "first" not in copy.read_text() or "second" not in copy.read_text():
+            return Cut(
+                failure=Failure(kind="ValueError", module="", line=0, message="missing context"),
+                texts=(),
+                digest="",
+            )
+        retried.append(copy)
+        return real(client, copy)
+
+    monkeypatch.setattr(Client, "cut", cut)
+    with Client() as client:
+        assert candidate._unknown(client, (path,)) is None
+    assert retried
     assert path.read_text() == original
 
 
@@ -278,7 +289,8 @@ def test_wildcard_resolves_annotation_notes_and_collapses_keys(tmp_path: Path) -
     original = path.read_bytes()
     notes = "record:user.toolUseResult.annotations.*.notes"
     previews = "record:user.toolUseResult.annotations.*.preview"
-    samples = captured._Evidence({notes}, set(), set()).sample([path], set())
+    with Client() as client:
+        samples = captured._Evidence({notes}, set(), set(), client).sample([path], set())
     assert len(samples[notes]) == 1
     assert captured.check([path], [], {notes, previews}, set()).captured == {
         notes: "proven",
@@ -289,3 +301,85 @@ def test_wildcard_resolves_annotation_notes_and_collapses_keys(tmp_path: Path) -
     )
     assert captured.check([path], [], set(), {previews}).free_text == (previews,)
     assert path.read_bytes() == original
+
+
+def test_judge_imports_no_candidate_modules() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """import sys
+import cli_tracking.candidate
+assert "intent_aligner.units" not in sys.modules
+assert {name for name in sys.modules if name.startswith("intent_aligner.claude_")} == {"intent_aligner.claude_schema"}
+""",
+        ],
+        check=True,
+    )
+
+
+def test_protocol_survives_prints_death_and_invalid_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package = tmp_path / "intent_aligner"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "units.py").write_text("""
+import os
+print("noise at import", flush=True)
+class Segmentable:
+    body = "hello"
+    images = ("image",)
+    def __repr__(self):
+        return "stable"
+def claude_units(path):
+    os.write(1,b"noise on fd 1")
+    if path.name == "exit":
+        os._exit(5)
+    if path.name == "fail":
+        int("not a number")
+    return [Segmentable()]
+""")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    bad = tmp_path / "bad"
+    bad.write_text("#!/bin/sh\nread -r line\necho 'not JSON'\n")
+    bad.chmod(0o700)
+    with Client(1) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "executable", str(bad))
+            failure = client.cut(Path("bad")).failure
+            assert failure and failure.kind == "Exit"
+        first = client.cut(Path("normal"))
+        assert first.texts == ("hello", "image") and len(first.digest) == 64
+        failure = client.cut(Path("exit")).failure
+        assert failure and failure.kind == "Exit"
+        assert client.cut(Path("restarted")) == first
+        failure = client.cut(Path("fail")).failure
+        assert failure and failure.kind == "ValueError" and failure.module == "intent_aligner.units"
+
+
+def test_chinese_text_needs_a_marker_and_flags_bookkeeping(tmp_path: Path) -> None:
+    path = _write(tmp_path, _claude_user("u", "合成内容", cwd="测试目录"))
+    result = captured.check(
+        [path], [], {"message:user.content", "record:user.cwd"}, {"record:user.message"}
+    )
+    assert result.captured == {"message:user.content": "proven", "record:user.cwd": "not proven"}
+    assert result.free_text == ("record:user.message",)
+
+
+def test_enum_proof_tries_only_different_legal_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write(tmp_path, _claude_user("u", "hello", origin={"kind": "human"}))
+    seen = []
+    real = Client.cut
+
+    def inspect(client: Client, copy: Path) -> Cut:
+        seen.append(json.loads(copy.read_text())["origin"]["kind"])
+        return real(client, copy)
+
+    monkeypatch.setattr(Client, "cut", inspect)
+    name = "record:user.origin.kind"
+    assert captured.check([path], [], {name}, set()).captured[name] == "proven"
+    assert seen[0] == "human" and seen[1:] and "human" not in seen[1:]
+    assert set(seen) <= set(SCHEMA.root["record:user"].fields["origin.kind"].values or ())

@@ -37,24 +37,34 @@ its rule, determine what it means before extending the enumeration, capturing it
 free text for bookkeeping the model never sees. Keep known values in YAML values. Only branch
 on them in code when the cutter needs different behavior. Do not duplicate the list in code.
 Use the earliest numeric version from the report and ledger for since, never null. For a file
-without a version use the release under test.
+without a version use the release under test. Declare nested keys by their full dotted
+path. Use * for interchangeable mapping entries. Leave the structural problems under
+需要人工处理 to the owner. Local values are withheld except for filtered types, subtypes
+and enumerations.
 
 In the cutter, intent_aligner/claude_cut.py turns records into items, intent_aligner/claude_speech.py
 determines who wrote a user message, intent_aligner/claude_relay.py handles relayed messages,
 intent_aligner/claude_queue.py handles queued messages and intent_aligner/claude_timeline.py
-determines order and repeats. Every captured field must affect the cut items. Every free-text
-path must preserve the marker itself. A repeats field must repeat text already present in items
-of the same session. Fix every reported cut error. Add one minimal synthetic record per new
-value to tests/test_claude_capture.py and assert the resulting items.
+determines order and repeats. A captured field must affect items in two successful cuts.
+Free text contains whitespace or a non-ASCII letter. Every free-text path must preserve
+the marker itself. The checker substitutes other allowed values for enumerations. Failed
+mutations and singleton enumerations cannot prove capture. A repeats field must repeat
+text already present in items of the same session. Fix every reported cut error using
+its source location. Preserve rejection of unknown types, fields, nested keys and values
+outside enumerations for every shape. Add one minimal synthetic record per new value
+to tests/test_claude_capture.py and assert the resulting items.
 
 Only these paths may change: {", ".join(ALLOWED_PATHS)}.
 Directory entries include all descendants. The wildcard matches a single file name.
-Do not edit {", ".join(PROTECTED)}. Keep existing test functions, classifications, owners and
-since. Handling can only change to captured. Change values on an existing field only if
-the report names it as unresolved. Enumerations may only gain entries. Replace boolean,
-integer or empty with an enumeration or remove the rule only with handling captured.
-Bookkeeping without a rule may declare values: text or become captured. Give a reason for
-each rule change in the classification table.
+Do not edit {", ".join(PROTECTED)}. Keep existing test functions. Changes to tests and
+module-level code are reviewed. Do not increase uses of skip, skipif, xfail, importorskip,
+pytestmark or __test__ in any test file. Preserve existing classifications, owners and
+since. Handling can only change to captured. Bookkeeping with values: text may become
+captured by dropping the rule even without a reported violation. All other changes to
+existing rules require the report to name the field as unresolved. Enumerations may only gain entries.
+Replace boolean, integer or empty with an enumeration or remove the rule only with
+handling captured. Bookkeeping without a rule may declare values: text or become captured.
+Give a reason for each rule change in the classification table.
 Use English code, docstrings and comments, absolute imports and strict mypy.
 
 There are three roles: user, AI, system. Relays never change authorship. User words relayed by the harness (/goal,
@@ -168,7 +178,7 @@ class Workspace:
                 input=request.model_dump_json().encode(),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                timeout=900,
+                timeout=7200,
                 check=True,
             )
             return Result.model_validate_json(proc.stdout)

@@ -20,11 +20,13 @@ import pytest
 from pydantic import ValidationError
 
 from cli_tracking import candidate, failure_notice, guards, nightly, probe, report, review
-from cli_tracking.agent import ALLOWED_PATHS, RULES, SCHEMA_PATH, Rejected, Workspace
+from cli_tracking.agent import ALLOWED_PATHS, RULES, SCHEMA_PATH, Answer, Rejected, Workspace
 from cli_tracking.config import Config, Step
+from cli_tracking.cuts import cut_errors
 from cli_tracking.install import install_units, prune
 from cli_tracking.ledger import Ledger, Observation
 from cli_tracking.notice import Progress
+from cli_tracking.transcripts import visible
 from intent_aligner.claude_schema import unclassified
 
 ROOT = Path(__file__).parents[1]
@@ -312,7 +314,7 @@ class Rig:
         return data
 
     def state(self) -> Path:
-        """Locate the successful scan cursor."""
+        """Locate the per-file scan progress."""
         return self.config.data_dir / "state.json"
 
     def report(self) -> str:
@@ -337,20 +339,9 @@ def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Rig:
     seed.mkdir()
     _git(seed, "init", "-q", "-b", "main")
     for name in (
-        "intent_aligner/__init__.py",
-        "intent_aligner/units.py",
-        "intent_aligner/claude_schema.py",
-        "intent_aligner/claude_cut.py",
-        "intent_aligner/claude_timeline.py",
-        "intent_aligner/claude_relay.py",
-        "intent_aligner/claude_speech.py",
-        "intent_aligner/claude_queue.py",
-        "intent_aligner/merge.py",
-        "intent_aligner/parts.py",
-        "intent_aligner/jsonl.py",
+        *(str(p.relative_to(ROOT)) for p in (ROOT / "intent_aligner").glob("*.py")),
         "tests/test_claude_capture.py",
         "tests/test_units.py",
-        "intent_aligner/seeds.py",
         SCHEMA_PATH,
         "scripts/privacy_check.py",
         "scripts/llm-chat.sh",
@@ -517,7 +508,7 @@ def test_local_and_remote_repairs_resume_the_original_thread(
     assert "resume" in second[0] and second[0][-2:] == ["thread-one", "-"]
     assert feedback in second[1]
     if mode == "cut":
-        assert "ValueError in intent_aligner.claude_timeline.scan:" in rig.report()
+        assert "ValueError in intent_aligner.claude_timeline:" in rig.report()
         assert "intent_aligner/claude_speech.py" in _git(
             Path(rig.config.repo_url), "diff", "--name-only", "main", rig.pr()["headRefName"]
         )
@@ -529,18 +520,18 @@ def test_local_and_remote_repairs_resume_the_original_thread(
 @pytest.mark.parametrize("mode", ["both", "absent"])
 def test_failed_ci_uses_shared_limit_and_leaves_existing_draft(rig: Rig, mode: str) -> None:
     assert rig.run(mode) == 3
-    assert len(rig.calls()) == 2
     notice = rig.notices[0]
-    assert "已用完修复次数" in notice and URL in notice
-    assert "草稿" in notice and "明晚会自动重试" in notice
+    assert URL in notice and "草稿" in notice and "明晚会自动重试" in notice
     assert "remote lint failure" not in notice
     assert rig.pr()["isDraft"] is True
     assert not rig.state().exists()
     if mode == "absent":
-        assert "三分钟" in notice
-        assert "No CI check" in rig.calls()[1][1]
+        assert "三分钟" in notice and "已用完修复次数" not in notice
+        assert rig.run("new") == 0 and not rig.pr()["isDraft"]
+        assert len(rig.calls()) == 1
     else:
-        assert "运行 GitHub CI" in notice
+        assert len(rig.calls()) == 2
+        assert "已用完修复次数" in notice and "运行 GitHub CI" in notice
         assert len((rig.root / "checks").read_text().splitlines()) == 1
 
 
@@ -637,7 +628,8 @@ def test_incomplete_step_is_reported(rig: Rig, monkeypatch: pytest.MonkeyPatch) 
 def test_unfinished_interactive_probe_cannot_pass_on_print_turn(rig: Rig) -> None:
     assert rig.run("probe") == 3
     assert "确认探测会话" in rig.notices[0] and "No finished interactive" in rig.report()
-    assert not rig.state().exists() and not (rig.root / "pr").exists()
+    assert not nightly.State.model_validate_json(rig.state().read_text()).processed
+    assert not (rig.root / "pr").exists()
 
 
 def test_crash_and_lock_notices(rig: Rig) -> None:
@@ -716,8 +708,8 @@ def test_closed_shape_and_field_names() -> None:
 def test_ledger_adds_versions_and_counts_unreadable_lines(tmp_path: Path) -> None:
     session = tmp_path / "test.jsonl"
     session.write_bytes(
-        b'{"type":"before"}\n{"broken":{"type":"user","version":"2.1.9","x":12}\n'
-        b'{"type":"after"}\n\xff\n{"type":"user","version":"2.1.10","y":true}\n'
+        b'{"type":"before"}\n{"broken":{"type":"user","message":{},"version":"2.1.9","x":12}\n'
+        b'{"type":"after"}\n\xff\n{"type":"user","message":{},"version":"2.1.10","y":true}\n'
     )
     observed = Observation()
     observed.scan([session])
@@ -728,11 +720,11 @@ def test_ledger_adds_versions_and_counts_unreadable_lines(tmp_path: Path) -> Non
     )
     assert ledger.scans[0].unreadable == 2
     assert "Not observed `record:before`" in ledger.markdown()
-    session.write_text('{"type":"user","version":"2.1.10","z":"camelCase"}')
+    session.write_text('{"type":"user","message":{},"version":"2.1.10","z":"camelCase"}')
     more = Observation()
     more.scan([session])
     updated = Ledger.load(tmp_path).update(tmp_path, more, LATEST)
-    assert updated.versions["2.1.10"]["record:user"] == ["type", "version", "y", "z"]
+    assert updated.versions["2.1.10"]["record:user"] == ["message", "type", "version", "y", "z"]
     assert "camelCase" not in str(more.samples)
     assert updated.versions["2.1.9"] == ledger.versions["2.1.9"]
 
@@ -746,7 +738,7 @@ def test_non_public_discriminator_is_never_sent(rig: Rig) -> None:
     )
     rig.state().write_text('{"processed":["2.1.10"]}')
     assert rig.run("new") == 0
-    assert json.loads(rig.state().read_text())["scanned_ns"] == 0
+    assert json.loads(rig.state().read_text())["files"] == {}
     (log,) = (rig.config.data_dir / "reports").glob("*.local.log")
     assert "private phrase" in log.read_text() and log.stat().st_mode & 0o777 == 0o600
     assert log.name in rig.notices[0]
@@ -800,19 +792,21 @@ def test_install_toml_and_send_only_notice(rig: Rig, monkeypatch: pytest.MonkeyP
         Config.model_validate(values)
 
 
-def test_only_latest_is_probed_after_failure_and_scan_cursor_survives(rig: Rig) -> None:
-    rig.state().write_text('{"processed":["2.1.8"], "scanned_ns":1}')
+def test_failed_probe_finishes_local_review_and_preserves_progress(rig: Rig) -> None:
+    rig.state().write_text('{"processed":["2.1.8"]}')
     private = rig.root / ".claude/projects/user"
     private.mkdir(parents=True)
     (private / "mine.jsonl").write_text(
         '{"type":"user","version":"2.1.9","message":{"content":"hi","tone":"private message"}}'
     )
     assert rig.run("probe") == 3
-    assert json.loads(rig.state().read_text()) == {"processed": ["2.1.8"], "scanned_ns": 1}
+    state = nightly.State.model_validate_json(rig.state().read_text())
+    assert state.processed == ("2.1.8",) and set(state.files) == {"user/mine.jsonl"}
+    assert URL in rig.notices[0] and "交互式探测未完成一轮对话" in rig.notices[0]
     (rig.root / "newer").write_text("2.1.11")
     assert rig.run("new") == 0
     state = nightly.State.model_validate_json(rig.state().read_text())
-    assert state.processed == ("2.1.8", "2.1.11") and state.scanned_ns > 1
+    assert state.processed == ("2.1.8", "2.1.11") and "user/mine.jsonl" in state.files
     assert (rig.root / "commands").read_text().count('"install"') == 2
     assert "Latest note" in rig.report() and "Future." in rig.report()
     assert "| 2.1.9 | `message:user.tone` | str |" in rig.calls()[0][1]
@@ -926,7 +920,7 @@ def test_local_cut_alone_starts_and_repairs_a_review(rig: Rig) -> None:
     assert "0 个新类型或字段、1 个切分错误" in rig.notices[0]
     assert '"install"' not in (rig.root / "commands").read_text()
     first, second = rig.calls()
-    assert "ValueError in intent_aligner.claude_timeline.scan:" in first[1]
+    assert "ValueError in intent_aligner.claude_timeline:" in first[1]
     assert (
         "ValueError in intent_aligner.claude_timeline.scan:"
         in second[1].split("Fix this failure.")[-1]
@@ -950,7 +944,7 @@ def test_local_cut_alone_starts_and_repairs_a_review(rig: Rig) -> None:
     [
         ("unproven", "Capture not proven for message:user.tone"),
         ("wrong-tests", "tests/test_claude_capture.py"),
-        ("leak", "Sandbox transcript verification failed"),
+        ("leak", "RuntimeError in intent_aligner.claude_cut:"),
     ],
 )
 def test_candidate_must_pass_capture_checks_without_exposing_output(
@@ -1168,6 +1162,8 @@ def test_large_recheck_uses_one_readonly_mount_and_stdin(
     request = candidate.Request(
         probes=(),
         local=paths,
+        sizes=dict.fromkeys(paths, 10),
+        started_ns=time.time_ns(),
         hidden={},
         captured=frozenset(),
         repeats=frozenset(),
@@ -1179,13 +1175,14 @@ def test_large_recheck_uses_one_readonly_mount_and_stdin(
         assert len(args) < 9000 and "--unshare-net" in args and "--bind" not in args
         index = args.index("/sessions")
         assert args[index - 2 : index] == ["--ro-bind", str(projects)]
+        assert kwargs["timeout"] == 7200
         assert kwargs["stderr"] == subprocess.DEVNULL and kwargs["env"]["TMPDIR"] == "/tmp"
         assert candidate.Request.model_validate_json(kwargs["input"]) == request
-        return subprocess.CompletedProcess(args, 0, b'{"errors":[],"strict":true,"findings":null}')
+        return subprocess.CompletedProcess(args, 0, b'{"errors":[],"findings":null}')
 
     monkeypatch.setattr(subprocess, "run", run)
     work = Workspace(rig.config, rig.root / "source", rig.root / "scratch")
-    assert work.recheck(request).strict
+    assert not work.recheck(request).control
     with pytest.raises(ValidationError):
         candidate.Request.model_validate(request.model_dump() | {"local": ("../private.jsonl",)})
 
@@ -1212,3 +1209,216 @@ def test_new_origin_needs_work_until_the_candidate_actually_cuts_it(rig: Rig) ->
     assert section.count('"human"') == 2 and section.count('"visitor"') == 1
     assert "record:user.origin.kind" in section and "record:user.origin.kind" in table
     assert "private sentence" not in body + rig.report() + first[1] + repair[1]
+
+
+def test_clean_ignored_bytecode_before_both_checks_and_coverage(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = rig.root / "source"
+    head = _git(tree, "rev-parse", "HEAD")
+    cache = tree / "intent_aligner/__pycache__/claude_schema.pyc"
+    staged = tree / "tests/test_new.py"
+    staged.write_text("def test_new(): pass\n")
+    for _ in range(2):
+        cache.parent.mkdir()
+        cache.write_bytes(b"stale")
+        review._paths(tree, head)
+        assert not cache.exists() and staged.exists()
+    cache.parent.mkdir()
+    cache.write_bytes(b"stale")
+    work = Workspace(rig.config, tree, rig.root / "scratch")
+    item = report.Report(LATEST, None, "", Observation(), (), probe.Probe((), (), ()), (), ())
+
+    def check(*args: object) -> None:
+        assert not cache.exists()
+
+    monkeypatch.setattr(review, "_recut", check)
+    assert review._covered(work, item)
+
+
+def test_failed_resend_does_not_block_independent_notifications(rig: Rig) -> None:
+    rig.state().write_text('{"processed":["2.1.10"]}')
+    first = rig.config.data_dir / "pending-1.txt"
+    first.write_text("first")
+    second = rig.config.data_dir / "pending-2.txt"
+    second.write_text("second")
+
+    def notify(message: str) -> None:
+        if message == "first":
+            raise ConnectionError("retry later")
+        rig.notices.append(message)
+
+    assert nightly.run(rig.config, notify) == 0
+    assert rig.notices[0] == "second" and "没有新版本" in rig.notices[1]
+    assert first.read_text() == "first" and not second.exists()
+    assert any(
+        "retry later" in path.read_text() for path in rig.config.data_dir.glob("failure-*.log")
+    )
+
+
+def test_withheld_files_alone_return_and_ctime_detects_backdated_changes(rig: Rig) -> None:
+    folder = rig.root / ".claude/projects/demo"
+    folder.mkdir(parents=True)
+    good = folder / "stable.jsonl"
+    good.write_text('{"type":"user","message":{"content":"hi"}}\n')
+    private = folder / "private.jsonl"
+    private.write_text('{"type":"private name"}\n')
+    manual = folder / "manual.jsonl"
+    manual.write_text('{"type":"user","message":"secret","newKey":"hidden"}\n')
+    rig.state().write_text('{"processed":["2.1.10"],"files":{"gone.jsonl":[5,1]}}')
+    assert rig.run("quiet") == 0
+    state = nightly.State.model_validate_json(rig.state().read_text())
+    assert state.files == {"demo/stable.jsonl": (good.stat().st_size, good.stat().st_ctime_ns)}
+    for text in (rig.notices[-1], rig.report()):
+        assert "需要人工处理" in text and "record:user.message: expected object" in text
+        assert "secret" not in text and "newKey" not in text and "private name" not in text
+    assert not (rig.root / "coder/calls").exists()
+    assert rig.run("quiet") == 0 and "Scanned 2 files" in rig.report()
+    good.write_text(good.read_text().replace("hi", "ok"))
+    os.utime(good, (100, 100))
+    assert rig.run("quiet") == 0 and "Scanned 3 files" in rig.report()
+    good.unlink()
+    assert (
+        rig.run("quiet") == 0
+        and not nightly.State.model_validate_json(rig.state().read_text()).files
+    )
+
+
+def test_attempts_and_completed_files_survive_review_failure(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = rig.root / ".claude/projects/demo"
+    folder.mkdir(parents=True)
+    (folder / "ok.jsonl").write_text('{"type":"user","message":{"content":"hi"}}\n')
+    (folder / "new.jsonl").write_text('{"type":"user","message":{"newField":"private"}}\n')
+    monkeypatch.setattr(nightly, "probe", lambda *a: probe.Probe((), ("compact",), ()))
+
+    def fail(*args: object) -> None:
+        raise review.Unfinished("slow")
+
+    monkeypatch.setattr(nightly, "review", fail)
+    assert rig.run("quiet") == 3
+    state = nightly.State.model_validate_json(rig.state().read_text())
+    assert state.attempts == {LATEST: 1} and not state.processed
+    assert set(state.files) == {"demo/ok.jsonl"}
+
+
+def test_listing_size_limits_every_pass_and_freezes_recent_files(tmp_path: Path) -> None:
+    path = tmp_path / "active.jsonl"
+    raw = b'{"type":"user","message":{"content":"original"}}\n'
+    path.write_bytes(raw)
+    started = time.time_ns()
+    sizes = {path: len(raw)}
+    with visible([path], {}, sizes, started) as copies:
+        (copy,) = copies
+        assert copy != path
+        path.write_bytes(raw + b'{"type":"future"}\n')
+        assert copy.read_bytes() == raw
+    observed = Observation()
+    observed.scan([path], sizes=sizes)
+    assert not observed.samples and observed.records == 1
+    os.utime(path, (1, 1))
+    with visible([path], {}, sizes, started) as copies:
+        (copy,) = copies
+        assert copy.read_bytes() == raw
+        assert not cut_errors(copies)
+    request = candidate.Request(
+        probes=(),
+        local=(Path(path.name),),
+        sizes={Path(path.name): len(raw)},
+        started_ns=started,
+        hidden={},
+        captured=frozenset({"message:user.content"}),
+        bookkeeping=frozenset(),
+        repeats=frozenset(),
+        shapes=frozenset(),
+    )
+    result = candidate.verify(request, tmp_path)
+    assert result.findings and result.findings.captured["message:user.content"] == "proven"
+    with visible([path], {path: frozenset({0})}, sizes, started) as copies:
+        (copy,) = copies
+        assert copy.read_bytes() == b"\n"
+
+
+def test_slow_ci_ends_the_night_without_feedback(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(review, "CHECK_FINISH", 0)
+    monkeypatch.setattr(
+        review,
+        "_run",
+        lambda *args: json.dumps(
+            {"check_runs": [{"name": "check", "head_sha": "head", "status": "in_progress"}]}
+        ),
+    )
+    with pytest.raises(review.Unfinished):
+        review._wait(rig.root, "head", Progress())
+
+
+def test_conflicting_pr_already_covered_by_base_links_to_old_review(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert rig.run("new") == 0
+    remote = Path(rig.config.repo_url)
+    _git(
+        remote, "update-ref", "refs/heads/main", _git(remote, "rev-parse", rig.pr()["headRefName"])
+    )
+    monkeypatch.setattr(review, "_conflicts", lambda *args: True)
+    (rig.root / "newer").write_text("2.1.11")
+    assert rig.run("new") == 0
+    assert "本机检查器版本落后" in rig.notices[-1] and URL in rig.notices[-1]
+    assert len(rig.calls()) == 1 and not (rig.root / "closed").exists()
+
+
+def test_module_changes_are_reported_but_new_helpers_are_allowed(rig: Rig) -> None:
+    tree = rig.root / "source"
+    suite = tree / "tests/test_claude_capture.py"
+    start = _git(tree, "rev-parse", "HEAD")
+    original = suite.read_text()
+    helpers = "\nimport os\nclass Added: pass\ndef helper(): pass\n"
+    suite.write_text(original + helpers)
+    review._paths(tree, start)
+    assert not review._test_changes(tree, start)
+    for code in (
+        original + "\nrun()\n",
+        original.replace("import pytest", "import pytest as replacement"),
+        original.replace("import pytest", ""),
+    ):
+        suite.write_text(code)
+        review._paths(tree, start)
+        assert review._test_changes(tree, start) == ("tests/test_claude_capture.py::<module>",)
+    (tree / "tests/test_new.py").write_text("pytestmark = pytest.mark.skip\n")
+    review._paths(tree, start)
+    with pytest.raises(Rejected, match="pytestmark"):
+        review._test_changes(tree, start)
+
+
+def test_failed_proof_does_not_freeze_a_new_classification(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from intent_aligner.claude_schema import Schema
+
+    tree = rig.root / "source"
+    start = _git(tree, "rev-parse", "HEAD")
+    work = Workspace(rig.config, tree, rig.root / "scratch")
+    before = Schema.load(tree / SCHEMA_PATH)
+    protected = guards.entries(before)
+    suite = tree / "tests/test_claude_capture.py"
+    suite.write_text(suite.read_text() + "\ndef test_extra(): pass\n")
+    schema = tree / SCHEMA_PATH
+    schema.write_text(
+        schema.read_text()
+        + '\nrecord:demo:\n  what: "Demo."\n  since: 2.1.10\n  owner: none\n  fields: {}\n'
+    )
+    item = report.Report(LATEST, None, "", Observation(), (), probe.Probe((), (), ()), (), ())
+    answer = Answer(summary="Demo", classifications=())
+
+    def reject(*args: object) -> None:
+        raise Rejected("proof failed")
+
+    monkeypatch.setattr(Workspace, "execute", lambda *args: "")
+    monkeypatch.setattr(review, "_recut", reject)
+    with pytest.raises(Rejected, match="proof failed"):
+        review._verify(work, start, start, before, protected, item, answer, Progress())
+    assert "record:demo" not in protected
+    monkeypatch.setattr(review, "_recut", lambda *args: review.Evidence())
+    review._verify(work, start, start, before, protected, item, answer, Progress())
+    assert "record:demo" in protected

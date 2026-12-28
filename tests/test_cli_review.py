@@ -20,6 +20,7 @@ import pytest
 from cli_tracking import candidate, guards, install, ledger, network, probe, report, review
 from cli_tracking.agent import Answer, Decision, Rejected, Workspace
 from cli_tracking.captured import Findings
+from cli_tracking.client import Client, Cut
 from cli_tracking.config import write_atomic
 from cli_tracking.cuts import cut_errors
 from cli_tracking.notice import Progress
@@ -32,7 +33,6 @@ from intent_aligner.claude_schema import (
     Values,
     unclassified,
 )
-from intent_aligner.units import claude_units
 from tests.test_units import _claude_user, _write
 
 
@@ -134,28 +134,36 @@ def test_all_unknown_data_controls_are_required(
     request = candidate.Request(
         probes=(Path(probe_path.name),),
         local=(Path(path.name),),
+        sizes={Path(p.name): p.stat().st_size for p in (path, probe_path)},
+        started_ns=time.time_ns(),
         hidden={},
         captured=frozenset(),
         bookkeeping=frozenset(),
         repeats=frozenset(),
         shapes=frozenset(),
     )
-    assert candidate._unknown(probe_path) is None
-    assert candidate.verify(request, tmp_path).strict
+    assert candidate.verify(request, tmp_path).findings
+    real = Client.cut
 
-    def ignore_one(path: Path) -> Any:
+    def ignore_one(client: Client, path: Path) -> Cut:
         if any(
             reason.endswith(problem)
             for line in path.read_text().splitlines()
             if line
             for reason in unclassified(json.loads(line))
         ):
-            return iter(())
-        return claude_units(path)
+            return Cut(failure=None, texts=(), digest="unchanged")
+        return real(client, path)
 
-    monkeypatch.setattr(candidate, "claude_units", ignore_one)
+    monkeypatch.setattr(Client, "cut", ignore_one)
     result = candidate.verify(request, tmp_path)
-    assert not result.strict
+    assert (
+        result.control
+        and result.control.kind
+        == {"unknown shape": "type", "unknown field": "field", "outside enumeration": "value"}[
+            problem
+        ]
+    )
     work = create_autospec(Workspace, instance=True)
     work.recheck.return_value = result
     with pytest.raises(Rejected, match="the unknown-data check no longer works"):
@@ -205,7 +213,6 @@ def test_missing_evidence_goes_into_pr(tmp_path: Path, monkeypatch: pytest.Monke
     work.recheck.side_effect = None
     work.recheck.return_value = candidate.Result(
         errors=(),
-        strict=True,
         findings=Findings(
             captured={"message:user.content": "no occurrence"},
             repeats={repeated: "not proven"},
@@ -368,13 +375,14 @@ def test_late_violations_use_each_reason_and_only_the_offending_sample(
     assert calls == len(records)
     name = "record:user.origin.kind"
     cases = item.observed.samples[name]
-    assert set(cases) == {"outside enumeration", "missing field", "expected object"}
+    assert set(cases) == {"outside enumeration"}
+    assert item.observed.manual == {name + ": missing field", name + ": expected object"}
+    assert "需要人工处理" in item.markdown()
     assert json.loads(cases["outside enumeration"])["value"] == "visitor"
-    assert json.loads(cases["expected object"])["value"] == "broken"
     assert name not in item.observed.classified
     assert not item.observed.missing(SCHEMA)
     unresolved = item.markdown().split("## Unclassified shapes and fields")[1].split("##")[0]
-    assert unresolved.count(name) == 3
+    assert unresolved.count(name) == 1
     for reason in (
         "outside enumeration",
         "expected boolean",
@@ -406,11 +414,12 @@ def test_inventory_uses_nested_wildcard_violation_and_structure(tmp_path: Path) 
     )
     item.observed.scan([path])
     field = "record:artifact-autoreact-ledger.artifacts.*.threads"
-    assert json.loads(item.observed.samples[field]["expected empty"])["value"] == "added"
+    assert json.loads(item.observed.samples[field]["expected empty"]) == {
+        "type": "str",
+        "length": 5,
+    }
     assert item.observed.local_types["2.1.10"][field] == {"str", "NoneType"}
-    assert (
-        "inconsistent origin" in item.observed.samples["attachment:queued_command.forwardedIntent"]
-    )
+    assert "attachment:queued_command.forwardedIntent: inconsistent origin" in item.observed.manual
     assert item.observed.missing(SCHEMA) == [
         "record:new-shape",
         "record:new-shape.newField",
@@ -435,3 +444,238 @@ def test_probe_violation_and_nonpublic_returned_names_stay_private(
     assert item.observed.private_names == {bad}
     assert bad not in item.markdown() and not item.observed.samples
     assert item.observed.hidden[path] == {0}
+
+
+def test_recut_derives_functions_and_rejects_untrusted_locations(tmp_path: Path) -> None:
+    source = tmp_path / "intent_aligner/claude_cut.py"
+    source.parent.mkdir()
+    source.write_text("def outer():\n    def inner():\n        pass\n")
+    work = create_autospec(Workspace, instance=True)
+    work.tree = tmp_path
+    work.recheck.return_value = candidate.Result(
+        errors=(
+            "ValueError in intent_aligner.claude_cut:3",
+            "Secret in intent_aligner.claude_cut:2",
+            "ValueError in intent_aligner.claude_cut.private:2",
+            "ValueError in intent_aligner.private:2",
+            "ValueError in intent_aligner.claude_cut:4",
+            "ValueError in intent_aligner.claude_cut:0",
+            "ValueError in intent_aligner.claude_cut:2 private",
+        ),
+        findings=None,
+    )
+    with pytest.raises(Rejected) as exc:
+        review._recut(work, _report(), SCHEMA, SCHEMA)
+    assert set(str(exc.value).splitlines()) == {
+        "ValueError in intent_aligner.claude_cut.inner:3",
+        "Error in intent_aligner.claude_cut.inner:2",
+        "cut failed at an unknown location",
+    }
+
+
+def test_single_enum_appears_in_unprovable_section(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    root = tmp_path / "projects"
+    root.mkdir()
+    path = _write(root, _claude_user("u", "hello"))
+    name = "message:user.role"
+    item = report.Report(
+        "2.1.1",
+        None,
+        "",
+        ledger.Observation(),
+        (),
+        probe.Probe((), (), ()),
+        (),
+        (path,),
+        {path: path.stat().st_size},
+        time.time_ns(),
+    )
+    item.observed.samples[name] = {"unknown field": "sample"}
+    work = create_autospec(Workspace, instance=True)
+    work.recheck.side_effect = lambda request: candidate.verify(request, root)
+    assert review._recut(work, item, SCHEMA, SCHEMA).unprovable == (name,)
+
+
+def test_control_checks_late_nested_objects_all_types_and_enums(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    earlier = _write(tmp_path, _claude_user("one", "hello"), name="early.jsonl")
+    later = _write(
+        tmp_path,
+        _claude_user(
+            "two",
+            [{"type": "text", "text": "hello"}],
+            origin={"kind": "human"},
+            permissionMode="plan",
+        ),
+        {"type": "system", "subtype": "turn_duration"},
+        {
+            "type": "attachment",
+            "attachment": {"type": "queued_command", "prompt": "demo", "origin": {"kind": "human"}},
+        },
+        {"type": "artifact-autoreact-ledger", "artifacts": {"id": {"threads": None}}},
+    )
+    seen: set[str] = set()
+    real = Client.cut
+
+    def track(client: Client, path: Path) -> Cut:
+        result = real(client, path)
+        assert result.failure
+        for line in path.read_text().splitlines():
+            seen.update(unclassified(json.loads(line)))
+        if any(".artifacts.*.unknown_" in issue for issue in seen):
+            return Cut(failure=None, texts=(), digest="unchanged")
+        return result
+
+    monkeypatch.setattr(Client, "cut", track)
+    with Client() as client:
+        failed = candidate._unknown(client, (earlier, later))
+    assert failed == candidate.Control(kind="nested", shape="record:artifact-autoreact-ledger")
+    for category in ("record", "system", "attachment", "block:user"):
+        assert any(
+            issue.startswith(category + ":unknown_") and issue.endswith("unknown shape")
+            for issue in seen
+        )
+    for shape in (
+        "record:user",
+        "message:user",
+        "block:user:text",
+        "attachment:queued_command",
+        "record:system",
+        "system:turn_duration",
+        "record:user.origin",
+        "attachment:queued_command.origin",
+    ):
+        assert any(
+            issue.startswith(shape + ".unknown_") and issue.endswith("unknown field")
+            for issue in seen
+        )
+    for name in (
+        "message:user.role",
+        "record:user.origin.kind",
+        "record:user.permissionMode",
+        "attachment:queued_command.origin.kind",
+    ):
+        assert f"{name}: outside enumeration" in seen
+
+
+def test_nested_keys_keep_wildcards_and_filter_local_values(tmp_path: Path) -> None:
+    record = _claude_user(
+        "u", "privateword", origin={"kind": "visitor", "newTag": "secretword"}, version="2.1.42"
+    )
+    art = {
+        "type": "artifact-autoreact-ledger",
+        "artifacts": {"privatekey": {"threads": None, "changed": "sensitive"}},
+    }
+    item = _report()
+    item.observed.scan(
+        [
+            _write(
+                tmp_path, record, art, {"type": "new", "subtype": "public", "secret": "privateword"}
+            )
+        ]
+    )
+    names = {"record:user.origin.newTag", "record:artifact-autoreact-ledger.artifacts.*.changed"}
+    assert names <= set(item.observed.missing(SCHEMA))
+    assert set(item.observed.local_types["2.1.42"]) >= names
+    ledger.Ledger().update(tmp_path, item.observed, item.version)
+    assert all(item.observed.earliest[name] == "2.1.42" for name in names)
+    output = item.markdown()
+    assert all(
+        word not in output for word in ("secretword", "privatekey", "sensitive", "privateword")
+    )
+    assert '"value": "visitor"' in output and '"value": "public"' in output
+    assert '"value": "new"' in output
+    synthetic = _report()
+    synthetic.observed.scan([_write(tmp_path, art)], synthetic=True)
+    assert "sensitive" in synthetic.markdown()
+
+
+def test_origin_and_reaction_classifications_are_optional_and_typed() -> None:
+    origin = {
+        "kind": "peer",
+        "from": "agent",
+        "name": "agent",
+        "server": "relay",
+        "body": "a message",
+        "handbackReportText": "the report",
+        "handback": True,
+        "verifiedPeerPid": 1,
+    }
+    user = _claude_user(
+        "u",
+        "a message",
+        origin={**origin, "runId": "id"},
+        permissionDecision={"source": "config", "decision": "accept", "classifierCategory": "one"},
+    )
+    assert not unclassified(user)
+    queued = {
+        "type": "attachment",
+        "attachment": {
+            "type": "queued_command",
+            "prompt": "a message",
+            "origin": {**origin, "hopChain": [], "producer": "a"},
+        },
+    }
+    assert not unclassified(queued)
+    assert unclassified(
+        _claude_user("u", "x", origin={"kind": "peer", "verifiedPeerPid": True, "handback": 1})
+    ) == [
+        "record:user.origin.verifiedPeerPid: expected integer",
+        "record:user.origin.handback: expected boolean",
+    ]
+    assert not unclassified(
+        {
+            "type": "artifact-autoreact-ledger",
+            "artifacts": {
+                "id": {
+                    "threads": [],
+                    "turnTimestamps": [],
+                    "savedAt": 1,
+                    "everHadThreads": True,
+                    "stampHighWater": 1,
+                    "everBaselined": True,
+                }
+            },
+        }
+    )
+    fields = guards.entries(SCHEMA)
+    for prefix in ("record:user.origin", "attachment:queued_command.origin"):
+        for key in ("name", "server", "from", "body", "handbackReportText"):
+            name = f"{prefix}.{key}"
+            spec = fields[name]
+            assert isinstance(spec, Classification)
+            assert spec.handling == ("captured" if key == "name" else "repeats")
+            with pytest.raises(Rejected, match="Restore existing"):
+                guards.classifications({name: spec}, {}, {}, "2.1.400", set())
+
+
+def test_changelog_privacy_omits_only_offending_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    address = "private" + "@" + "mail.invalid"
+    text = "## 2.1.5\nKeep this.\nContact " + address + "\nAnd this."
+    monkeypatch.setattr(report, "urlopen", lambda *a, **k: io.BytesIO(text.encode()))
+    assert (
+        report.changelog(None, "2.1.5")
+        == "## 2.1.5\nKeep this.\n[line omitted by the privacy check]\nAnd this."
+    )
+
+
+def test_text_rule_can_be_promoted_without_a_violation() -> None:
+    name = "record:example.key"
+    guards.classifications(
+        {name: _field("text")}, {name: _field(None, "captured")}, {}, "2.1.1", set()
+    )
+
+
+@pytest.mark.parametrize(
+    "identifier", ["skip", "skipif", "xfail", "importorskip", "pytestmark", "__test__"]
+)
+def test_skip_identifiers_cannot_increase_even_in_new_files(identifier: str) -> None:
+    for source in (f"{identifier} = True", f"pytest.{identifier}()"):
+        for old in (None, source):
+            with pytest.raises(Rejected, match=identifier):
+                guards.test_changes("tests/test_example.py", old, (old or "") + "\n" + source)
+        assert not guards.test_changes("tests/test_example.py", source, source)

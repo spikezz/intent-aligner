@@ -27,6 +27,7 @@ from cli_tracking.agent import (
 )
 from cli_tracking.candidate import Request
 from cli_tracking.config import Config, claude_home, write_atomic
+from cli_tracking.cuts import verified_location
 from cli_tracking.network import BACKOFF, transient
 from cli_tracking.notice import Progress
 from cli_tracking.report import CHANGELOG, Report
@@ -38,6 +39,10 @@ PREFIX = "cli-tracking/"
 CHECK_START = 180
 CHECK_FINISH = 1800
 POLL = 15
+
+
+class Unfinished(Exception):
+    """Missing or slow CI requires another night, with no coding feedback."""
 
 
 class PullRequest(BaseModel):
@@ -162,6 +167,7 @@ def _paths(tree: Path, head: str) -> None:
     others = _others(tree)
     if others:
         raise Rejected(f"Disallowed untracked path {others[0]!r}. Remove it.")
+    _run(tree, "git", "clean", "-ffdxq")
     for path in paths:
         if not allowed_path(path):
             raise Rejected(f"Disallowed path {path!r}. Restore it from HEAD.")
@@ -182,22 +188,15 @@ def _test_changes(tree: Path, start: str) -> tuple[str, ...]:
     paths = _run(
         tree, "git", "diff", "--cached", "--no-renames", "--name-only", "-z", start, "--", "tests"
     ).split("\0")
-    lost: list[str] = []
     changed: list[str] = []
     for path in paths:
         if not path.endswith(".py"):
             continue
         file = tree / path
-        current = guards.functions(file.read_text(), path) if file.is_file() else {}
-        if not _run(tree, "git", "ls-tree", start, "--", path):
-            continue
-        prior = guards.functions(_run(tree, "git", "show", f"{start}:{path}"), path)
-        lost.extend(prior.keys() - current.keys())
-        changed.extend(
-            name for name in prior.keys() & current.keys() if prior[name] != current[name]
-        )
-    if lost:
-        raise Rejected(f"Missing test functions: {sorted(lost)}")
+        prior = None
+        if _run(tree, "git", "ls-tree", start, "--", path):
+            prior = _run(tree, "git", "show", f"{start}:{path}")
+        changed.extend(guards.test_changes(path, prior, file.read_text() if file.is_file() else ""))
     if tests not in paths or not (tree / tests).is_file():
         raise Rejected(f"Add a minimal synthetic record for each new value in {tests}.")
     return tuple(sorted(changed))
@@ -227,6 +226,8 @@ def _recut(work: Workspace, report: Report, schema: Schema, before: Schema) -> E
     request = Request(
         probes=tuple(p.relative_to(root) for p in report.probe.sessions),
         local=tuple(p.relative_to(root) for p in report.local),
+        sizes={p.relative_to(root): size for p, size in report.sizes.items()},
+        started_ns=report.started_ns,
         hidden={p.relative_to(root): v for p, v in report.observed.hidden.items()},
         shapes=frozenset(shapes),
         captured=frozenset(n for n, h in fields.items() if h == "captured"),
@@ -235,9 +236,13 @@ def _recut(work: Workspace, report: Report, schema: Schema, before: Schema) -> E
     )
     result = work.recheck(request)
     if result.errors:
-        raise Rejected("\n".join(dict.fromkeys(result.errors)))
-    if not result.strict:
-        raise Rejected("the unknown-data check no longer works")
+        locations = dict.fromkeys(
+            verified_location(work.tree, error) for error in dict.fromkeys(result.errors)
+        )
+        raise Rejected("\n".join(locations))
+    if result.control:
+        shape = result.control.shape if result.control.shape in schema.root else "unknown"
+        raise Rejected(f"the unknown-data check no longer works ({result.control.kind}, {shape})")
     findings = result.findings
     if (
         findings is None
@@ -256,7 +261,9 @@ def _recut(work: Workspace, report: Report, schema: Schema, before: Schema) -> E
             f"Missing repeated text. These fields must be captured: {', '.join(repeats)}."
         )
     unknown = findings.absent.union(
-        n for n, v in (findings.captured | findings.repeats).items() if v == "no occurrence"
+        n
+        for n, v in (findings.captured | findings.repeats).items()
+        if v in ("no occurrence", "not testable")
     )
     return Evidence(
         tuple(sorted(set(findings.free_text))), tuple(sorted(unknown)), loosened=tuple(loosened)
@@ -265,6 +272,7 @@ def _recut(work: Workspace, report: Report, schema: Schema, before: Schema) -> E
 
 def _covered(work: Workspace, report: Report) -> bool:
     """Check coverage on the actual base or PR head, including the candidate cuts."""
+    _run(work.tree, "git", "clean", "-ffdxq")
     schema = Schema.load(work.tree / SCHEMA_PATH)
     if report.observed.missing(schema):
         return False
@@ -305,8 +313,6 @@ def _verify(
     problem = answer.check(report, schema)
     if problem:
         raise Rejected(problem)
-    # Keep a valid classification through later repairs, including local CI failures.
-    protected.update(current)
     progress.step = "检查回归测试是否齐全"
     changed = _test_changes(tree, start)
     python = str(work.config.python)
@@ -314,6 +320,7 @@ def _verify(
     work.execute([python, "scripts/privacy_check.py", "--staged"])
     progress.step = "重新切分会话并验证字段捕获"
     evidence = _recut(work, report, schema, before)
+    protected.update(current)
     for step, command in (
         ("检查提交历史的隐私", [python, "scripts/privacy_check.py", "--history", "HEAD"]),
         ("用 Ruff 检查代码", ["ruff", "check", "."]),
@@ -352,7 +359,7 @@ def _wait(tree: Path, head: str, progress: Progress) -> None:
             if elapsed >= CHECK_START:
                 progress.step = "等待 GitHub 在三分钟内启动 CI"
                 progress.pr = "PR 已保留为草稿，尚未检测到本次提交的 CI。"
-                raise Rejected("No CI check for this head commit within three minutes.")
+                raise Unfinished("No CI check for this head commit within three minutes.")
         elif all(check["status"] == "completed" for check in checks):
             for check in checks:
                 if check["conclusion"] in ("success", "skipped", "neutral"):
@@ -368,7 +375,8 @@ def _wait(tree: Path, head: str, progress: Progress) -> None:
             return
         if elapsed >= CHECK_FINISH:
             progress.step = "等待 GitHub CI 在三十分钟内完成"
-            raise Rejected("CI did not finish in thirty minutes.")
+            progress.pr = "PR 已保留为草稿，CI 尚未完成。"
+            raise Unfinished("CI did not finish in thirty minutes.")
         time.sleep(POLL)
 
 
@@ -393,6 +401,8 @@ def _description(report: Report, answer: Answer, prior: str, evidence: Evidence)
             ]
         )
         for name, old, new in evidence.loosened:
+            if name not in reasons:
+                raise Rejected(f"Give a reason for changing the rule on {name}.")
             lines.append(
                 f"| `{_cell(name)}` | `{_cell(json.dumps(old))}` | `{_cell(json.dumps(new))}` | {_cell(reasons[name])} |"
             )
@@ -588,12 +598,17 @@ def review(config: Config, report: Report, report_path: Path, progress: Progress
         head = _run(work.tree, "git", "rev-parse", "HEAD")
         feedback = ""
         progress.step = "核对现有代码的覆盖范围"
-        if not replace_url and _covered(work, report):
+        if _covered(work, report):
             if not pr:
+                progress.url = replace_url
                 progress.pr = "基础分支已覆盖这些变化，本机检查器版本落后，请更新专用检出目录。"
                 return
             try:
                 _wait(work.tree, head, progress)
+            except Unfinished:
+                if not pr.isDraft:
+                    _run(work.tree, "gh", "pr", "ready", pr.url, "--undo")
+                raise
             except Rejected as exc:
                 feedback = str(exc)
             else:

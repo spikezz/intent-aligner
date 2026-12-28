@@ -21,7 +21,9 @@ from intent_aligner.claude_schema import (
     Classification,
     Schema,
     Shape,
+    Structural,
     _violation,
+    nested_objects,
     objects,
     unclassified,
 )
@@ -85,12 +87,20 @@ def _extend(target: Shapes, additions: Shapes) -> None:
         target.setdefault(name, set()).update(fields)
 
 
-def _describe(field: str, value: object) -> dict[str, object]:
+def _describe(shape: str, field: str, value: object, synthetic: bool) -> dict[str, object]:
     result: dict[str, object] = {"type": type(value).__name__}
     if isinstance(value, str | list | dict):
         result["length"] = len(value)
     if (
         isinstance(value, str)
+        and (
+            synthetic
+            or field in ("type", "subtype")
+            or (
+                isinstance(spec := declaration(SCHEMA, f"{shape}.{field}"), Classification)
+                and isinstance(spec.values, list)
+            )
+        )
         and not field.lower().endswith("id")
         and PUBLIC_VALUE.fullmatch(value)
     ):
@@ -98,18 +108,12 @@ def _describe(field: str, value: object) -> dict[str, object]:
     return result
 
 
-_NESTED = {
-    shape: [key for key in definition.fields if "." in key]
-    for shape, definition in SCHEMA.root.items()
-}
-
-
 def _fields(shape: str, obj: dict[str, Any]) -> Iterator[tuple[str, Any]]:
     yield "", obj
     yield from obj.items()
-    for key in _NESTED.get(shape, ()):
-        for _, value in resolve(obj, key):
-            yield key, value
+    for prefix, parent in nested_objects(shape, obj):
+        for key, value in parent.items():
+            yield f"{prefix}.{key}", value
 
 
 def _example(
@@ -117,34 +121,24 @@ def _example(
 ) -> str:
     shape, _, key = name.partition(".")
     matches = [obj for kind, obj in entries if kind == shape]
-    if shape == "record":
-        matches = [entries[0][1]]
     if not key:
-        return _sample_value("", matches[0], synthetic, reason == "unknown shape")
-    if reason == "expected object":
-        parts = key.split(".")
-        values = [
-            value
-            for index in range(1, len(parts) + 1)
-            for obj in matches
-            for _, value in resolve(obj, ".".join(parts[:index]))
-            if not isinstance(value, dict)
-        ]
-    else:
-        values = [value for obj in matches for _, value in resolve(obj, key)]
-    if not values or reason == "missing field":
-        return '{"type": "missing"}'
+        return _sample_value(shape, "", matches[0], synthetic, reason == "unknown shape")
+    values = [value for obj in matches for _, value in resolve(obj, key)]
     value = values[0]
     # The parser names the field, but repeated blocks and wildcard paths can have several values.
     if len(values) > 1 and isinstance(field := declaration(SCHEMA, name), Classification):
         value = next((v for v in values if _violation(v, field.values) == reason), value)
-    return _sample_value(key, value, synthetic, reason == "unknown field")
+    return _sample_value(shape, key, value, synthetic, reason == "unknown field")
 
 
-def _sample_value(key: str, value: Any, synthetic: bool, raw: bool) -> str:
+def _sample_value(shape: str, key: str, value: Any, synthetic: bool, raw: bool) -> str:
     if synthetic and raw:
         return probe_sample(value)
-    description = _describe(key, value) if key else {k: _describe(k, v) for k, v in value.items()}
+    description = (
+        _describe(shape, key, value, synthetic)
+        if key
+        else {k: _describe(shape, k, v, synthetic) for k, v in value.items()}
+    )
     return probe_sample(description) if synthetic else json.dumps(description)[:500]
 
 
@@ -160,10 +154,18 @@ class Observation:
     records: int = 0
     unreadable: int = 0
     private_names: set[str] = attrs.Factory(set)
+    manual: set[str] = attrs.Factory(set)
+    unresolved: set[Path] = attrs.Factory(set)
     hidden: dict[Path, frozenset[int]] = attrs.Factory(dict)
     earliest: dict[str, str] = attrs.Factory(dict)
 
-    def scan(self, paths: Iterable[Path], *, synthetic: bool = False) -> None:
+    def scan(
+        self,
+        paths: Iterable[Path],
+        *,
+        synthetic: bool = False,
+        sizes: dict[Path, int] | None = None,
+    ) -> None:
         """Assign unversioned records to the preceding release or the first later one."""
         for path in paths:
             self.files += 1
@@ -172,7 +174,7 @@ class Observation:
             pending_types: Shapes = {}
             types = pending_types
             hidden: set[int] = set()
-            for line in rows(path):
+            for line in rows(path, sizes[path] if sizes is not None else None):
                 if isinstance(line, DamagedLine):
                     self.unreadable += 1
                     continue
@@ -188,16 +190,19 @@ class Observation:
                     if pending:
                         _extend(current, pending)
                         pending.clear()
-                if not self._sample(line.data, current, None if synthetic else types):
+                if not self._sample(path, line.data, current, None if synthetic else types):
                     hidden.add(line.line)
             if hidden:
                 self.hidden[path] = frozenset(hidden)
             if pending_types:
                 _extend(self.local_types.setdefault("unknown", {}), pending_types)
 
-    def _sample(self, record: dict[str, Any], current: Shapes, types: Shapes | None) -> bool:
+    def _sample(
+        self, path: Path, record: dict[str, Any], current: Shapes, types: Shapes | None
+    ) -> bool:
         """Check each record once, even when every key appeared earlier."""
-        problems = [problem.rsplit(": ", 1) for problem in unclassified(record)]
+        issues = unclassified(record)
+        problems = [problem.rsplit(": ", 1) for problem in issues]
         entries = list(objects(record))
         private = set()
         for shape, obj in entries:
@@ -205,12 +210,21 @@ class Observation:
                 private.add(shape)
             else:
                 private.update(f"{shape}.{key}" for key in obj if not _FIELD.fullmatch(key))
+                for prefix, parent in nested_objects(shape, obj):
+                    private.update(
+                        f"{shape}.{prefix}.{key}" for key in parent if not _FIELD.fullmatch(key)
+                    )
         if not private:
             private.update(name for name, _ in problems if not _public_name(name))
         if private:
             self.private_names.update(private)
             return False
 
+        if manual := {issue for issue in issues if isinstance(issue, Structural)}:
+            self.manual.update(manual)
+            return False
+        if problems:
+            self.unresolved.add(path)
         synthetic = types is None
         for name, reason in problems:
             samples = self.samples.setdefault(name, {})
@@ -231,7 +245,7 @@ class Observation:
                     if types is not None:
                         types.setdefault(name, set()).add(type(value).__name__)
                 elif name not in self.classified:
-                    self.classified[name] = _sample_value(key, value, synthetic, raw)
+                    self.classified[name] = _sample_value(shape, key, value, synthetic, raw)
         return True
 
     def missing(self, schema: Schema) -> list[str]:

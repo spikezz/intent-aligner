@@ -139,18 +139,66 @@ def _violation(value: Any, rule: Values | None) -> str:
     return ""
 
 
-def _nested(value: Any, path: list[str], rule: Values | None) -> str:
+class Structural(str):
+    """The record violates a structural invariant that YAML cannot repair."""
+
+
+_REQUIRED = {
+    "origin.kind",
+    "forwardedIntent.source",
+    "permissionDecision.decision",
+    "permissionDecision.source",
+    "thinkingMetadata.maxThinkingTokens",
+    "artifacts.*.threads",
+}
+
+
+def _parents() -> dict[str, dict[str, set[str]]]:
+    parents: dict[str, dict[str, set[str]]] = {}
+    for shape, nested in _NESTED.items():
+        fields = parents.setdefault(shape, {})
+        for _, path, _ in nested:
+            for index in range(1, len(path)):
+                fields.setdefault(".".join(path[:index]), set()).add(path[index])
+    return parents
+
+
+_PARENTS = _parents()
+
+
+def nested_objects(shape: str, obj: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Visit closed mappings by schema path, hiding the identities of wildcard entries."""
+    for prefix, keys in _PARENTS.get(shape, {}).items():
+        if "*" in keys:
+            continue
+        parents = [obj]
+        for part in prefix.split("."):
+            parents = [
+                value
+                for parent in parents
+                for value in (parent.values() if part == "*" else (parent.get(part),))
+                if isinstance(value, dict)
+            ]
+        for parent in parents:
+            yield prefix, parent
+
+
+def _nested(value: Any, path: list[str], key: str, field: Classification) -> str:
     if not path:
-        return _violation(value, rule)
+        if field.values is None and field.handling != "bookkeeping":
+            return ""
+        return _violation(value, field.values)
     if not isinstance(value, dict):
         return "expected object"
     name, *tail = path
     if name == "*":
         for child in value.values():
-            if problem := _nested(child, tail, rule):
+            if problem := _nested(child, tail, key, field):
                 return problem
         return ""
-    return _nested(value[name], tail, rule) if name in value else "missing field"
+    if name not in value:
+        return "missing field" if key in _REQUIRED else ""
+    return _nested(value[name], tail, key, field)
 
 
 def unclassified(record: dict[str, Any]) -> list[str]:
@@ -184,7 +232,7 @@ def unclassified(record: dict[str, Any]) -> list[str]:
             or type(provenance["line"]) is not int
             or type(provenance["salvaged"]) is not bool
         ):
-            errors.append("record._merge: invalid provenance")
+            errors.append(Structural("record._merge: invalid provenance"))
         else:
             record = record.copy()
             del record["_merge"]
@@ -192,15 +240,17 @@ def unclassified(record: dict[str, Any]) -> list[str]:
                 return []
     kind = record.get("type")
     if kind in ("user", "assistant") and not isinstance(record.get("message"), dict):
-        errors.append(f"record:{kind}.message: expected object")
+        errors.append(Structural(f"record:{kind}.message: expected object"))
     if kind == "attachment" and not isinstance(record.get("attachment"), dict):
-        errors.append("record:attachment.attachment: expected object")
+        errors.append(Structural("record:attachment.attachment: expected object"))
     if kind == "declined-call" and not isinstance(record.get("call"), dict):
-        errors.append("record:declined-call.call: expected object")
+        errors.append(Structural("record:declined-call.call: expected object"))
     if kind == "assistant" and "declinedCalls" in record:
         calls = record["declinedCalls"]
         if not isinstance(calls, list) or not all(isinstance(c, dict) for c in calls):
-            errors.append("record:assistant.declinedCalls: expected a list of proposals")
+            errors.append(
+                Structural("record:assistant.declinedCalls: expected a list of proposals")
+            )
     if "toolLimits" in record:
         limits = record["toolLimits"]
         if (
@@ -209,10 +259,10 @@ def unclassified(record: dict[str, Any]) -> list[str]:
             or not isinstance(limits["tools"], list)
             or not all(isinstance(tool, str) for tool in limits["tools"])
         ):
-            errors.append(f"record:{kind}.toolLimits: expected a tool allow-list")
+            errors.append(Structural(f"record:{kind}.toolLimits: expected a tool allow-list"))
     for shape, obj in objects(record):
         if shape == "attachment:environment" and not isinstance(obj.get("snapshot"), dict):
-            errors.append(f"{shape}.snapshot: expected object")
+            errors.append(Structural(f"{shape}.snapshot: expected object"))
         if shape == "attachment:queued_command":
             origin = obj.get("origin")
             forwarded = obj.get("forwardedIntent")
@@ -223,13 +273,15 @@ def unclassified(record: dict[str, Any]) -> list[str]:
                     or not isinstance(forwarded["lineage"], str)
                     or not forwarded["lineage"].strip()
                 ):
-                    errors.append(f"{shape}.forwardedIntent: expected lineage and source")
+                    errors.append(
+                        Structural(f"{shape}.forwardedIntent: expected lineage and source")
+                    )
             elif "forwardedIntent" in obj:
-                errors.append(f"{shape}.forwardedIntent: inconsistent origin")
+                errors.append(Structural(f"{shape}.forwardedIntent: inconsistent origin"))
         if "reportPointer" in obj and not isinstance(obj["reportPointer"], dict):
-            errors.append(f"{shape}.reportPointer: expected object")
+            errors.append(Structural(f"{shape}.reportPointer: expected object"))
         if shape == "declined:call" and not {"id", "name", "input", "message"} <= obj.keys():
-            errors.append("declined:call: expected a proposal and response")
+            errors.append(Structural("declined:call: expected a proposal and response"))
         known = SCHEMA.root.get(shape)
         if known is None:
             errors.append(f"{shape}: unknown shape")
@@ -241,19 +293,19 @@ def unclassified(record: dict[str, Any]) -> list[str]:
                 why := _violation(value, field.values)
             ):
                 errors.append(f"{shape}.{key}: {why}")
+        for prefix, parent in nested_objects(shape, obj):
+            for key in parent.keys() - _PARENTS[shape][prefix]:
+                errors.append(f"{shape}.{prefix}.{key}: unknown field")
         for key, path, spec in _NESTED.get(shape, ()):
-            if (
-                spec.values is None
-                and isinstance(obj.get(path[0]), dict)
-                and path[1] not in obj[path[0]]
-            ):
+            if path[0] not in obj or (path[0] == "origin" and obj[path[0]] is None):
                 continue
-            if (
-                path[0] in obj
-                and not (path[0] == "origin" and obj[path[0]] is None)
-                and (why := _nested(obj, path, spec.values))
-            ):
-                errors.append(f"{shape}.{key}: {why}")
+            if why := _nested(obj, path, key, spec):
+                message = f"{shape}.{key}: {why}"
+                if why in ("expected object", "missing field"):
+                    if key in _REQUIRED:
+                        errors.append(Structural(message))
+                else:
+                    errors.append(message)
     return errors
 
 

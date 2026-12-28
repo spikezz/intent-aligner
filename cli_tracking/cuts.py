@@ -2,66 +2,94 @@
 
 from __future__ import annotations
 
-from collections import deque
-from concurrent.futures import ProcessPoolExecutor
-from multiprocessing import get_context
+import ast
+import builtins
+import re
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict
 
-from intent_aligner.units import claude_units
+from cli_tracking.client import Client, Failure
 
-# Validate the sandbox response again in the parent. Arbitrary exception text must never
-# become repair feedback, even if a candidate writes a JSON object to stdout itself.
-type Diagnostic = Annotated[
-    str, StringConstraints(pattern=r"^[A-Za-z_]\w* in [\w.]+\.[\w<>]+:[0-9]+$")
-]
+_UNKNOWN = "cut failed at an unknown location"
+_LOCATION = re.compile(
+    r"([A-Za-z_]\w*) in (intent_aligner(?:\.[A-Za-z_]\w*)+):([1-9][0-9]{0,8})", re.ASCII
+)
 
 
-def diagnostic(exc: Exception) -> str:
-    """Identify the raising source line without exposing any exception text."""
-    tb = exc.__traceback__
-    kind = type(exc).__name__
-    if tb is None:
-        return f"{kind} in unknown.unknown:0"
-    while tb.tb_next:
-        tb = tb.tb_next
-    frame = tb.tb_frame
-    module = frame.f_globals.get("__name__", "")
-    return f"{kind} in {module}.{frame.f_code.co_name}:{tb.tb_lineno}"
+def _kind(name: str) -> str:
+    cls = getattr(builtins, name, None)
+    if isinstance(cls, type) and issubclass(cls, Exception) and cls.__name__ == name:
+        return name
+    return "Error"
+
+
+def diagnostic(error: Failure) -> str:
+    """The worker's message is never a public diagnostic."""
+    location = f"{_kind(error.kind)} in {error.module}:{error.line}"
+    return location if _LOCATION.fullmatch(location) else _UNKNOWN
+
+
+def verified_location(tree: Path, location: str) -> str:
+    """Derive the enclosing function from the staged source, outside the sandbox."""
+    match = _LOCATION.fullmatch(location)
+    if not match:
+        return _UNKNOWN
+    kind, module, number = match.groups()
+    path = tree.joinpath(*module.split(".")).with_suffix(".py")
+    line = int(number)
+    try:
+        if path.resolve(strict=True) != tree.resolve() / path.relative_to(tree):
+            return _UNKNOWN
+        source = path.read_text()
+        if line > len(source.splitlines()):
+            return _UNKNOWN
+        nodes = ast.walk(ast.parse(source))
+    except (OSError, ValueError, SyntaxError):
+        return _UNKNOWN
+    function = ""
+    for node in nodes:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.lineno <= line <= (
+            node.end_lineno or node.lineno
+        ):
+            function = "." + node.name
+    return f"{_kind(kind)} in {module}{function}:{line}"
 
 
 class CutFailure(BaseModel):
-    """The public explanation and its optional private counterpart."""
+    """The private counterpart is for installed-code cuts only."""
 
     model_config = ConfigDict(frozen=True)
-
-    public: Diagnostic
+    path: Path
+    public: str
     private: str | None
 
 
-def _cut(path: Path, keep_private: bool) -> CutFailure | None:
-    try:
-        deque(claude_units(path), maxlen=0)
-    except FileNotFoundError:
-        if not path.exists():
-            return None
-        raise
-    except Exception as exc:
-        return CutFailure(
-            public=diagnostic(exc),
-            private=f"{path} {type(exc).__name__}: {exc}" if keep_private else None,
-        )
-    return None
-
-
-def cut_errors(paths: tuple[Path, ...], *, keep_private: bool = False) -> list[CutFailure]:
+def cut_errors(
+    paths: Iterable[Path],
+    *,
+    keep_private: bool = False,
+    client: Client | None = None,
+    originals: dict[Path, Path] | None = None,
+) -> list[CutFailure]:
     """Collect one failure per transcript, bounding parallelism on the first scan."""
-    if len(paths) <= 2:
-        return [error for path in paths if (error := _cut(path, keep_private))]
-    with ProcessPoolExecutor(
-        max_workers=min(8, len(paths)), mp_context=get_context("spawn")
-    ) as pool:
-        results = pool.map(_cut, paths, [keep_private] * len(paths))
-        return [error for error in results if error is not None]
+
+    def run(path: Path) -> CutFailure | None:
+        error = cutters.cut(path).failure
+        if not error or (error.kind == "FileNotFoundError" and not path.exists()):
+            return None
+        original = originals[path] if originals else path
+        return CutFailure(
+            path=original,
+            public=diagnostic(error),
+            private=f"{original} {error.kind}: {error.message}" if keep_private else None,
+        )
+
+    with (
+        nullcontext(client) if client else Client() as cutters,
+        ThreadPoolExecutor(max_workers=cutters.size) as pool,
+    ):
+        return [error for error in pool.map(run, paths) if error is not None]

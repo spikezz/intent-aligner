@@ -1,4 +1,4 @@
-"""One locked nightly check, with a durable cursor advanced only on success."""
+"""One locked nightly check with per-transcript progress."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import sys
 import time
 import tomllib
 import traceback
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -19,6 +19,7 @@ from uuid import uuid4
 import attrs
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
+from cli_tracking.client import Client
 from cli_tracking.config import Config, Version, claude_home, default_config, write_atomic
 from cli_tracking.cuts import cut_errors
 from cli_tracking.install import install_cli, latest_version, prune
@@ -34,12 +35,12 @@ type Notify = Callable[[str], None]
 
 
 class State(BaseModel):
-    """The last successful scan start and all successfully processed releases."""
+    """Version attempts and completed transcript snapshots below projects."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     processed: tuple[Version, ...] = ()
-    scanned_ns: int = 0
+    files: dict[str, tuple[int, int]] = Field(default_factory=dict)
     attempts: dict[Version, int] = Field(default_factory=dict)
 
 
@@ -69,19 +70,15 @@ class Telegram:
                 raise RuntimeError("notification failed")
 
 
-def _changed(work: Path, since: int) -> Iterator[Path]:
-    projects = claude_home() / "projects"
-    synthetic = project_dir(work / "probes").name + "-"
-    for path in projects.rglob("*.jsonl"):
-        if (
-            path.relative_to(projects).parts[0].startswith(synthetic)
-            or path.is_symlink()
-            or not path.is_file()
-        ):
+def _inventory(paths: Iterable[Path]) -> dict[Path, tuple[int, int]]:
+    files = {}
+    for path in paths:
+        if path.is_symlink() or not path.is_file():
             continue
         with suppress(FileNotFoundError):
-            if path.stat().st_mtime_ns >= since:
-                yield path
+            stat = path.stat()
+            files[path] = stat.st_size, stat.st_ctime_ns
+    return files
 
 
 def _check(config: Config, progress: Progress) -> str:
@@ -101,8 +98,20 @@ def _check(config: Config, progress: Progress) -> str:
     )
     observed = Observation()
     progress.step = "扫描本地会话"
-    local = tuple(_changed(config.work_dir, state.scanned_ns))
-    observed.scan(local)
+    projects = claude_home() / "projects"
+    synthetic = project_dir(config.work_dir / "probes").name + "-"
+    inventory = _inventory(
+        path
+        for path in projects.rglob("*.jsonl")
+        if not path.relative_to(projects).parts[0].startswith(synthetic)
+    )
+    local = tuple(
+        path
+        for path, pair in inventory.items()
+        if state.files.get(str(path.relative_to(projects))) != pair
+    )
+    sizes = {path: inventory[path][0] for path in local}
+    observed.scan(local, sizes=sizes)
     result = Probe((), (), ())
     if fresh:
         progress.step = "安装隔离的命令行工具"
@@ -119,7 +128,12 @@ def _check(config: Config, progress: Progress) -> str:
             prune(Path.home() / ".cache/cc-probe")
             progress.step = "探测新版本会话"
         progress.step = "读取探测会话"
-        observed.scan(result.sessions, synthetic=True)
+        progress.probe_failures = result.failures
+        probes = _inventory(() if result.failures else result.sessions)
+        result = attrs.evolve(result, sessions=tuple(probes))
+        sizes.update({path: pair[0] for path, pair in probes.items()})
+        observed.scan(result.sessions, synthetic=True, sizes=sizes)
+    progress.manual = tuple(sorted(observed.manual))
     progress.names = len(observed.samples)
     progress.unreadable = observed.unreadable
     progress.incomplete = len(result.failed_steps)
@@ -127,11 +141,14 @@ def _check(config: Config, progress: Progress) -> str:
     ledger = Ledger.load(data).update(data, observed, latest)
     progress.step = "切分本地和探测会话"
     with (
-        visible(local, observed.hidden) as local_paths,
-        visible(result.sessions, observed.hidden) as probe_paths,
+        visible(local, observed.hidden, sizes, started) as local_paths,
+        visible(result.sessions, observed.hidden, sizes, started) as probe_paths,
+        Client() as client,
     ):
-        failures = cut_errors(local_paths, keep_private=True)
-        errors = tuple(error.public for error in [*failures, *cut_errors(probe_paths)])
+        failures = cut_errors(local_paths, keep_private=True, originals=local_paths, client=client)
+        errors = tuple(
+            error.public for error in [*failures, *cut_errors(probe_paths, client=client)]
+        )
     progress.errors = len(errors)
     attempts = dict(state.attempts)
     completed = fresh and not result.failures
@@ -140,7 +157,25 @@ def _check(config: Config, progress: Progress) -> str:
         completed = attempts[latest] >= 3
         if completed:
             progress.retired = result.failed_steps
-    idle = not fresh and not observed.samples and not observed.private_names and not errors
+    unfinished = observed.unresolved | {error.path for error in failures}
+    available = set(local_paths.values())
+
+    def checkpoint(pending: set[Path], processed: tuple[str, ...]) -> State:
+        files = {
+            str(path.relative_to(projects)): pair
+            for path, pair in inventory.items()
+            if path not in pending
+            and path not in observed.hidden
+            and (path not in sizes or path in available)
+            and path.is_file()
+            and not path.is_symlink()
+        }
+        return State(processed=processed, files=files, attempts=attempts)
+
+    partial = checkpoint(unfinished, state.processed)
+    if partial != state:
+        write_atomic(cursor, partial.model_dump_json(indent=2) + "\n")
+    idle = not fresh and not observed.samples and not observed.hidden and not errors
     if not idle:
         absent = (
             ledger.versions.get(previous, {}).keys() - ledger.versions.get(latest, {}).keys()
@@ -166,12 +201,11 @@ def _check(config: Config, progress: Progress) -> str:
             result,
             errors,
             local,
+            sizes,
+            started,
         )
         progress.step = "保存检查报告"
         write_atomic(path, report.markdown())
-        if result.failures:
-            progress.step = "确认探测会话已完成一轮对话"
-            raise RuntimeError(", ".join(result.failures)) from result.error
         if observed.samples or errors:
             progress.step = "准备代码工作目录"
             config.work_dir.mkdir(parents=True, exist_ok=True)
@@ -180,12 +214,11 @@ def _check(config: Config, progress: Progress) -> str:
             progress.unsure = 0
             progress.pr = "无需改动代码，本次未更新 PR 或运行 CI。"
     progress.step = "保存检查进度"
-    updated = State(
-        processed=(*state.processed, latest) if completed else state.processed,
-        scanned_ns=state.scanned_ns if observed.private_names else started,
-        attempts=attempts,
-    )
+    updated = checkpoint(set(), (*state.processed, latest) if completed else state.processed)
     write_atomic(cursor, updated.model_dump_json(indent=2) + "\n")
+    if result.failures:
+        progress.step = "确认探测会话已完成一轮对话"
+        raise RuntimeError(", ".join(result.failures)) from result.error
     return progress.success(idle=idle)
 
 
@@ -224,8 +257,11 @@ def _locked(config: Config, notify: Notify, progress: Progress) -> int:
         try:
             progress.step = "重发上次未送达的通知"
             for pending in sorted(data.glob("pending-*.txt")):
-                notify(pending.read_text())
-                pending.unlink()
+                try:
+                    notify(pending.read_text())
+                    pending.unlink()
+                except Exception as exc:
+                    _log(data, exc)
             progress.step = "清理中断的工作目录"
             for folder in config.work_dir.glob(REVIEW_PREFIX + "*"):
                 if not folder.is_symlink() and folder.is_dir() and not folder.is_mount():

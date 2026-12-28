@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import ast
 import os
+from collections import Counter
 from collections.abc import Iterator, Set
 from pathlib import Path
+
+import attrs
 
 from cli_tracking.agent import Rejected
 from intent_aligner.claude_schema import Classification, Schema, Shape
@@ -44,24 +47,68 @@ def quarantine(tree: Path) -> None:
             path.rename(target)
 
 
-def functions(source: str, path: str) -> dict[str, str]:
-    """Index tests by source file and enclosing classes, ignoring layout changes."""
-    result = {}
+_SKIPS = {"skip", "skipif", "xfail", "importorskip", "pytestmark", "__test__"}
 
-    def visit(nodes: list[ast.stmt], prefix: str) -> None:
+
+@attrs.frozen
+class _Tests:
+    functions: dict[str, str]
+    statements: Counter[str]
+    additions: Counter[str]
+    skips: Counter[str]
+
+
+def _tests(source: str, path: str) -> _Tests:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        raise Rejected(f"Invalid test source {path} at line {exc.lineno}") from exc
+    skips = Counter(
+        name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name | ast.Attribute)
+        and (name := node.id if isinstance(node, ast.Name) else node.attr) in _SKIPS
+    )
+    functions: dict[str, str] = {}
+
+    def visit(nodes: list[ast.stmt], prefix: str) -> list[ast.stmt]:
+        # A changed method is reported by qualified name, without flagging its enclosing class.
+        remaining = []
         for node in nodes:
             if isinstance(node, ast.ClassDef):
-                visit(node.body, prefix + "::" + node.name)
+                node.body = visit(node.body, prefix + "::" + node.name)
             elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith(
                 "test"
             ):
-                result[prefix + "::" + node.name] = ast.dump(node)
+                functions[prefix + "::" + node.name] = ast.dump(node)
+                continue
+            remaining.append(node)
+        return remaining
 
-    try:
-        visit(ast.parse(source).body, path)
-    except SyntaxError as exc:
-        raise Rejected(f"Invalid test source {path} at line {exc.lineno}") from exc
-    return result
+    body = visit(tree.body, path)
+    statements = Counter(map(ast.dump, body))
+    additions = Counter(
+        ast.dump(node)
+        for node in body
+        if not isinstance(
+            node,
+            ast.Import | ast.ImportFrom | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
+        )
+    )
+    return _Tests(functions, statements, additions, skips)
+
+
+def test_changes(path: str, before: str | None, after: str) -> list[str]:
+    """Compare each file against the review start, including new skip markers."""
+    old, new = _tests(before or "", path), _tests(after, path)
+    if increased := new.skips - old.skips:
+        raise Rejected(f"Increased skip identifiers in {path}: {sorted(increased)}")
+    if lost := old.functions.keys() - new.functions.keys():
+        raise Rejected(f"Missing test functions: {sorted(lost)}")
+    changed = [name for name, value in old.functions.items() if new.functions[name] != value]
+    if before is not None and (old.statements - new.statements or new.additions - old.additions):
+        changed.append(f"{path}::<module>")
+    return changed
 
 
 type Entries = dict[str, Shape | Classification]
@@ -79,7 +126,9 @@ def _allowed(old: Classification, new: Classification, unresolved: bool) -> bool
     if new.handling not in (old.handling, "captured"):
         return False
     previous, current = old.values, new.values
-    if previous == current:
+    if previous == current or (
+        previous == "text" and new.handling == "captured" and current is None
+    ):
         return True
     if not unresolved:
         return False

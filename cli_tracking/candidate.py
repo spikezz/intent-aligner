@@ -2,21 +2,22 @@
 
 from __future__ import annotations
 
-import json
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
-from typing import Self
+from typing import Any, Literal, Self
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from cli_tracking.captured import Findings, by_size, check
-from cli_tracking.cuts import Diagnostic, cut_errors
+from cli_tracking.client import Client, Failure
+from cli_tracking.cuts import cut_errors
 from cli_tracking.transcripts import encode_line, record_lines, resolve, visible
-from intent_aligner.claude_schema import SCHEMA, objects
+from intent_aligner.claude_schema import SCHEMA, nested_objects, objects
 from intent_aligner.jsonl import Record
-from intent_aligner.units import claude_units
 
 
 class Request(BaseModel):
@@ -25,6 +26,8 @@ class Request(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     probes: tuple[Path, ...]
     local: tuple[Path, ...]
+    sizes: dict[Path, int]
+    started_ns: int
     hidden: dict[Path, frozenset[int]]
     captured: frozenset[str]
     repeats: frozenset[str]
@@ -34,99 +37,139 @@ class Request(BaseModel):
     @model_validator(mode="after")
     def relative(self) -> Self:
         """Keep all transcript lookups under projects."""
-        for path in (*self.probes, *self.local, *self.hidden):
+        paths = set(self.probes) | set(self.local)
+        if (
+            self.sizes.keys() != paths
+            or not self.hidden.keys() <= paths
+            or any(size < 0 for size in self.sizes.values())
+        ):
+            raise ValueError("invalid project inventory")
+        for path in paths:
             if path.is_absolute() or ".." in path.parts or path.suffix != ".jsonl":
                 raise ValueError("invalid project path")
         return self
+
+
+type Kind = Literal["field", "nested", "value", "type"]
+
+
+class Control(BaseModel):
+    """Identify a failed control without exporting the mutation or error text."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    kind: Kind
+    shape: str
 
 
 class Result(BaseModel):
     """Only filtered errors and field outcomes may cross this boundary."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
-    errors: tuple[Diagnostic, ...]
-    strict: bool
+    errors: tuple[str, ...]
+    control: Control | None = None
     findings: Findings | None
 
 
-def _break_enumeration(row: Record, token: str) -> str | None:
-    for shape, obj in objects(row.data):
-        definition = SCHEMA.root.get(shape)
-        if definition is None:
+_ENUMS = {
+    shape: [key for key, field in spec.fields.items() if isinstance(field.values, list)]
+    for shape, spec in SCHEMA.root.items()
+}
+
+
+def _trials(
+    shape: str, obj: dict[str, Any], token: str, seen: set[str]
+) -> Iterator[tuple[Kind, dict[str, Any], str, str]]:
+    if shape not in seen:
+        seen.add(shape)
+        yield "field", obj, token, f"{shape}.{token}: unknown field"
+    category = shape.partition(":")[0]
+    if category in ("record", "attachment", "system", "block") and category not in seen:
+        seen.add(category)
+        key = "subtype" if category == "system" else "type"
+        yield "type", obj, key, f"{shape.rpartition(':')[0]}:{token}: unknown shape"
+    for prefix, parent in nested_objects(shape, obj):
+        name = f"{shape}.{prefix}"
+        if name not in seen:
+            seen.add(name)
+            yield "nested", parent, token, f"{name}.{token}: unknown field"
+    for field in _ENUMS.get(shape, ()):
+        name = f"{shape}.{field}"
+        if name in seen:
             continue
-        for key, field in definition.fields.items():
-            if not isinstance(field.values, list):
+        for path, _ in resolve(obj, field):
+            seen.add(name)
+            target = obj
+            for part in path[:-1]:
+                target = target[part]
+            # The schema deliberately omits offending values from its messages.
+            yield "value", target, path[-1], f"{name}: outside enumeration"
+            break
+
+
+def _detected(error: Failure, expected: str) -> bool:
+    return (
+        error.kind == "ValueError"
+        and "unclassified" in error.message.lower()
+        and expected in error.message
+    )
+
+
+def _mutations(
+    path: Path, seen: set[str], token: str
+) -> Iterator[tuple[Control, str, Record, list[Record]]]:
+    for _, group in record_lines(path):
+        for row in group:
+            if "type" not in row.data:
                 continue
-            for path, _ in resolve(obj, key):
-                parent = obj
-                for part in path[:-1]:
-                    parent = parent[part]
-                parent[path[-1]] = token
-                return f"{shape}.{key}: outside enumeration"
-    return None
+            for shape, obj in objects(row.data):
+                for kind, parent, key, expected in _trials(shape, obj, token, seen):
+                    original = parent.get(key)
+                    parent[key] = token
+                    yield Control(kind=kind, shape=shape), expected, row, group
+                    if key == token:
+                        del parent[key]
+                    else:
+                        parent[key] = original
 
 
-def _unknown(path: Path) -> bool | None:
+def _unknown(client: Client, paths: tuple[Path, ...]) -> Control | None:
+    seen: set[str] = set()
     token = "unknown_" + uuid4().hex
-    checked_names = False
-    with path.open("rb") as source:
-        lines = list(source)
     with tempfile.TemporaryDirectory() as directory:
-        target = Path(directory) / path.name
-
-        def rejected(expected: str) -> bool:
-            with target.open("wb") as stream:
-                stream.writelines(lines)
-            try:
-                list(claude_units(target))
-            except ValueError as exc:
-                return "unclassified" in str(exc).lower() and expected in str(exc)
-            except Exception:
-                return False
-            return False
-
-        for index, group in record_lines(path):
-            for row in group:
-                if "type" not in row.data:
-                    continue
-                if not checked_names:
-                    lines.append(b"\n" + json.dumps({"type": token}).encode() + b"\n")
-                    if not rejected(f"record:{token}: unknown shape"):
-                        return False
-                    lines.pop()
-                    original = lines[index]
-                    row.data[token] = True
-                    lines[index] = encode_line(group)
-                    if not rejected(f".{token}: unknown field"):
-                        return False
-                    del row.data[token]
-                    lines[index] = original
-                    checked_names = True
-                if expected := _break_enumeration(row, token):
-                    lines[index] = encode_line(group)
-                    return rejected(expected)
+        for path in paths:
+            target = Path(directory) / path.name
+            with suppress(FileNotFoundError):
+                for control, expected, row, group in _mutations(path, seen, token):
+                    target.write_bytes(encode_line([row]))
+                    error = client.cut(target).failure
+                    if error and not _detected(error, expected):
+                        # A single record can lack a preceding tool call or delivery.
+                        with path.open("rb") as source, target.open("wb") as stream:
+                            for line, raw in enumerate(source):
+                                stream.write(encode_line(group) if line == row.line else raw)
+                        error = client.cut(target).failure
+                    if not error or not _detected(error, expected):
+                        return control
     return None
 
 
 def verify(request: Request, directory: Path) -> Result:
-    """Check baseline cuts and unknown types, fields and enumeration values before accepting any proof."""
+    """Check all baseline cuts and controls before accepting any proof."""
     probes = [directory / p for p in request.probes]
     local = [directory / p for p in request.local]
     hidden = {directory / p: lines for p, lines in request.hidden.items()}
-    with visible(probes, hidden) as first, visible(local, hidden) as rest:
-        paths = first + rest
-        errors = cut_errors(paths)
+    sizes = {directory / p: size for p, size in request.sizes.items()}
+    with (
+        visible(probes, hidden, sizes, request.started_ns) as first,
+        visible(local, hidden, sizes, request.started_ns) as rest,
+        Client() as client,
+    ):
+        paths = (*first, *rest)
+        errors = cut_errors(paths, client=client)
         if errors:
-            return Result(errors=tuple(e.public for e in errors), strict=True, findings=None)
-        for path in paths:
-            try:
-                strict = _unknown(path)
-            except FileNotFoundError:
-                continue
-            if strict is False:
-                return Result(errors=(), strict=False, findings=None)
-            if strict:
-                break
+            return Result(errors=tuple(e.public for e in errors), findings=None)
+        if control := _unknown(client, paths):
+            return Result(errors=(), control=control, findings=None)
         findings = check(
             first,
             by_size(rest),
@@ -134,8 +177,9 @@ def verify(request: Request, directory: Path) -> Result:
             set(request.bookkeeping),
             request.repeats,
             request.shapes,
+            client=client,
         )
-        return Result(errors=(), strict=True, findings=findings)
+        return Result(errors=(), findings=findings)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Owner-facing progress. Only fixed labels, counts, release numbers and PR links go here."""
+"""Owner-facing progress without session text."""
 
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ class Progress:
     incomplete: int = 0
     retired: tuple[str, ...] = ()
     private_names: int = 0
+    manual: tuple[str, ...] = ()
+    probe_failures: tuple[str, ...] = ()
     local_log: str = ""
     failure_log: str = ""
     interrupted: bool = False
@@ -39,6 +41,16 @@ class Progress:
             parts.append(f"{self.unreadable} 行无法读取")
         if self.incomplete:
             parts.append(f"{self.incomplete} 个探测步骤未完成")
+        for failure in self.probe_failures:
+            parts.append(
+                {
+                    "No finished interactive turn": "交互式探测未完成一轮对话",
+                    "Print command failed": "非交互式探测命令失败",
+                    "No finished print turn": "非交互式探测未完成一轮对话",
+                }.get(failure, "探测会话失败")
+            )
+        if self.manual:
+            parts.append("需要人工处理 " + "、".join(self.manual))
         if self.private_names:
             parts.append(f"{self.private_names} 个非公开名称，请在 {self.local_log} 中查看")
         if self.retired:
@@ -73,6 +85,6 @@ class Progress:
         message = f"{subject} 检查完成。{self._findings()}{self.pr}"
         if self.ready:
             message += "请审阅改动，回复“同意”后才会合并。"
-        elif not self.private_names and not self.retired:
+        elif not self.private_names and not self.retired and not self.manual:
             message += "本次无需操作。"
         return message + (f"\n{self.url}" if self.url else "")
