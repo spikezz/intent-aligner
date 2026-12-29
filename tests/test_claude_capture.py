@@ -2622,3 +2622,14 @@ def test_malformed_hunk_lines(lines: object) -> None:
     diff = _bash_diff()
     diff["files"][0]["hunks"][0]["lines"] = lines
     assert any("lines" in error for error in unclassified(_result("ok", bashEditDiff=diff)))
+
+
+def test_counters_added_late_in_a_session() -> None:
+    """Only long sessions write these fields. Prose in them must still fail."""
+    position = {"after": {"tool_name": "Bash", "tool_use_id": "call-1"}, "total": 3}
+    tracking = {"type": "data-flow-records", "v": 1, "sessionId": "s", "records": []}
+    cost = {"type": "cost-state", "sessionId": "s"}
+    assert not unclassified(tracking | {"delta": position})
+    assert not unclassified(cost | {"modelCallCostUSD": 0.25})
+    assert unclassified(tracking | {"delta": {"after": "words that nobody captured"}})
+    assert unclassified(cost | {"modelCallCostUSD": "words that nobody captured"})
