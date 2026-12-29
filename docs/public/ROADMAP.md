@@ -4,26 +4,26 @@ Status: **a proposal for the maintainer to accept, change or drop. Nothing here 
 
 ## The gap
 
-Tools that record what coding agents do already exist. None of them says whether the agent did what the person asked.
+Tools that record what coding agents do already exist. As far as we can tell, none of them models what the person asked for and checks the agent's work against it.
 
-- **AgentPlay** (Entelligence AI) replays Claude Code and Codex sessions locally for free. It shows the agent's actions; it does not model what the person wanted.
+- **AgentPlay** (Entelligence AI) replays Claude Code and Codex sessions locally. It shows the agent's actions; it does not model what the person wanted.
 - **TraceRoot** (YC S25) traces agents in production and runs LLM detectors over each trace. Its verdict is per trace: did the task succeed or not.
 
-Intent Aligner extracts the intents themselves, the person's and the agent's, links them to the observations that satisfied or blocked them, and points every edge back to the transcript. "The agent misunderstood the request at turn 12" is a question only an intent graph can answer.
+Intent Aligner extracts the intents themselves, the person's and the agent's, links them to the observations that satisfied or blocked them, and points every edge back to the transcript. "The agent misunderstood the request at turn 12" is a question this graph is built to answer.
 
 ## Scope of the free local tool (this repository)
 
-Everything that works for one person on one machine stays open source:
+The proposal is that everything that works for one person on one machine stays in this repository, as you decide:
 
 - extraction, intent graphs and the replay page, as today;
 - **planned:** a Claude Code plugin that cuts every session into units automatically and builds the intent graph at session end with the backend the user chooses (the pull request for it, #4, is not merged yet);
 - **planned:** the same automation for Codex later.
 
-Nothing leaves the machine unless the user picks a cloud model backend.
+The tool runs on the user's machine; the model backend is the user's choice.
 
 ## An open idea: a hosted team version
 
-Both neighbours give the single-user tool away and offer a team layer on top. A similar layer for Intent Aligner is an idea, not a plan. If it ever exists, it would be built only on graphs that users choose to upload, and could include:
+A team layer on top of the local tool is an idea, not a plan. If it ever exists, it would be built only on graphs that users choose to upload, and could include:
 
 - a shared view of where agents missed intent across a team: which requests get misread, by which agent and model;
 - alerts when a session drifts from what was asked;
