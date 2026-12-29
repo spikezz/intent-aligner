@@ -22,20 +22,21 @@ function connectedRules(standing, links) {
   for (const id of reached) for (const next of neighbors.get(id)) reached.add(next);
   return reached;
 }
-function showStanding(standing, reached) {
-  const list = document.getElementById("standing");
+/* The graph draws only the connected rules and system messages. The list under it names all of them. */
+function listConnected(listId, nodes, reached) {
+  const list = document.getElementById(listId);
   list.replaceChildren();
-  for (const [id, n] of Object.entries(standing.nodes)) {
+  for (const [id, n] of Object.entries(nodes)) {
     const row = document.createElement("li");
     row.textContent = [n.id ?? id, n.label, n.name, n.heading, reached.has(id) ? "已连接" : "未连接"].filter(Boolean).join(" · ");
     list.append(row);
   }
   return list.childElementCount - reached.size;
 }
-function graphCounts(elements, hidden) {
+function graphCounts(elements, hiddenRules, hiddenMessages) {
   const nodes = elements.filter(x => x.group === "nodes" && x.data.h !== undefined).length;
   const edges = elements.filter(x => x.group === "edges").length;
-  return `（${nodes} 个节点，${edges} 条边${hidden ? "；另有 " + hidden + " 条常驻规则没有连接，未画出" : "；未连接的常驻规则 0 条"}）`;
+  return `（${nodes} 个节点，${edges} 条边；另有 ${hiddenRules} 条常驻规则和 ${hiddenMessages} 条系统消息没有连接，未画出）`;
 }
 function nodeDetails(n) {
   const calls = n.approved_tool_use_ids;

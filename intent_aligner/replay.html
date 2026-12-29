@@ -78,6 +78,7 @@ a.jump, a.nid, .summary td.pick { color: var(--signal); cursor: pointer; text-de
 .legend .unsentKey:first-child, .legend .sw + .unsentKey { margin-left: 10px; }
 .legend span.sw { display: inline-block; width: 10px; height: 10px; margin: 0 4px 0 10px; vertical-align: -1px; border-radius: 2px; }
 .head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.show { font-size: 12px; white-space: nowrap; }
 .relayout { margin-left: auto; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 4px; padding: 2px 9px; cursor: pointer; font: inherit; font-size: 12px; }
 .badge { display: inline-block; padding: 0 6px; border-radius: 3px; font-size: 12px; color: #fff; }
 .verdict-revised { background:var(--muted); } .verdict-confirmed, .verdict-accepted { background: var(--ok); } .verdict-rejected { background: var(--warn); } .verdict-failed { background: var(--bad); } .verdict-skip { background: var(--muted); }
@@ -189,11 +190,12 @@ html:fullscreen #bench { flex: 1; height: auto !important; resize: none; }
     <div id="dag"></div>
   </details>
   <section class="box" id="gbox">
-    <div class="head"><span class="ftitle" id="gtitle"></span><button id="relayout" class="relayout">重新自动排版</button><button id="fullscreen" class="relayout"></button></div>
+    <div class="head"><span class="ftitle" id="gtitle"></span><label class="show"><input type="checkbox" id="show-standing" checked>显示常驻规则</label><label class="show"><input type="checkbox" id="show-messages" checked>显示系统消息</label><button id="relayout" class="relayout">重新自动排版</button><button id="fullscreen" class="relayout"></button></div>
     <div class="legend"><span>实线框和实线边：已经写入存储</span> · <span>已采纳的 S 回答立即显示连接</span> · <span>粗框：这次调用 header 里的候选</span> · <span>虚线大框：一个 topic，框内左边是一条边都没有的节点</span> · <span>“当前单元的意图”框：header 里还没有登记进图谱的内容</span> · <span style="color:#168254">绿色虚线：这次调用的回答</span> · <span style="color:var(--warn)">橙色边：这次调用展开了依据</span> · <span style="color:var(--I)">I 用户的意图</span> · <span style="color:var(--A)">I AI 的意图</span> · <span style="color:var(--S)">R 系统意图（常驻）</span> · <span style="color:var(--G)">G 工具调用的聚合</span> · <span style="color:var(--O)">O 环境观测（工具结果）</span> · <span style="color:var(--M)">O 系统消息</span> · <span style="color:var(--O)">红色点线 validates：聚合的观测检验这个聚合的意图所带的预期</span></div>
     <div id="benchwrap"><div id="bench"></div><canvas id="minimap" hidden></canvas><div id="cammode" hidden>自由镜头 · 按 F 跟随</div></div>
     <p id="gnote"></p>
     <details><summary>全部常驻规则</summary><ul id="standing"></ul></details>
+    <details><summary>全部系统消息</summary><ul id="messages"></ul></details>
   </section>
   <section class="box" id="callbox">
     <div class="head"><span class="badge" id="badge"></span><span class="ftitle" id="ftitle"></span><span id="verdict"></span></div>
@@ -1275,6 +1277,8 @@ function ensureGraph() {
   /* The box changes size, so the camera takes its shot again. */
   listen(document, "fullscreenchange", () => {
     fullscreenLabel(); syncFullscreenBoxes(); cameraKey = ""; followCamera(); });
+  /* A focused checkbox would swallow the keys that step through the frames. */
+  for (const id of ["show-standing", "show-messages"]) $(id).onchange = e => { e.target.blur(); draw(); };
   $("relayout").onclick = () => {
     record();
     delete dragged[shownTopic];
@@ -1382,16 +1386,18 @@ function frameGraph(record, header, reply, call, job) {
   const {standing, system, ...graphs} = record.graphs;
   /* During a live call the header can already name a graph missing from the checkpoint. */
   for (const [topic, g] of Object.entries(supplied)) graphs[topic] ??= g;
-  if (system || header?.system_messages) {
-    const nodes = {...system?.nodes};
-    for (const [id, message] of Object.entries(header?.system_messages ?? {}))
-      nodes[id] ??= {type: "observation", ...message};
-    graphs.system = {nodes, edges: system?.edges ?? []};
-  }
-  const links = Object.values(graphs).flatMap(g => g.edges).concat(record.links);
+  const messages = {...system?.nodes};
+  for (const [id, message] of Object.entries(header?.system_messages ?? {}))
+    messages[id] ??= {type: "observation", ...message};
+  const links = Object.values(graphs).concat(system ?? []).flatMap(g => g.edges).concat(record.links);
+  /* The answer's own edges count too, or an edge the call has just named would have no start to be drawn from. */
+  const starts = new Set([...links, ...(Array.isArray(reply?.edges) ? reply.edges : [])].map(e => e?.from));
+  const linked = Object.entries(messages).filter(([id]) => starts.has(id));
+  graphs.system = {nodes: $("show-messages").checked ? Object.fromEntries(linked) : {}, edges: system?.edges ?? []};
   const reached = connectedRules(standing, links);
-  const hidden = showStanding(standing, reached);
-  graphs.standing = {nodes: Object.fromEntries(Object.entries(standing.nodes).filter(([id]) => reached.has(id))),
+  const hidden = [listConnected("standing", standing.nodes, reached),
+    listConnected("messages", messages, new Set(linked.map(([id]) => id)))];
+  graphs.standing = {nodes: Object.fromEntries(Object.entries(standing.nodes).filter(([id]) => $("show-standing").checked && reached.has(id))),
     edges: standing.edges.filter(e => reached.has(e.from))};
   function group(id, label) {
     if (groups.has(id)) return;
@@ -1555,7 +1561,7 @@ function drawBench(f, job) {
     : k >= 0 && !g ? "这个单元还没有落盘，显示它开始前的图谱"
     : k >= 0 && !committed ? "本单元的改动在提交的那一帧画出，现在显示它开始前的图谱"
     : own ? "本单元不改动图谱" : "到这一帧为止的图谱";
-  $("gtitle").textContent = `图谱${graphCounts(elements, hidden)} · ${state}` +
+  $("gtitle").textContent = `图谱${graphCounts(elements, ...hidden)} · ${state}` +
     `${expanded ? `，橙色的 ${expanded} 条边是这次调用展开了依据的` : ""}${!answered ? "" : valid(c) ? "，绿色虚线是这次调用的回答" : `，红色虚线是这次调用${VERDICT_NAMES[c.verdict]}的回答`}`;
   /* A node opening or closing changes its height, which needs a new layout, so the open state is part of the shape. */
   const shape = JSON.stringify(elements.map(x => x.data.id + "@" + (x.data.parent ?? "") + (/\bopen\b/.test(x.classes ?? "") ? "@open" : "")).sort());
