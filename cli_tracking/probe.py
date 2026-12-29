@@ -128,6 +128,11 @@ def _prepare(workdir: Path) -> None:
     )
 
 
+def _asks_for_trust(output: bytes) -> bool:
+    """The CLI may draw the gaps between words as cursor moves instead of spaces."""
+    return b"Trustthisfolder?" in re.sub(rb"\x1b\[[0-9;?]*[@-~]|\s", b"", output)
+
+
 def _drain(fd: int, log: Path) -> None:
     trusted = False
     tail = b""
@@ -144,8 +149,8 @@ def _drain(fd: int, log: Path) -> None:
             # The first run in a new folder asks whether to trust it, with "No, exit"
             # preselected; the folder is ours, so move down to "Yes" and confirm.
             # The list wraps around, so a second Down after a redraw would select "No" again.
-            tail = tail[-64:] + chunk
-            if not trusted and b"Trust this folder?" in tail:
+            tail = tail[-512:] + chunk
+            if not trusted and _asks_for_trust(tail):
                 trusted = True
                 # Keys sent right after the dialog draws, or 0.5 s apart, leave the CLI
                 # exiting untrusted; 2 s before and between them works (2.1.357).

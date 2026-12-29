@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from intent_aligner import claude, corpus
+from intent_aligner import claude, corpus, turns
 from intent_aligner.claude_schema import conversation_payload, unclassified
 from intent_aligner.jsonl import Record, read_jsonl
 from intent_aligner.merge import Source, merge
@@ -490,6 +490,433 @@ def test_queue_fallback_is_addressable_across_parts(tmp_path: Path, op: str) -> 
         path, 1 if op == "remove" else 0, None, item.source.uuid, tmp_path / "part", None, "test"
     )
     assert list(claude_units(part)) == [item] and record_line(part, item.source.uuid) == 0
+
+
+def test_host_prompt_preserves_all_text_in_one_system_observation(tmp_path: Path) -> None:
+    reminder = "<system-reminder>context</system-reminder>"
+    prompt = _claude_user("h", [_text(reminder), _text("resume")], hostSaysNotTyped=True)
+
+    (item,) = claude_units(_write(tmp_path, prompt))
+
+    assert isinstance(item, Observation) and item.origin == "system"
+    assert (
+        item.text
+        == f"Message from the host application, not typed by a person:\n{reminder}\nresume"
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"hostSaysNotTyped": True, "origin": {"kind": "human"}},
+        {"hostSaysNotTyped": True, "origin": {"kind": "channel"}},
+        {"hostSaysNotTyped": False},
+    ],
+)
+def test_host_flag_preserves_user_authorship(tmp_path: Path, fields: Row) -> None:
+    (item,) = claude_units(_write(tmp_path, _claude_user("u", "hello", **fields)))
+
+    assert isinstance(item, UserMessage) and item.body == "hello"
+
+
+@pytest.mark.parametrize("operations", [("enqueue", "dequeue"), ("enqueue",)])
+def test_host_delivery_consumes_the_enqueue(tmp_path: Path, operations: tuple[str, ...]) -> None:
+    path = _write(
+        tmp_path,
+        *(_queue(op, "resume") for op in operations),
+        _claude_user("h", "resume", hostSaysNotTyped=True),
+    )
+
+    (item,) = claude_units(path)
+
+    assert isinstance(item, Observation) and item.origin == "system"
+    assert item.source.uuid == "h"
+    assert item.text == "Message from the host application, not typed by a person:\nresume"
+
+
+_COMMAND_ROW = "<command-name>/foo</command-name><command-args>a</command-args>"
+
+
+@pytest.mark.parametrize(
+    ("typed", "recorded"),
+    [
+        ("resume", "resume"),
+        ("/compact", "/compact"),
+        ("/foo a", _COMMAND_ROW),
+        ("!ls", "<bash-input>ls</bash-input>"),
+        ("resume", "<system-reminder>ctx</system-reminder>\nresume"),
+        ("resume", "resume\n<system-reminder>ctx</system-reminder>"),
+        ("<task>go</task>", "<task>go</task>"),
+        ("/goal ship it", "/goal ship it"),
+    ],
+)
+def test_echoes_of_a_host_prompt_are_not_the_users(
+    tmp_path: Path, typed: str, recorded: str
+) -> None:
+    path = _write(
+        tmp_path,
+        _queue("enqueue", typed),
+        _queue("dequeue"),
+        _claude_user("h", recorded, hostSaysNotTyped=True),
+        {"type": "last-prompt", "sessionId": "s", "lastPrompt": typed},
+    )
+
+    (item,) = claude_units(path)
+
+    assert isinstance(item, Observation) and item.source.uuid == "h"
+
+
+@pytest.mark.parametrize("status_first", [True, False])
+def test_the_status_of_a_host_goal_is_not_the_users(tmp_path: Path, status_first: bool) -> None:
+    goal = _claude_user("h", "/goal ship it", hostSaysNotTyped=True)
+    status = _attachment("goal_status", uuid="g", condition="ship it", met=False, sentinel=True)
+
+    rows = (status, goal) if status_first else (goal, status)
+
+    items = list(claude_units(_write(tmp_path, *rows)))
+
+    assert [item.source.uuid for item in items] == ["h"] and isinstance(items[0], Observation)
+
+
+def test_image_source_after_a_host_prompt_raises(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        _claude_user("u", "look"),
+        _claude_user("h", "resume", hostSaysNotTyped=True, parentUuid="u"),
+        _claude_user("i", "[Image: source: /demo.png]", isMeta=True, parentUuid="h"),
+    )
+
+    with pytest.raises(ValueError, match="follows no user message"):
+        list(claude_units(path))
+
+
+@pytest.mark.parametrize("origin", [None, "human", "channel"])
+@pytest.mark.parametrize(
+    ("marks", "host"),
+    [
+        ("hostSaysNotTyped", True),
+        ("appContinue", True),
+        ("textNotTyped", True),
+        ("mayNotBeTyped", False),
+        ("mayBeFromLink", False),
+        ("textNotTyped mayNotBeTyped", False),
+        ("appContinue hostSaysNotTyped", True),
+    ],
+)
+def test_prompt_marks(tmp_path: Path, marks: str, host: bool, origin: str | None) -> None:
+    """Explicit senders take precedence over the app's input flags."""
+    row = _claude_user("u", "go", **dict.fromkeys(marks.split(), True))
+    if origin:
+        row["origin"] = {"kind": origin}
+    path = _write(tmp_path, _queue("enqueue", "go"), _queue("dequeue"), row)
+    (item,) = claude_units(path)
+    if host and not origin:
+        assert isinstance(item, Observation) and item.origin == "system"
+        assert item.text == "Message from the host application, not typed by a person:\ngo"
+    else:
+        assert isinstance(item, UserMessage) and item.body == "go"
+
+
+def _span(author: str, start: int, end: int, block: int = 0) -> Row:
+    return {"author": author, "block": block, "from": start, "to": end, "sum": "hash"}
+
+
+_APP = "Text in the user's message written by the app:\n"
+_OTHER = "Text in the user's message written by someone else:\n"
+
+
+@pytest.mark.parametrize("author, prefix", [("app", _APP), ("other", _OTHER), ("pressed", "")])
+def test_author_whole_block(tmp_path: Path, author: str, prefix: str) -> None:
+    """Surrounding spaces alone do not leave a user message behind."""
+    row = _claude_user("u", [_text(" go ")], textAuthors=[_span(author, 1, 3)])
+    (item,) = claude_units(_write(tmp_path, row))
+    if prefix:
+        assert isinstance(item, Observation) and item.origin == "system"
+        assert item.text == prefix + "go"
+    else:
+        assert isinstance(item, UserMessage) and item.body == " go "
+
+
+def test_author_spans_in_reading_order(tmp_path: Path) -> None:
+    """Block numbers include images and spans may arrive out of order."""
+    reminder = "<system-reminder>ctx</system-reminder>"
+    blocks = [_text(reminder), _text("intro"), {"type": "image"}, _text("see A and B.")]
+    spans = [_span("other", 10, 11, 3), _span("app", 0, 5, 1), _span("app", 4, 5, 3)]
+    row = _claude_user("u", blocks, origin={"kind": "human"}, textAuthors=spans)
+    assert _texts(list(claude_units(_write(tmp_path, row)))) == [
+        ("observation", reminder),
+        ("observation", _APP + "intro"),
+        ("user_message", "see [text by the app] and [text by someone else]."),
+        ("observation", _APP + "A"),
+        ("observation", _OTHER + "B"),
+    ]
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_author_delivery_and_echoes(tmp_path: Path, queued: bool) -> None:
+    """Only the full submission consumes a queue entry, and both readings are known."""
+    full, kept = "read this now", "read [text by someone else] now"
+    spans = [_span("other", 5, 9)]
+    row = _queued(full, textAuthors=spans) if queued else _claude_user("u", full, textAuthors=spans)
+    path = _write(
+        tmp_path,
+        _queue("enqueue", full),
+        _queue("dequeue"),
+        row,
+        *({"type": "last-prompt", "sessionId": "s", "lastPrompt": s} for s in (full, kept)),
+    )
+    message, note = claude_units(path)
+    assert isinstance(message, UserMessage) and message.body == kept and message.queued == queued
+    assert (
+        isinstance(note, Observation) and note.origin == "system" and note.text == _OTHER + "this"
+    )
+    assert list(turns.human_prompts(path)) == [message]
+
+
+def test_author_delivery_consumed_once(tmp_path: Path) -> None:
+    """A separate enqueue matching the placeholder is still undelivered."""
+    full, kept = "see it", "see [text by the app]"
+    row = _claude_user("u", full, textAuthors=[_span("app", 4, 6)])
+    path = _write(tmp_path, _queue("enqueue", full), _queue("enqueue", kept), row)
+    draft, message, _ = claude_units(path)
+    assert isinstance(draft, UserMessage) and draft.body == kept and not draft.delivered
+    assert isinstance(message, UserMessage) and message.body == kept and message.delivered
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_author_goal_status(tmp_path: Path, first: bool) -> None:
+    """The status can repeat the goal on either side without consuming another draft."""
+    full = "/goal ship it"
+    goal = _claude_user("u", full, textAuthors=[_span("app", 11, 13)])
+    status = _attachment("goal_status", condition="ship it", met=False, sentinel=True)
+    rows = (status, goal) if first else (goal, status)
+    path = _write(tmp_path, _queue("enqueue", full), _queue("enqueue", full), *rows)
+    draft, *items = claude_units(path)
+    assert isinstance(draft, UserMessage) and draft.body == full and not draft.delivered
+    assert _texts(items) == [
+        ("user_message", "/goal ship [text by the app]"),
+        ("observation", _APP + "it"),
+    ]
+
+
+def test_author_image_source(tmp_path: Path) -> None:
+    """The remaining user text owns the pasted image."""
+    row = _claude_user("u", "see it", textAuthors=[_span("app", 4, 6)])
+    image = _claude_user("i", "[Image: source: /demo.png]", isMeta=True, parentUuid="u")
+    message, _ = claude_units(_write(tmp_path, row, image))
+    assert isinstance(message, UserMessage) and message.images == ("/demo.png",)
+
+
+@pytest.mark.parametrize(
+    "text, end, expected",
+    [
+        ("你好世界", 12, "你好世界"),
+        ("你好世界", 4, "你好世界"),
+        ("你好啊", 3, "你好啊"),
+        ("😀!", 2, "😀"),
+    ],
+)
+def test_author_offsets(tmp_path: Path, text: str, end: int, expected: str) -> None:
+    """A full block resolves conflicting valid readings. A split character rules one out."""
+    row = _claude_user("u", text, textAuthors=[_span("app", 0, end)])
+    items = _texts(list(claude_units(_write(tmp_path, row))))
+    assert items == [("observation", _APP + expected)] + (
+        [] if text == expected else [("user_message", "[text by the app]!")]
+    )
+
+
+def test_author_unit_across_tool_results(tmp_path: Path) -> None:
+    """An unambiguous later block determines the unit for the entire record."""
+    row = _result("output", textAuthors=[_span("other", 0, 3), _span("app", 0, 6, 2)])
+    content = row["message"]["content"]
+    content.insert(0, _text("你好世界"))
+    content.append(_text("再见"))
+    assert _texts(list(claude_units(_write(tmp_path, row)))) == [
+        ("observation", _OTHER + "你"),
+        ("user_message", "[text by someone else]好世界"),
+        ("observation", "output"),
+        ("observation", _APP + "再见"),
+    ]
+
+
+def test_author_inconsistent_units(tmp_path: Path) -> None:
+    """The first block requires bytes and the second requires UTF-16."""
+    spans = [_span("app", 0, 6), _span("other", 0, 2, 1)]
+    row = _attachment("queued_command", prompt=[_text("再见"), _text("😀")], textAuthors=spans)
+    with pytest.raises(ValueError, match=r"out of range|offset unit"):
+        list(claude_units(_write(tmp_path, row)))
+
+
+@pytest.mark.parametrize(
+    "spans, error",
+    [
+        ([_span("app", 0, 3)], "ambiguous"),
+        ([_span("other", 0, 2), _span("app", 1, 3)], "overlap"),
+        ([_span("app", 0, 13)], "range"),
+        ([_span("app", 0, 1, 1)], "block"),
+        ([_span("unknown", 0, 1)], "author.*outside enumeration"),
+        ([_span("app", 0, 1), _span("other", 1, 2) | {"future": 1}], "future.*unknown field"),
+    ],
+)
+def test_author_invalid_spans(tmp_path: Path, spans: list[Row], error: str) -> None:
+    """Reject invalid labels before attributing any words."""
+    with pytest.raises(ValueError, match=error):
+        list(claude_units(_write(tmp_path, _claude_user("u", "你好世界", textAuthors=spans))))
+
+
+@pytest.mark.parametrize("text", [_COMMAND_ROW, "<system-reminder>ctx</system-reminder>\ngo"])
+def test_author_markup(tmp_path: Path, text: str) -> None:
+    """The application also labels wrappers around human input."""
+    row = _claude_user("u", text)
+    expected = list(claude_units(_write(tmp_path, row)))
+    row["textAuthors"] = [_span("app", 0, len(text))]
+    assert list(claude_units(_write(tmp_path, row))) == expected
+
+
+@pytest.mark.parametrize("marked", ["host", "span"])
+@pytest.mark.parametrize("order", ["esxg", "sexg", "exsg", "esg"])
+@pytest.mark.parametrize("exit_op", ["dequeue", "remove"])
+def test_goal_status_before_a_marked_goal(
+    tmp_path: Path, marked: str, order: str, exit_op: str
+) -> None:
+    """The prompt takes over the delivery that its status stood in for."""
+    full = "/goal ship it"
+    marks = (
+        {"hostSaysNotTyped": True} if marked == "host" else {"textAuthors": [_span("app", 11, 13)]}
+    )
+    rows = {
+        "e": _queue("enqueue", full),
+        "s": _attachment("goal_status", condition="ship it", met=False, sentinel=True),
+        "x": _queue(exit_op),
+        "g": _claude_user("u", full, **marks),
+    }
+    kinds = [k for k, _ in _texts(list(claude_units(_write(tmp_path, *(rows[o] for o in order)))))]
+    assert kinds == (["observation"] if marked == "host" else ["user_message", "observation"])
+
+
+def test_author_text_keeps_the_users_image(tmp_path: Path) -> None:
+    """An image is the user's even when the app wrote all the text."""
+    row = _claude_user("u", [_text("intro"), {"type": "image"}], textAuthors=[_span("app", 0, 5)])
+    image = _claude_user("i", "[Image: source: /demo.png]", isMeta=True, parentUuid="u")
+    note, message = claude_units(_write(tmp_path, row, image))
+    assert isinstance(note, Observation) and note.text == _APP + "intro"
+    assert isinstance(message, UserMessage) and message.images == ("/demo.png",)
+
+
+@pytest.mark.parametrize(
+    "blocks, spans",
+    [
+        (["A B"], [_span("app", 0, 1), _span("other", 2, 3)]),
+        (["A", " \n", "B"], [_span("app", 0, 1), _span("other", 0, 1, 2)]),
+        ([" \n", "A", "B"], [_span("app", 0, 1, 1), _span("other", 0, 1, 2)]),
+    ],
+)
+def test_authors_covering_everything_leave_no_message(
+    tmp_path: Path, blocks: list[str], spans: list[Row]
+) -> None:
+    """Placeholders and blank text are not something the user said."""
+    row = _claude_user("u", [_text(b) for b in blocks], textAuthors=spans)
+    assert _texts(list(claude_units(_write(tmp_path, row)))) == [
+        ("observation", _APP + "A"),
+        ("observation", _OTHER + "B"),
+    ]
+
+
+def test_adjacent_authors_before_user_text(tmp_path: Path) -> None:
+    """Text by others stays ahead of the words that follow it."""
+    spans = [_span("app", 0, 1), _span("other", 1, 2)]
+    row = _claude_user("u", [_text("AB"), _text("go")], textAuthors=spans)
+    assert _texts(list(claude_units(_write(tmp_path, row)))) == [
+        ("observation", _APP + "A"),
+        ("observation", _OTHER + "B"),
+        ("user_message", "go"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "blocks, start, message, note",
+    [
+        (["/goal ship it"], 11, "/goal ship [text by the app]", "it"),
+        (["ctx", "/goal ship it"], 0, "/goal ship it", "ctx"),
+    ],
+)
+def test_author_goal_feedback_is_not_repeated(
+    tmp_path: Path, blocks: list[str], start: int, message: str, note: str
+) -> None:
+    """Stop hook feedback names the goal without placeholders."""
+    spans = [_span("app", start, start + len(note))]
+    goal = _claude_user("u", [_text(b) for b in blocks], textAuthors=spans)
+    status = _attachment("goal_status", condition="ship it", met=False, reason="tests fail")
+    feedback = _claude_user("f", "Stop hook feedback:\n[ship it]: tests fail", isMeta=True)
+    items = _texts(list(claude_units(_write(tmp_path, goal, feedback, status))))
+    assert sorted(items[:2]) == [("observation", _APP + note), ("user_message", message)]
+    (last,) = items[2:]
+    assert last[0] == "observation" and last[1].startswith("Stop hook feedback")
+
+
+@pytest.mark.parametrize("marks", [{"textNotTyped": True}, {"textAuthors": [_span("app", 0, 5)]}])
+def test_marked_interrupt_is_still_a_signal(tmp_path: Path, marks: Row) -> None:
+    """Claude Code writes the marker, but the person stopped the turn."""
+    row = _claude_user("u", "[Request interrupted by user]", **marks)
+    (item,) = claude_units(_write(tmp_path, row))
+    assert isinstance(item, UserSignal) and item.signal == "interrupt"
+
+
+def test_author_marks_on_a_trailing_reminder(tmp_path: Path) -> None:
+    """The reminder keeps its own rule wherever it stands in the block."""
+    text = "go\n<system-reminder>ctx</system-reminder>"
+    row = _claude_user("u", text)
+    expected = list(claude_units(_write(tmp_path, row)))
+    row["textAuthors"] = [_span("app", 3, len(text))]
+    assert list(claude_units(_write(tmp_path, row))) == expected
+
+
+def test_app_reminder_inside_a_sentence(tmp_path: Path) -> None:
+    """Only a trailing reminder has its own rule. Elsewhere the label decides."""
+    reminder = "<system-reminder>c</system-reminder>"
+    spans = [_span("app", 3, 3 + len(reminder))]
+    row = _claude_user("u", f"go {reminder} more", origin={"kind": "human"}, textAuthors=spans)
+    assert _texts(list(claude_units(_write(tmp_path, row)))) == [
+        ("user_message", "go [text by the app] more"),
+        ("observation", _APP + reminder),
+    ]
+
+
+def test_author_text_before_a_reminder(tmp_path: Path) -> None:
+    """The user said nothing here, but attached an image."""
+    reminder = "<system-reminder>c</system-reminder>"
+    blocks = [_text(f"A\n{reminder}"), {"type": "image"}]
+    row = _claude_user("u", blocks, textAuthors=[_span("app", 0, 1)])
+    assert _texts(list(claude_units(_write(tmp_path, row)))) == [
+        ("observation", _APP + "A"),
+        ("observation", reminder),
+        ("user_message", "[image]"),
+    ]
+
+
+@pytest.mark.parametrize("mark", ["hostSaysNotTyped", "appContinue", "textNotTyped"])
+def test_host_text_after_a_tool_result(tmp_path: Path, mark: str) -> None:
+    """The result is not the host's message."""
+    row = _result("output", **{mark: True})
+    row["message"]["content"].append(_text("go"))
+    assert _texts(list(claude_units(_write(tmp_path, row)))) == [
+        ("observation", "output"),
+        ("observation", "Message from the host application, not typed by a person:\ngo"),
+    ]
+
+
+def test_ambiguous_button_text_is_harmless(tmp_path: Path) -> None:
+    """Button text is the user's under either offset unit."""
+    row = _claude_user("u", "你好世界", textAuthors=[_span("pressed", 0, 3)])
+    (item,) = claude_units(_write(tmp_path, row))
+    assert isinstance(item, UserMessage) and item.body == "你好世界"
+
+
+def test_author_spans_do_not_apply_to_channel_messages(tmp_path: Path) -> None:
+    """A channel wraps the sender's words itself."""
+    row = _claude_user("u", "go", origin={"kind": "channel"}, textAuthors=[_span("app", 0, 2)])
+    (item,) = claude_units(_write(tmp_path, row))
+    assert isinstance(item, UserMessage) and item.body == "go"
 
 
 def test_fifo_distinct_queued_deliveries_and_notifications(tmp_path: Path) -> None:

@@ -15,7 +15,7 @@ import attrs
 
 from intent_aligner.claude_queue import Ledger, Position, canonical
 from intent_aligner.claude_schema import conversation_payload, same_json, unclassified
-from intent_aligner.claude_speech import UTTERANCES, Part, parts
+from intent_aligner.claude_speech import AUTHORS, UTTERANCES, Part, parts
 from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
 from intent_aligner.merge import duplicate, missing_record
 
@@ -69,7 +69,7 @@ class Timeline:
     feedback: dict[str, list[str]] = attrs.Factory(dict)
     _current_goal: str = ""
     _goal_sources: dict[str, str] = attrs.Factory(dict)
-    _pending_goals: dict[str, Position] = attrs.Factory(dict)
+    _pending_goals: dict[str, tuple[Position, int]] = attrs.Factory(dict)
     goal_deliveries: dict[Position, Part] = attrs.Factory(dict)
     goal_echoes: set[tuple[Position, int]] = attrs.Factory(set)
     refusals: set[tuple[str, str]] = attrs.Factory(set)
@@ -156,6 +156,8 @@ class Timeline:
                     and all(p.kind in ("meta", "shell_output", "reminder") for p in pieces)
                 ):
                     self._parents[row["uuid"]] = row["parentUuid"]
+            needs_unmarked = any(p.kind == "host" or p.kind in AUTHORS for p in pieces)
+            full_goal = self._index_unmarked_prompt(row, line) if needs_unmarked else ""
             for index, part in enumerate(pieces):
                 if part.kind == "tool_result":
                     assert part.block is not None
@@ -165,13 +167,14 @@ class Timeline:
                 if part.kind == "goal":
                     if not part.body.strip():
                         raise ValueError("Blank goal condition.")
-                    goal = self._current_goal = " ".join(part.body.split())
+                    goal = " ".join(part.body.split())
+                    self._current_goal = full_goal or goal
                     status = kind == "attachment" and row["attachment"]["type"] == "goal_status"
                     if (status and goal in self._goal_sources) or (
                         not status and goal in self._pending_goals
                     ):
                         if not status:
-                            source = self._pending_goals.pop(goal)
+                            source, _ = self._pending_goals.pop(goal)
                             if part.queued or part.images or part.relay:
                                 self.goal_deliveries[source] = part
                         self.goal_echoes.add((line, index))
@@ -179,18 +182,17 @@ class Timeline:
                             self._parents[row["uuid"]] = self._goal_sources[goal]
                         continue
                     if status:
-                        self._pending_goals[goal] = line
+                        self._pending_goals[goal] = (line, index)
                     self._goal_sources[goal] = row.get("uuid", "")
                 if part.kind in UTTERANCES or part.kind in (
                     "peer",
                     "task_notification",
                     "scheduled",
                 ):
-                    self.ledger.delivery(line, part, row.get("attachment", {}))
+                    if not needs_unmarked:
+                        self.ledger.delivery(line, part, row.get("attachment", {}))
                     if part.kind in UTTERANCES:
-                        self.words.add(canonical(part))
-                        self.words.add(part.body)
-                        self.words.add(part.raw)
+                        self.words.update((canonical(part), part.body, part.raw))
                         if "uuid" in row:
                             self._utterances.add(row["uuid"])
                 if part.kind == "image_source":
@@ -215,6 +217,40 @@ class Timeline:
                 self.cancelled.add(stopped)
         elif cancelled:
             self.cancelled.add(line)
+
+    def _index_unmarked_prompt(self, row: Row, line: Position) -> str:
+        """Queue, last-prompt and goal rows repeat the full text without attribution.
+
+        Returns the full goal condition, which later feedback names.
+        """
+        goal = ""
+        prompt = row.get("attachment", row).copy()
+        for field in (
+            "hostSaysNotTyped",
+            "appContinue",
+            "textNotTyped",
+            "mayNotBeTyped",
+            "mayBeFromLink",
+            "textAuthors",
+        ):
+            prompt.pop(field, None)
+        if "attachment" in row:
+            prompt = {**row, "attachment": prompt}
+        else:
+            prompt["promptSource"] = "queued"
+        for part in parts(prompt):
+            if part.kind not in UTTERANCES and part.kind != "task_notification":
+                continue
+            self.words.update((canonical(part), part.body, part.raw))
+            if part.kind == "goal":
+                goal = self._current_goal = " ".join(part.body.split())
+                if goal in self._pending_goals:
+                    status = self._pending_goals.pop(goal)
+                    self.goal_echoes.add(status)
+                    self.ledger.withdraw(status[0])
+                self._goal_sources.setdefault(goal, row.get("uuid", ""))
+            self.ledger.delivery(line, part, row.get("attachment", {}))
+        return goal
 
     def finish(self, tools: _ToolHistory) -> None:
         """Resolve links only within the original session, including slice prefixes."""
