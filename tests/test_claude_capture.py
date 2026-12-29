@@ -2640,3 +2640,18 @@ def test_the_session_of_a_request_is_an_identifier() -> None:
     row = _assistant(_text("Done."))
     assert not unclassified(row | {"requestSessionId": "another-session"})
     assert unclassified(row | {"requestSessionId": "words that nobody captured"})
+
+
+def test_a_rewound_prompt_keeps_both_messages(tmp_path: Path) -> None:
+    """The cache names the replaced message but adds no words of its own."""
+    cache: dict[str, Any] = {"type": "last-prompt", "sessionId": "s", "lastPrompt": "second"}
+    cache |= {"leafUuid": "a", "explicit": True, "rewound": True, "cutUuid": "a"}
+    rows = [
+        _claude_user("a", "first", parentUuid="p"),
+        cache,
+        _claude_user("b", "second", parentUuid="p"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [getattr(item, "body", None) for item in items] == ["first", "second"]
+    assert unclassified(cache | {"rewound": "words that nobody captured"})
+    assert unclassified(cache | {"cutUuid": "words that nobody captured"})
