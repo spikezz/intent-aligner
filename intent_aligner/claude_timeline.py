@@ -69,7 +69,8 @@ class Timeline:
     feedback: dict[str, list[str]] = attrs.Factory(dict)
     _current_goal: str = ""
     _goal_sources: dict[str, str] = attrs.Factory(dict)
-    _pending_goals: set[str] = attrs.Factory(set)
+    _pending_goals: dict[str, Position] = attrs.Factory(dict)
+    goal_deliveries: dict[Position, Part] = attrs.Factory(dict)
     goal_echoes: set[tuple[Position, int]] = attrs.Factory(set)
     refusals: set[tuple[str, str]] = attrs.Factory(set)
     queued_next: set[Position] = attrs.Factory(set)
@@ -77,6 +78,7 @@ class Timeline:
     repeated_stops: set[Position] = attrs.Factory(set)
     cancelled: set[Position] = attrs.Factory(set)
     commands: dict[Position, str] = attrs.Factory(dict)
+    command_args: set[Position] = attrs.Factory(set)
     tool_logs: dict[Position, list[Row]] = attrs.Factory(dict)
     ledger: Ledger = attrs.Factory(Ledger)
     _previous_user: Position | None = None
@@ -136,7 +138,10 @@ class Timeline:
                     args = text.partition(":")[2].strip()
                     if previous is not None:
                         self.commands[previous] += " " + args
-                        self.skipped.add(line)
+                        if "pluginRow" in row:
+                            self.command_args.add(line)
+                        else:
+                            self.skipped.add(line)
                     else:
                         self.commands[line] = args
 
@@ -166,13 +171,15 @@ class Timeline:
                         not status and goal in self._pending_goals
                     ):
                         if not status:
-                            self._pending_goals.remove(goal)
+                            source = self._pending_goals.pop(goal)
+                            if part.queued or part.images or part.relay:
+                                self.goal_deliveries[source] = part
                         self.goal_echoes.add((line, index))
                         if "uuid" in row:
                             self._parents[row["uuid"]] = self._goal_sources[goal]
                         continue
                     if status:
-                        self._pending_goals.add(goal)
+                        self._pending_goals[goal] = line
                     self._goal_sources[goal] = row.get("uuid", "")
                 if part.kind in UTTERANCES or part.kind in (
                     "peer",
@@ -297,7 +304,11 @@ def scan(path: Path, byte_limit: int) -> dict[str, Timeline]:
         position = entry.line, entry.part
         attachment = row.get("attachment", {})
         if intent := attachment.get("forwardedIntent"):
-            prompt = json.dumps(attachment["prompt"], sort_keys=True, ensure_ascii=False)
+            prompt = json.dumps(
+                [attachment["prompt"], attachment.get("inlinedImagePaths", [])],
+                sort_keys=True,
+                ensure_ascii=False,
+            )
             identity = intent["lineage"], hashlib.sha256(prompt.encode()).digest()
             copied = copied or identity in forwarded
             forwarded.add(identity)

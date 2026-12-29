@@ -31,7 +31,7 @@ THINKING_SEPARATOR = "\n\n"
 
 
 class Source(BaseModel):
-    """The session, optionally suffixed record UUID, Berlin-local time and any Claude note flag."""
+    """The session, optionally suffixed record UUID, Berlin-local time and Claude input flags."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -39,6 +39,7 @@ class Source(BaseModel):
     uuid: str
     timestamp: datetime
     own_note: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    accepted_suggestion: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Relay(BaseModel):

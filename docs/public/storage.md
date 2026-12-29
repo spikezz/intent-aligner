@@ -63,9 +63,9 @@ Claude 同一条记录里第一块思考沿用记录 UUID，后续各块追加 `
 段落类型是 `user_text`、`ai_text`、`system_text`、`tool_calls` 或 `user_signal`。
 切分后的 `user_signal.signal` 取值为 `interrupt`、`rejection`、`approval` 或 `correction`。修改信号通过 `tool_use_id` 指向原调用，`text` 保存改动内容。同一决定只产生一次信号。提问工具的答案和备注写进 `user_message.body`，缺少选项时回答行留空。
 
-Claude Code 的 `interruptedByCancel` 为真时，中断信号带有 `interrupted_by_cancel: true`。工具结果和中断标记记录同一次取消时，只保留带调用编号的信号。用户记录中的 `ownNote` 布尔值保存在切分条目的 `source.own_note` 中。这个标记不改变正文、发言者或送达状态。
+Claude Code 的 `interruptedByCancel` 为真时，中断信号带有 `interrupted_by_cancel: true`。工具结果和中断标记记录同一次取消时，只保留带调用编号的信号。用户记录中的 `ownNote` 和 `acceptedSuggestion` 布尔值分别保存在切分条目的 `source.own_note` 和 `source.accepted_suggestion` 中。这两个标记不改变正文、发言者或送达状态。
 
-转发的 `user_message` 仍属于用户。`relay.via` 保留渠道的原始 `source` 或 `bridge`，`relay.sender` 依次取 `user`、`user_id`、`sender_id`，缺失时为空。`relay.envelope` 原样保存 `channel` 起始标签或整个 `bridge_context` 块。普通消息的 `relay` 为空。`image_path` 加入 `images`。分段字符位置以去掉封装后的正文为准，封装不参与证据定位。
+转发的 `user_message` 仍属于用户。`relay.via` 保留渠道的原始 `source`、`bridge` 或 `coordinator`，`relay.sender` 依次取 `user`、`user_id`、`sender_id`，缺失时为空。`relay.envelope` 原样保存 `channel` 起始标签或整个 `bridge_context` 块，协调器直接转发时为空字符串。普通消息的 `relay` 为空。`image_path` 加入 `images`。分段字符位置以去掉封装后的正文为准，封装不参与证据定位。
 
 来源包含合并文件、会话编号、时间戳，以及消息编号或工具调用编号。
 规则段的 `source` 还保存文件路径、技能名或风格名 `name` 和标题路径 `heading`（以 ` / ` 分隔，首个标题之前为空）。规则键在原记录 UUID 后追加 `#rule-N`，N 从 1 开始，在整条记录内按去重前的顺序编号。同一记录的第二条及后续推送追加 `#push-N`，第二条及后续发言追加 `#speech-N`。无 UUID 的 Claude 记录按类型、会话和原文件行号定位。同一行首个对象沿用原键，后续对象追加从 1 开始的行内序号。合并时用 `_merge.part` 保存非零序号。损坏行另带文件标识。按键回查原记录时移除这些后缀。

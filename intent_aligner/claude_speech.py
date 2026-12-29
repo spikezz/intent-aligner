@@ -217,17 +217,32 @@ def _markup(raw: str, queued: bool, human: bool, channel: bool) -> list[Part]:
 
 def _run(row: Row, content: str | list[Row], queued: bool) -> list[Part]:
     origin = (row.get("origin") or {}).get("kind")
-    if origin not in (None, "peer", "task-notification", "auto-continuation", "human", "channel"):
-        raise ValueError("Unknown origin.kind.")
-    if origin not in ("human", "channel"):
+    coordinator = origin == "coordinator"
+    human = origin == "human" or (coordinator and row.get("promptSource") == "typed")
+    if not human and origin != "channel":
         kind: Kind | None = None
-        if origin == "peer":
+        if coordinator:
+            # Context also travels in the user role. Look for an actual submission or relay.
+            body = strip_system_reminders(text_of(content)).lstrip()
+            if not (
+                _CHANNEL.match(body)
+                or body.startswith(("<bridge_context>", "/goal "))
+                or _COMMAND.match(body)
+                or (queued and not row.get("isMeta"))
+            ):
+                kind = "meta"
+        elif origin == "peer":
             kind = "peer"
-        elif origin == "task-notification" or row.get("commandMode") == "task-notification":
+        elif origin == "task-notification":
             kind = "task_notification"
-        elif origin == "auto-continuation" or any(
-            row.get(k) for k in ("scheduledTaskId", "scheduledFireId", "wakeupSource")
-        ):
+        elif origin == "auto-continuation":
+            kind = "scheduled"
+        elif origin is not None:
+            # Only records without an explicit origin can rely on legacy attribution flags.
+            raise ValueError("Unknown origin.kind.")
+        elif row.get("commandMode") == "task-notification":
+            kind = "task_notification"
+        elif any(row.get(k) for k in ("scheduledTaskId", "scheduledFireId", "wakeupSource")):
             kind = "scheduled"
         elif row.get("isMeta"):
             kind = "skill" if row.get("sourceToolUseID") or row.get("invokedSkill") else "meta"
@@ -268,20 +283,24 @@ def _run(row: Row, content: str | list[Row], queued: bool) -> list[Part]:
 
     def flush() -> None:
         if buffered:
-            result.extend(
-                _typed("\n".join(buffered), queued, origin == "human", origin == "channel")
-            )
+            result.extend(_typed("\n".join(buffered), queued, human, origin == "channel"))
             buffered.clear()
 
     for block in texts:
         if _COMMAND.match(block.lstrip()) or (
-            origin != "human" and block.lstrip().startswith("<bridge_context>")
+            not human and block.lstrip().startswith("<bridge_context>")
         ):
             flush()
-            result.extend(_typed(block, queued, origin == "human", origin == "channel"))
+            result.extend(_typed(block, queued, human, origin == "channel"))
         else:
             buffered.append(block)
     flush()
+    if coordinator:
+        relay = Relay(via="coordinator", sender=None, envelope="")
+        result = [
+            p.model_copy(update={"relay": relay}) if p.kind in UTTERANCES and not p.relay else p
+            for p in result
+        ]
     return result
 
 
@@ -312,13 +331,37 @@ def _queued(record: Row, a: Row) -> list[Part]:
     return [Part(kind="meta", body=text, raw=prompt)]
 
 
+def _inline_images(a: Row, pieces: list[Part]) -> None:
+    """Keep channel images on their own messages and attach remaining paths once."""
+    paths = a.get("inlinedImagePaths", [])
+    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+        raise ValueError("Expected queued_command.inlinedImagePaths to be a list of paths.")
+    if not paths:
+        return
+    assigned = {path for piece in pieces for path in piece.images}
+    extra = tuple(path for path in dict.fromkeys(paths) if path not in assigned)
+    if not extra:
+        return
+    for index, piece in enumerate(pieces):
+        if piece.kind in UTTERANCES:
+            pieces[index] = piece.model_copy(update={"images": (*piece.images, *extra)})
+            return
+    if not pieces:
+        pieces.append(Part(kind="speech", body="", raw="", images=extra, queued=True))
+    else:
+        text = "\n".join(f"[Image: source: {path}]" for path in extra)
+        pieces.append(Part(kind="meta", body=text, raw=text))
+
+
 def parts(record: Row) -> list[Part]:
     """Only non-result runs in a mixed record are implicitly queued."""
     kind = record["type"]
     if kind == "attachment":
         a = record["attachment"]
         if a["type"] == "queued_command":
-            return _with_report(a, _queued(record, a))
+            pieces = _queued(record, a)
+            _inline_images(a, pieces)
+            return _with_report(a, pieces)
         if a["type"] == "goal_status":
             return [Part(kind="goal", body=a["condition"], raw=a["condition"])]
     if kind == "system" and record["subtype"] == "local_command":

@@ -254,6 +254,7 @@ def _source(record: dict[str, Any]) -> Source:
         uuid=record["uuid"],
         timestamp=stamp,
         own_note=record.get("ownNote"),
+        accepted_suggestion=record.get("acceptedSuggestion"),
     )
 
 
@@ -281,7 +282,8 @@ def _record_items(record: dict[str, Any], where: str, state: _ClaudeState) -> It
                 and not speeches
                 and (paths := state.timeline.images.get(record["uuid"]))
             ):
-                item = item.model_copy(update={"images": (*item.images, *paths)})
+                images = tuple(dict.fromkeys((*item.images, *paths)))
+                item = item.model_copy(update={"images": images})
             speeches += 1
             if speeches > 1:
                 key = item.source.model_copy(
@@ -306,13 +308,17 @@ def _record_items_as_written(
             yield from _event(record, state, _UNSEEN + render_tool_call("declined-call", fields))
     if kind is None and record.get("_merge", {}).get("missing"):
         yield _observation(record, "system", record["_merge"]["missing"])
-    elif state.line in state.timeline.commands:
-        yield UserMessage(
-            source=_source(record),
-            body=state.timeline.commands[state.line],
-            queued=False,
-            images=(),
-        )
+    elif state.line in state.timeline.commands or state.line in state.timeline.command_args:
+        if state.line in state.timeline.commands:
+            yield UserMessage(
+                source=_source(record),
+                body=state.timeline.commands[state.line],
+                queued=False,
+                images=(),
+            )
+        if "pluginRow" in record:
+            details = _details({"pluginRow": record["pluginRow"]}, [record["content"]])
+            yield from _event(record, state, details, unseen=True)
     elif kind == "queue-operation":
         for part, delivered in state.timeline.ledger.fallback.get(state.line, []):
             yield from _emit(record, [part], state, delivered)
@@ -751,6 +757,49 @@ def _present(fields: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in fields.items() if value not in (None, "", [], {})}
 
 
+def _details(fields: dict[str, Any], originals: list[str]) -> str:
+    """Keep structured details in order, omitting exact copies of displayed wording."""
+    seen = set(originals)
+    for text in originals:
+        seen.update(text.splitlines())
+
+    def lines(name: str, value: Any) -> Iterator[str]:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                yield from lines(f"{name}.{key}", child)
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                yield from lines(f"{name}[{index}]", child)
+        elif isinstance(value, str):
+            if value and value not in seen:
+                yield f"{name}: {value}"
+        elif value is not None:
+            yield f"{name}: {json.dumps(value)}"
+
+    return "\n".join(line for name, value in fields.items() for line in lines(name, value))
+
+
+def _result_details(record: dict[str, Any], pieces: list[Part]) -> tuple[Part | None, str]:
+    """Assign supplemental output only when the record identifies a single result."""
+    fields: dict[str, Any] = {
+        key: record[key]
+        for key in ("mcpCallNotReadOnly", "toolResultFileRefusal", "toolResultParts")
+        if key in record
+    }
+    if not fields:
+        return None, ""
+
+    results = [p for p in pieces if p.kind == "tool_result"]
+    target = results[0] if len(results) == 1 else None
+    if target is not None and "toolResultParts" in fields:
+        block = target.block
+        assert block is not None
+        content = block.get("content")
+        if isinstance(content, list) and same_json(content, fields["toolResultParts"]):
+            del fields["toolResultParts"]
+    return target, _details(fields, [p.body for p in results])
+
+
 def _system_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[Item]:
     subtype = record["subtype"]
     if subtype == "local_command":
@@ -776,10 +825,13 @@ def _system_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[Item]
     elif subtype == "away_summary" and not state.has_history:
         yield from _event(record, state, record["content"], unseen=True)
     elif subtype in ("informational", "bridge_status"):
-        text = record["content"]
+        text = record.get("content") or ""
         for field in ("upgradeNudge", "url"):
             if record.get(field) and record[field] not in text:
                 text += "\n" + record[field]
+        if "pluginRow" in record:
+            details = _details({"pluginRow": record["pluginRow"]}, [text])
+            text = "\n".join(filter(None, (text, details)))
         yield from _event(record, state, _UNSEEN + text)
     elif subtype == "stop_hook_summary":
         for error in record.get("hookErrors") or []:
@@ -861,12 +913,15 @@ def _emit(
     record: dict[str, Any], pieces: list[Part], state: _ClaudeState, delivered: bool = True
 ) -> Iterator[Item]:
     source = _source(record)
+    target, details = _result_details(record, pieces)
     for index, part in enumerate(pieces):
         text = part.body
         kind = part.kind
         if kind == "tool_result":
             assert part.block is not None
-            yield from _result_items(record, part.block, text, state)
+            yield from _result_items(
+                record, part.block, text, state, details if part is target else ""
+            )
         elif kind in UTTERANCES:
             if kind == "goal":
                 if (state.line, index) in state.timeline.goal_echoes:
@@ -875,6 +930,8 @@ def _emit(
                     pattern = r"\s+".join(map(re.escape, text.split()))
                     state.goals[text] = re.compile(r"(?<!\w)" + pattern + r"(?!\w)")
                 text = part.raw
+                # The first status supplies the words, the matching command supplies delivery details.
+                part = state.timeline.goal_deliveries.get(state.line, part)
             yield UserMessage(
                 source=source,
                 body=text,
@@ -930,6 +987,8 @@ def _emit(
             yield _observation(
                 record, "system", (_UNSEEN if record.get("isVirtual") else "") + text
             )
+    if target is None and details:
+        yield _observation(record, "system", details)
 
 
 def _answers(answers: dict[str, str], notes: dict[str, str]) -> str:
@@ -1009,7 +1068,7 @@ def _answer_echo(text: str, answers: dict[str, str], notes: dict[str, str]) -> b
 
 
 def _result_items(
-    record: dict[str, Any], block: dict[str, Any], text: str, state: _ClaudeState
+    record: dict[str, Any], block: dict[str, Any], text: str, state: _ClaudeState, details: str
 ) -> Iterator[Item]:
     source = _source(record)
     call = block["tool_use_id"]
@@ -1110,9 +1169,14 @@ def _result_items(
             if _answer_echo(text, answers, notes)
             else text
         )
+        if details:
+            output = "\n".join(filter(None, (output, details)))
         yield Observation(
             source=source, origin="tool_result", text=output, tool_use_id=call, is_error=error
         )
+    if details and (interrupt or rejected):
+        # A decision replaces the result. Keep tool details separate from the user's words.
+        yield _observation(record, "system", details)
     if (
         feedback in answers.values()
         or feedback in notes.values()

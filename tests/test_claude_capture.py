@@ -223,6 +223,93 @@ def test_user_flags_require_booleans(tmp_path: Path, field: str) -> None:
         list(claude_units(_write(tmp_path, row)))
 
 
+@pytest.mark.parametrize("accepted", [False, True])
+def test_suggestion_acceptance_preserves_the_submitted_prompt(
+    tmp_path: Path, accepted: bool
+) -> None:
+    row = _claude_user("u", "Check the draft", acceptedSuggestion=accepted)
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "user_message" and item.body == "Check the draft"
+    assert item.source.accepted_suggestion is accepted
+
+
+@pytest.mark.parametrize("after_run", [False, True])
+def test_denial_phase_does_not_identify_a_person(tmp_path: Path, after_run: bool) -> None:
+    row = _result("Blocked by policy", is_error=True, toolDenialAfterRun=after_run)
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "observation" and item.origin == "tool_result" and item.is_error
+    assert item.text == "Blocked by policy" and item.tool_use_id == "tx"
+    assert conversation_payload(row) == conversation_payload(
+        _result("Blocked by policy", is_error=True)
+    )
+
+
+@pytest.mark.parametrize("field", ["acceptedSuggestion", "toolDenialAfterRun"])
+def test_suggestion_and_phase_require_booleans(tmp_path: Path, field: str) -> None:
+    with pytest.raises(ValueError, match=rf"record:user\.{field}: expected boolean"):
+        list(claude_units(_write(tmp_path, _claude_user("u", "input", **{field: 1}))))
+
+
+def test_mcp_classification_stays_with_the_tool_output(tmp_path: Path) -> None:
+    row = _result("Finished", mcpCallNotReadOnly="possible write")
+    (result,) = claude_units(_write(tmp_path, row))
+    assert result.kind == "observation" and result.tool_use_id == "tx"
+    assert result.text == "Finished\nmcpCallNotReadOnly: possible write"
+
+
+def test_file_refusal_keeps_the_reason_out_of_user_speech(tmp_path: Path) -> None:
+    row = _result("Blocked", is_error=True, toolResultFileRefusal={"reason": "File too large"})
+    (result,) = claude_units(_write(tmp_path, row))
+    assert result.kind == "observation" and result.is_error and result.tool_use_id == "tx"
+    assert result.text == "Blocked\ntoolResultFileRefusal.reason: File too large"
+
+
+def test_tool_parts_add_only_distinct_output_in_order(tmp_path: Path) -> None:
+    row = _result(
+        "Primary output", toolResultParts=["Primary output", {"note": "補足"}, "Last part"]
+    )
+    (result,) = claude_units(_write(tmp_path, row))
+    assert result.kind == "observation" and result.origin == "tool_result"
+    assert (
+        result.text
+        == "Primary output\ntoolResultParts[1].note: 補足\ntoolResultParts[2]: Last part"
+    )
+
+
+def test_tool_details_do_not_become_a_rejection_reason(tmp_path: Path) -> None:
+    row = _result(
+        "Declined", toolDenialByPerson=True, toolDenialAfterRun=True, toolResultParts=["Tool note"]
+    )
+    row["message"]["content"].append(_text("Try again"))
+    signal, details, message = claude_units(_write(tmp_path, row))
+    assert (
+        signal.kind == "user_signal" and signal.signal == "rejection" and signal.text == "Declined"
+    )
+    assert details.kind == "observation" and details.origin == "system"
+    assert details.text == "toolResultParts[0]: Tool note"
+    assert message.kind == "user_message" and message.body == "Try again"
+
+
+def test_parallel_results_keep_unassigned_details_once(tmp_path: Path) -> None:
+    row = _result("First", toolResultParts=["First", "Second", "Other details"])
+    row["message"]["content"].append(
+        {"type": "tool_result", "tool_use_id": "ty", "content": "Second"}
+    )
+    first, second, extra = claude_units(_write(tmp_path, row))
+    assert first.kind == "observation" and first.tool_use_id == "tx" and first.text == "First"
+    assert second.kind == "observation" and second.tool_use_id == "ty" and second.text == "Second"
+    assert extra.kind == "observation" and extra.origin == "system" and extra.tool_use_id is None
+    assert extra.text == "toolResultParts[2]: Other details"
+
+
+def test_tool_details_without_a_result_stay_separate_from_user_words(tmp_path: Path) -> None:
+    row = _claude_user("u", "Please continue", toolResultParts=["Additional context"])
+    message, details = claude_units(_write(tmp_path, row))
+    assert message.kind == "user_message" and message.body == "Please continue"
+    assert details.kind == "observation" and details.origin == "system"
+    assert details.tool_use_id is None and details.text == "toolResultParts[0]: Additional context"
+
+
 @pytest.mark.parametrize("queued", [True, False])
 def test_bash_abort_depends_on_next_user_input(tmp_path: Path, queued: bool) -> None:
     abort = _result(
@@ -306,6 +393,90 @@ def test_unknown_command_and_last_prompt(tmp_path: Path) -> None:
         ("user_message", "! whoami"),
         ("user_message", "<bash-input>pwd</bash-input>"),
     ]
+
+
+def test_plugin_details_share_one_informational_notice(tmp_path: Path) -> None:
+    plugin = {"name": "Demo plugin", "status": "Ready", "details": {"label": "説明"}}
+    row = _system("informational", content="Ready", pluginRow=plugin)
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "observation" and item.origin == "system"
+    assert (
+        item.text
+        == "[Not seen by the AI] Ready\npluginRow.name: Demo plugin\npluginRow.details.label: 説明"
+    )
+    assert "system:bridge_status.pluginRow: unknown field" in unclassified(
+        _system("bridge_status", content="Ready", pluginRow=plugin)
+    )
+
+
+def test_plugin_details_survive_command_recovery(tmp_path: Path) -> None:
+    rows = [
+        _system("informational", "a", content="Unknown command: /demo", pluginRow={"name": "Demo"}),
+        _system(
+            "informational",
+            "b",
+            content="Args from unknown skill: hi",
+            pluginRow={"hint": "Reload it"},
+        ),
+    ]
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == [
+        ("user_message", "/demo hi"),
+        ("observation", "[Not seen by the AI] pluginRow.name: Demo"),
+        ("observation", "[Not seen by the AI] pluginRow.hint: Reload it"),
+    ]
+
+
+def test_coordinator_context_in_a_user_record(tmp_path: Path) -> None:
+    row = _claude_user("u", "Review window open", origin={"kind": "coordinator"})
+    (item,) = claude_units(_write(tmp_path, row))
+    assert (
+        item.kind == "observation" and item.origin == "system" and item.text == "Review window open"
+    )
+    for origin in ({"kind": "future"}, {"kind": "coordinator", "extra": "value"}):
+        with pytest.raises(ValueError, match=r"record:user\.origin\."):
+            list(claude_units(_write(tmp_path, row | {"origin": origin})))
+
+
+@pytest.mark.parametrize("flags", [{}, {"isMeta": True}, {"scheduledTaskId": "task"}])
+def test_unhandled_origin_cannot_inherit_an_author(flags: Row) -> None:
+    from intent_aligner.claude_speech import parts
+
+    # Check attribution independently of the schema's vocabulary check.
+    row = _claude_user("u", "Some words", origin={"kind": "future"}, **flags)
+    with pytest.raises(ValueError, match=r"Unknown origin\.kind"):
+        parts(row)
+
+
+def test_coordinator_cancel_marker_keeps_one_user_signal(tmp_path: Path) -> None:
+    row = _claude_user(
+        "u",
+        "[Request interrupted by user]",
+        origin={"kind": "coordinator"},
+        interruptedByCancel=True,
+    )
+    (signal,) = claude_units(_write(tmp_path, row))
+    assert signal.kind == "user_signal" and signal.signal == "interrupt"
+    assert signal.interrupted_by_cancel and signal.text == "[Request interrupted by user]"
+
+
+def test_coordinator_keeps_user_relays(tmp_path: Path) -> None:
+    origin = {"kind": "coordinator"}
+    header = '<channel source="telegram" user="Sam">'
+    rows = [
+        _claude_user("t", header + "Check this</channel>", origin=origin, isMeta=True),
+        _claude_user("g", "/goal finish this", origin=origin),
+        _queue("enqueue", "One more step"),
+        _queue("dequeue"),
+        _claude_user("q", "One more step", origin=origin, promptSource="queued"),
+        _claude_user("u", "<example>quoted", origin=origin, promptSource="typed"),
+    ]
+    channel, goal, queued, typed = claude_units(_write(tmp_path, *rows))
+    assert channel.kind == "user_message" and channel.body == "Check this"
+    assert channel.relay == Relay(via="telegram", sender="Sam", envelope=header)
+    assert goal.kind == "user_message" and goal.body == "/goal finish this"
+    assert queued.kind == "user_message" and queued.queued and queued.body == "One more step"
+    assert queued.relay == Relay(via="coordinator", sender=None, envelope="")
+    assert typed.kind == "user_message" and typed.body == "<example>quoted" and not typed.queued
 
 
 @pytest.mark.parametrize("op", ["remove", "dequeue", "popAll"])
@@ -1084,6 +1255,61 @@ def test_bridge_context_is_separate_from_user_evidence(tmp_path: Path) -> None:
     assert user.relay == Relay(via="bridge", sender="7", envelope=envelope)
     assert user.body == raw_text(user) == "  words "
     assert speaker_label(user) == "用户，经 bridge 转达，发送者 7"
+
+
+def test_queued_inline_images_stay_out_of_the_prompt(tmp_path: Path) -> None:
+    row = _queued("Describe this", inlinedImagePaths=["photo one.png"])
+    (message,) = claude_units(_write(tmp_path, row))
+    assert message.kind == "user_message" and message.queued and message.body == "Describe this"
+    assert message.images == ("photo one.png",)
+
+
+def test_inline_images_survive_a_goal_echo(tmp_path: Path) -> None:
+    status = _attachment("goal_status", "goal", condition="draw", met=False, sentinel=True)
+    row = _queued("/goal draw", inlinedImagePaths=["drawing.png"])
+    (message,) = claude_units(_write(tmp_path, status, row))
+    assert message.kind == "user_message" and message.body == "draw"
+    assert message.queued and message.images == ("drawing.png",)
+
+
+def test_coordinator_goal_retains_the_original_status_and_delivery(tmp_path: Path) -> None:
+    status = _attachment("goal_status", "goal", condition="draw", met=False, sentinel=True)
+    row = _claude_user("u", "/goal draw", origin={"kind": "coordinator"}, promptSource="queued")
+    (message,) = claude_units(_write(tmp_path, status, row))
+    assert message.kind == "user_message" and message.body == "draw" and message.queued
+    assert message.source.uuid == "goal" and message.relay and message.relay.via == "coordinator"
+
+
+def test_forwarded_prompts_with_different_inline_images_are_distinct(tmp_path: Path) -> None:
+    rows = [
+        _queued(
+            "Compare",
+            origin={"kind": "unclassified"},
+            forwardedIntent={"lineage": "chain", "source": "typed"},
+            inlinedImagePaths=[path],
+        )
+        | {"uuid": str(index)}
+        for index, path in enumerate(["first.png", "next.png", "first.png"])
+    ]
+    first, second = claude_units(_write(tmp_path, *rows))
+    assert first.kind == "user_message" and first.images == ("first.png",)
+    assert second.kind == "user_message" and second.images == ("next.png",)
+
+
+def test_inline_images_keep_channel_ownership_and_merge_meta_paths(tmp_path: Path) -> None:
+    prompt = (
+        '<channel source="telegram" user="A" image_path="first.png">A</channel>'
+        '<channel source="telegram" user="B" image_path="second.png">B</channel>'
+    )
+    row = _queued(prompt, origin={"kind": "channel"}, inlinedImagePaths=["second.png", "extra.png"])
+    meta = _claude_user("m", "[Image: source: extra.png]", isMeta=True, parentUuid="a1")
+    first, second = claude_units(_write(tmp_path, row, meta))
+    assert (
+        first.kind == "user_message"
+        and first.body == "A"
+        and first.images == ("first.png", "extra.png")
+    )
+    assert second.kind == "user_message" and second.body == "B" and second.images == ("second.png",)
 
 
 def test_queued_photo_is_matched_with_its_delivery_and_keeps_both_paths(tmp_path: Path) -> None:

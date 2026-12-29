@@ -423,6 +423,7 @@ attachment:queued_command:
     forwardedIntent.lineage: {since: 2.1.358, owner: none, handling: captured, note: "Groups deliveries of the same forwarded prompt."}
     humanTurn: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Delivery identifiers, routing flags or timestamps. Original text is read from prompt."}
     imagePasteIds: {since: 2.1.158, owner: none, handling: bookkeeping, note: "Image identifiers. The source paths arrive in separate meta records."}
+    inlinedImagePaths: {since: 2.1.358, owner: none, handling: captured, note: "Keep inline image references with the queued delivery, separate from the sender’s words. A channel header can already supply the same path."}
     isMeta: &isMeta_2_1_147 {since: 2.1.147, owner: none, handling: captured, values: boolean, note: "Selects harness content after checking explicit authorship."}
     origin: {since: 2.1.147, owner: user, handling: captured, note: "Route by origin or task notification marker. Keep each channel sender, envelope and image path separate from their text."}
     origin.kind: {since: 2.1.147, owner: none, handling: captured, values: ["human", "channel", "peer", "task-notification", "auto-continuation", "unclassified", "coordinator"], note: "Checked within the enclosing field."}
@@ -1176,6 +1177,7 @@ record:system:
     originalModel: &originalModel_2_1_170 {since: 2.1.170, owner: none, handling: bookkeeping, values: text, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
     parentUuid: *parentUuid_2_1_32
     pendingBackgroundAgentCount: &pendingBackgroundAgentCount_2_1_322 {since: 2.1.322, owner: none, handling: bookkeeping, note: "Timing, retry, count or display parameters."}
+    pluginRow: &pluginRow_2_1_358 {since: 2.1.358, owner: system, handling: captured, note: "Keep plugin details with the informational UI notice. Its content may omit wording present in the structured row."}
     preventedContinuation: &preventedContinuation_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
     prompt: &prompt_2_1_322 {since: 2.1.322, owner: ai, handling: repeats, note: "Retain a prompt without a matching schedule alongside the firing event."}
     refusedUserMessageUuid: &refusedUserMessageUuid_2_1_220 {since: 2.1.220, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
@@ -1219,6 +1221,7 @@ record:user:
     toolLimits: *toolLimits
     brief: {since: 2.1.358, owner: none, handling: bookkeeping, values: ["other"], note: "Task prompt category. The message holds the actual prompt."}
     forkedFrom: *forkedFrom
+    acceptedSuggestion: {since: 2.1.358, owner: user, handling: captured, values: boolean, note: "Preserve the user’s acceptance of a suggested prompt on its source. The submitted words remain in the message."}
     agentId: *agentId_2_0_74
     classifierBoundary: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Classifier routing, directory, platform and repository status metadata. No extra message body."}
     classifierMetaLines: {since: 2.1.220, owner: none, handling: bookkeeping, values: text, note: "Directory and repository context supplied to the classifier outside the exchange."}
@@ -1236,12 +1239,13 @@ record:user:
     isSidechain: *isSidechain_2_0_74
     isVirtual: {since: 2.1.322, owner: none, handling: captured, values: boolean, note: "A display flag. A virtual notice is marked outside the model context."}
     isVisibleInTranscriptOnly: {since: 2.1.91, owner: none, handling: bookkeeping, values: boolean, note: "A visibility flag on compaction recaps."}
+    mcpCallNotReadOnly: {since: 2.1.358, owner: none, handling: captured, note: "Retain the MCP call’s read-only classification with the tool details. It does not establish a user decision."}
     mcpMeta: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Execution flags, write category or MCP transport metadata. The response is in the result block."}
     message: {since: 2.0.74, owner: user, handling: captured, note: "Dispatch by origin and flags. Keep only the sender’s text in each relayed message. Store channel or bridge_context metadata separately and add image_path to images. Separate harness reminders and attach pasted image paths. Image size notes and local command caveats are system announcements."}
     nestedSession: *nestedSession_2_1_353
     origin: {since: 2.1.92, owner: user, handling: captured, note: "Selects the author and peer name. Channel messages are user speech. The channel source and user, user_id or sender_id go into relay metadata."}
     origin.producer: {since: 2.1.92, owner: none, handling: bookkeeping, note: "Fork copies can omit the producer code. The kind and sender carry authorship."}
-    origin.kind: {since: 2.1.92, owner: none, handling: captured, values: ["human", "channel", "peer", "task-notification", "auto-continuation"], note: "Checked within the enclosing field."}
+    origin.kind: {since: 2.1.92, owner: none, handling: captured, values: ["human", "channel", "peer", "task-notification", "auto-continuation", "coordinator"], note: "Route coordinator context as a system observation and keep identified user relays as user messages."}
     origin.server: {since: 2.1.114, owner: none, handling: repeats, note: "The delivered channel markup names the same source."}
     origin.runId: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Groups notifications of one background run."}
     origin.body: {since: 2.1.299, owner: ai, handling: repeats, note: "The delivered message content contains the peer's text."}
@@ -1294,13 +1298,16 @@ record:user:
     timestamp: *timestamp_2_0_74
     todos: {since: 2.1.32, owner: none, handling: bookkeeping, values: empty, note: "Reserved for task state without any user wording."}
     toolCallEnded: {since: 2.1.353, owner: user, handling: captured, values: ["stopped_during_run"], note: "Explicit user decisions become signals. Automatic decisions add no user speech."}
+    toolDenialAfterRun: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Like toolDenialBeforeRun, this flag records only the phase of a denial. The result carries the wording and toolDenialByPerson identifies a personal decision."}
     toolDenialBeforeRun: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Execution phase of the denial."}
     toolDenialByPerson: {since: 2.1.358, owner: user, handling: captured, values: boolean, note: "Identifies a personal denial before any wording is interpreted."}
     toolDenialAskedLater: {since: 2.1.358, owner: system, handling: bookkeeping, values: boolean, note: "Execution state outside the result text."}
     toolDenialKind: {since: 2.1.220, owner: user, handling: captured, values: ["cancelled", "interrupted", "permission-rule", "user-rejected", "automode-blocked"], note: "Explicit user decisions become signals. Automatic decisions add no user speech."}
     toolEndsTurn: {since: 2.1.322, owner: none, handling: bookkeeping, values: boolean, note: "Execution state outside the result text."}
     toolRefusal: {since: 2.1.358, owner: system, handling: repeats, note: "The accompanying result or message already carries the wording."}
+    toolResultFileRefusal: {since: 2.1.358, owner: system, handling: captured, note: "Keep file refusal details missing from the result. A file refusal alone does not establish who denied the call."}
     toolResultForClaude: {since: 2.1.358, owner: system, handling: repeats, note: "The accompanying result or message already carries the wording."}
+    toolResultParts: {since: 2.1.358, owner: system, handling: captured, note: "Preserve ordered tool output fragments that add information to the result block."}
     toolResultRemedy: {since: 2.1.358, owner: none, handling: bookkeeping, values: text, note: "A rule action code and tool name for a UI affordance, without new wording."}
     toolResultScreened: {since: 2.1.353, owner: none, handling: bookkeeping, values: boolean, note: "Execution state outside the result text."}
     toolResultWriteKind: {since: 2.1.353, owner: none, handling: bookkeeping, values: text, note: "Execution flags, write category or MCP transport metadata. The response is in the result block."}
@@ -1459,6 +1466,7 @@ system:informational:
     isSidechain: {since: 2.1.147, owner: none, handling: captured, values: boolean, note: "Identifies subagent execution and prompts."}
     level: {since: 2.1.147, owner: none, handling: bookkeeping, values: text, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
     parentUuid: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Session-local ancestry for images. Copied messages can be reparented in forks."}
+    pluginRow: *pluginRow_2_1_358
     sessionId: *sessionId_2_1_147
     session_id: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
     slug: {since: 2.1.147, owner: none, handling: bookkeeping, values: text, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}

@@ -31,9 +31,14 @@ def canonical(piece: Part) -> str:
 
 def _key(part: Part) -> Key:
     via = part.kind if part.kind in ("task_notification", "peer", "scheduled") else "user"
+    # A coordinator adds its relay label after enqueue. Channel headers already
+    # identify the sender in the submission and must still match the delivery.
+    relay = part.relay
+    if relay and relay.via == "coordinator" and not relay.sender and not relay.envelope:
+        relay = None
     return (
-        part.relay.via if part.relay else via,
-        part.relay.sender if part.relay else None,
+        relay.via if relay else via,
+        relay.sender if relay else None,
         " ".join(canonical(part).split()),
     )
 
