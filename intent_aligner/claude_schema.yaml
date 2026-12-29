@@ -829,6 +829,7 @@ record:assistant:
     refusedMessageId: &refusedMessageId_2_1_318 {since: 2.1.318, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
     requestId: {since: 2.0.74, owner: none, handling: captured, note: "Identifies which refusal explanation an event accounts for."}
     requestRef: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    requestSessionId: {since: 2.1.358, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
     requestedModel: {since: 2.1.299, owner: none, handling: bookkeeping, values: text, note: "Request position, configuration or attribution labels, without the response body."}
     serverClassifierRequest: {since: 2.1.299, owner: none, handling: bookkeeping, values: text, note: "Classifier routing, directory, platform and repository status metadata. No extra message body."}
     sessionId: &sessionId_2_0_74 {since: 2.0.74, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}

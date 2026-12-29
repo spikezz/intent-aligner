@@ -1808,3 +1808,10 @@ def test_counters_added_late_in_a_session() -> None:
     assert not unclassified(cost | {"modelCallCostUSD": 0.25})
     assert unclassified(tracking | {"delta": {"after": "words that nobody captured"}})
     assert unclassified(cost | {"modelCallCostUSD": "words that nobody captured"})
+
+
+def test_the_session_of_a_request_is_an_identifier() -> None:
+    """A session started from another one names the session that sent the request."""
+    row = _assistant(_text("Done."))
+    assert not unclassified(row | {"requestSessionId": "another-session"})
+    assert unclassified(row | {"requestSessionId": "words that nobody captured"})
