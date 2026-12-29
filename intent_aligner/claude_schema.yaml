@@ -929,6 +929,7 @@ record:cost-state:
   owner: none
   fields:
     hasUnknownModelCost: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
+    modelCallCostUSD: {since: 2.1.358, owner: none, handling: bookkeeping, note: "A cost counter, without message text."}
     modelUsage: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
     sessionId: *sessionId_2_1_252
     startTime: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
@@ -966,6 +967,7 @@ record:data-flow-records:
   owner: none
   fields:
     agentId: {since: 2.1.358, owner: none, handling: bookkeeping, note: "Subagent identifier for the tracking record."}
+    delta: {since: 2.1.358, owner: none, handling: bookkeeping, note: "The last tool call already recorded and the total number, without messages."}
     records: {since: 2.1.353, owner: none, handling: bookkeeping, values: text, note: "Tracking identifiers and flow status without messages."}
     sessionId: *sessionId_2_1_353
     snapshot: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Event identifiers and tracking status, without messages."}
