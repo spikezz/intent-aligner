@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ from typing import Any
 import pytest
 
 from intent_aligner import claude, corpus, turns
-from intent_aligner.claude_schema import conversation_payload, unclassified
+from intent_aligner.claude_schema import SCHEMA, conversation_payload, unclassified
 from intent_aligner.jsonl import Record, read_jsonl
 from intent_aligner.merge import Source, merge
 from intent_aligner.parts import record_line, write_part
@@ -1797,3 +1798,827 @@ def test_same_words_from_another_sender_do_not_erase_a_draft(tmp_path: Path) -> 
     assert isinstance(sent, UserMessage) and sent.delivered and sent.body == "yes"
     assert "发送者 A" in speaker_label(draft) and "AI 未收到" in speaker_label(draft)
     assert "发送者 B" in speaker_label(sent)
+
+
+def _blocking_error(error: str, call: str = "tx") -> Row:
+    return _attachment(
+        "hook_blocking_error",
+        hookEvent="Stop",
+        hookName="Review",
+        toolUseID=call,
+        durationMs=15,
+        command="check draft",
+        blockingError={"blockingError": error, "command": "check draft"},
+    )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "hook_additional_context",
+        "hook_cancelled",
+        "hook_non_blocking_error",
+        "hook_success",
+        "hook_system_message",
+        "hook_blocking_error",
+    ],
+)
+def test_hook_attachment_fields(tmp_path: Path, kind: str) -> None:
+    """False is an observed flag and must survive rendering."""
+    row = _blocking_error("Needs edits") if kind == "hook_blocking_error" else _attachment(kind)
+    if kind == "hook_additional_context":
+        row["attachment"]["content"] = ["Setup"]
+    row["attachment"].update(hookKinds=["review"], accountMemoryBatch=True, isStartup=False)
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "observation" and item.origin == "system"
+    assert 'hookKinds: ["review"]' in item.text
+    assert "accountMemoryBatch: true" in item.text and "isStartup: false" in item.text
+    for field in ("accountMemoryBatch", "isStartup"):
+        row["attachment"][field] = 1
+        assert any(f"{field}: expected boolean" in error for error in unclassified(row))
+
+
+@pytest.mark.parametrize("rendered", [True, False])
+def test_blocking_hook_visibility(tmp_path: Path, rendered: bool) -> None:
+    """Only the rendering is directly visible to the model."""
+    row = _blocking_error("Needs edits")
+    if rendered:
+        row["rendered"] = [{"content": "<system-reminder>Review required</system-reminder>"}]
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "observation" and item.origin == "system"
+    if rendered:
+        assert item.text == "Review required\n[Not seen by the AI] blockingError: Needs edits"
+    else:
+        assert item.text.startswith("[Not seen by the AI] ")
+        assert item.text.count("check draft") == item.text.count("Needs edits") == 1
+
+
+@pytest.mark.parametrize(
+    ("row", "field"),
+    [
+        (_attachment("hook_blocking_error", blockingError={"extra": 1}), "blockingError.extra"),
+        (_claude_user("u", "text", hookFeedback={"extra": 1}), "hookFeedback.extra"),
+        (
+            _result("no", permissionDecision={**_ACCEPT, "hookFraming": {"extra": 1}}),
+            "permissionDecision.hookFraming.extra",
+        ),
+    ],
+)
+def test_closed_hook_objects(tmp_path: Path, row: Row, field: str) -> None:
+    """Nested additions require classification even when they look harmless."""
+    with pytest.raises(ValueError, match=field + ": unknown field"):
+        next(claude_units(_write(tmp_path, _call("Bash"), row)))
+
+
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize(
+    "delivery",
+    [
+        _claude_user("f", "Stop hook feedback: Missing tests\nMore", isMeta=True),
+        _claude_user("f", "Review\nMissing tests", hookText=True),
+        _result("Denied: Missing tests", is_error=True),
+        None,
+    ],
+    ids=["stop", "hook", "denial", "unseen"],
+)
+def test_hook_error_once(tmp_path: Path, first: bool, delivery: Row | None) -> None:
+    """The delivered wording wins regardless of record order."""
+    rows = [
+        _blocking_error("Missing tests"),
+        _system("stop_hook_summary", hookErrors=["Missing tests"]),
+    ]
+    if delivery:
+        rows.append(delivery)
+    items = list(claude_units(_write(tmp_path, *(rows if first else reversed(rows)))))
+    texts = [i.text for i in items if i.kind == "observation"]
+    assert len(texts) == len(items)
+    assert sum(t.count("Missing tests") for t in texts) == 1
+    assert any("check draft" in t for t in texts)
+    if delivery:
+        assert "Missing tests" in texts[-1 if first else 0]
+        assert "Not seen" not in texts[-1 if first else 0]
+
+
+@pytest.mark.parametrize(
+    ("text", "call"), [("unblocked", "tx"), ("blocked here", "tx"), ("blocked", "other")]
+)
+def test_unrelated_error_is_kept(tmp_path: Path, text: str, call: str) -> None:
+    """Substrings and errors from another tool do not establish delivery."""
+    hook, _ = claude_units(
+        _write(tmp_path, _blocking_error("blocked", call), _result(text, is_error=True))
+    )
+    assert hook.kind == "observation" and "blocked" in hook.text
+
+
+def test_rendered_hook_preserves_longer_words(tmp_path: Path) -> None:
+    """Only the complete delivered line is redundant."""
+    row = _blocking_error("blocked") | {"rendered": [{"content": "unblocked\nblocked"}]}
+    assert _texts(list(claude_units(_write(tmp_path, row, _result("blocked", is_error=True))))) == [
+        ("observation", "unblocked"),
+        ("observation", "blocked"),
+    ]
+
+
+@pytest.mark.parametrize("in_body", [True, False])
+def test_hook_lead_and_goal(tmp_path: Path, in_body: bool) -> None:
+    """The harness lead has one event and cannot hide the goal or its verdict."""
+    lead = "A hook supplied feedback."
+    body = "Stop hook feedback:\n[ship it]: Missing tests"
+    text = lead + "\n" + body if in_body else body
+    fields = {
+        "hookText": True,
+        "hookTextLead": lead,
+        "hookKinds": ["Stop", "lint"],
+        "hookFeedback": {"event": "Review", "text_at": 3},
+    }
+    status = _attachment("goal_status", condition="ship it", reason="Missing tests", met=False)
+    goal, intro, feedback, again = claude_units(
+        _write(
+            tmp_path,
+            status,
+            _claude_user("f", text, **fields),
+            _claude_user("g", text, isMeta=True, sourceToolUseID="tx", **fields),
+        )
+    )
+    assert goal.kind == "user_message" and goal.body == "ship it"
+    assert intro.kind == "observation" and intro.text == lead
+    for item in (feedback, again):
+        assert item.kind == "observation" and item.origin == "system"
+        assert item.text.startswith("Stop hook feedback:\n[[the user's /goal]]: Missing tests\n")
+        assert item.text.count("Stop") == 1 and "text_at" not in item.text
+        assert "Review" in item.text and "lint" in item.text
+
+
+def test_hook_text_respects_authorship(tmp_path: Path) -> None:
+    """A human origin is authoritative even when hook flags are present."""
+    row = _claude_user("u", "My words", origin={"kind": "human"}, hookText=True)
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "user_message" and item.body == "My words"
+
+
+@pytest.mark.parametrize(
+    ("fields", "problem"),
+    [
+        ({"hookText": 1}, "hookText: expected boolean"),
+        ({"hookFeedback": {"text_at": False}}, "text_at: expected integer"),
+        (
+            {"permissionDecision": {**_ACCEPT, "textBesideOwnRows": 1}},
+            "textBesideOwnRows: expected boolean",
+        ),
+    ],
+)
+def test_hook_field_types(fields: Row, problem: str) -> None:
+    """Offsets are integers and flags require JSON booleans."""
+    assert any(problem in error for error in unclassified(_result("ok", **fields)))
+
+
+def test_summary_without_attachment(tmp_path: Path) -> None:
+    """Delivery can explain a summary even if the attachment is absent."""
+    summary = _system("stop_hook_summary", toolUseID="tx", hookErrors=["Try later", "Other"])
+    result = _result("Denied: Try later", is_error=True)
+    assert _texts(list(claude_units(_write(tmp_path, summary, result)))) == [
+        ("observation", "[Not seen by the AI] Other"),
+        ("observation", "Denied: Try later"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "approval", "rejection"),
+    [
+        ("user_temporary", True, True),
+        ("user_permanent", True, False),
+        ("user_abort", False, True),
+        ("user_reject", False, True),
+        ("config", False, False),
+        ("hook", False, False),
+        ("classifier", False, False),
+    ],
+)
+@pytest.mark.parametrize("decision", ["accept", "reject"])
+def test_permission_sources(
+    tmp_path: Path, source: str, approval: bool, rejection: bool, decision: str
+) -> None:
+    """An automatic denial can carry the same wording as a personal one."""
+    reject = decision == "reject"
+    row = _result(
+        "User denied this tool use." if reject else "ok",
+        is_error=reject,
+        permissionDecision={"source": source, "decision": decision},
+    )
+    items = list(claude_units(_write(tmp_path, row)))
+    expected = []
+    if reject and rejection:
+        expected.append("rejection")
+    elif not reject and approval:
+        expected.append("approval")
+    assert [i.signal for i in items if i.kind == "user_signal"] == expected
+    assert any(i.kind == "observation" for i in items) == ("rejection" not in expected)
+
+
+@pytest.mark.parametrize("included", [True, False])
+def test_hook_denial_framing(tmp_path: Path, included: bool) -> None:
+    """The denial and its framing stay on the tool result."""
+    lead = "Blocked by the hook."
+    decision = {
+        "source": "hook",
+        "decision": "reject",
+        "hookFraming": {"lead": lead},
+        "textBesideOwnRows": True,
+    }
+    row = _result(
+        (lead + " " if included else "") + "Try later",
+        is_error=True,
+        permissionDecision=decision,
+        toolDenialKind="user-rejected",
+    )
+    (result,) = claude_units(_write(tmp_path, row))
+    assert result.kind == "observation" and result.origin == "tool_result" and result.is_error
+    assert result.text.count(lead) == 1 and "Try later" in result.text
+    assert "textBesideOwnRows" not in result.text
+
+
+def _bash_diff() -> Row:
+    hunk = {
+        "oldStart": 1,
+        "oldLines": 1,
+        "newStart": 1,
+        "newLines": 2,
+        "lines": ["-old", "+one", "+two"],
+    }
+    return {
+        "changedFiles": ["a", "b", "c"],
+        "changedLines": {"added": 2, "removed": 1},
+        "createdFiles": ["b", "d"],
+        "deletedFiles": ["e", "f"],
+        "files": [
+            {"filePath": "a", "hunks": [hunk]},
+            {"filePath": "b", "created": True},
+            {"filePath": "e", "deleted": True},
+        ],
+        "moreFiles": 2,
+        "shared": True,
+        "skipped": "large file",
+        "screened": False,
+    }
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_command_file_changes(tmp_path: Path, failed: bool) -> None:
+    """Failed and successful commands carry their diffs at different levels."""
+    fields = {"bashEditDiff": _bash_diff()}
+    row = _result(
+        "output",
+        is_error=failed,
+        **(fields if failed else {"toolUseResult": {"stdout": "output", **fields}}),
+    )
+    _, result = claude_units(_write(tmp_path, _call("Bash", command="run"), row))
+    assert (
+        result.kind == "observation"
+        and result.origin == "tool_result"
+        and result.is_error == failed
+    )
+    assert result.text == (
+        "output\na\n@@ -1,1 +1,2 @@\n-old\n+one\n+two\nb (created)\ne (deleted)\nc\nd (created)\nf (deleted)"
+        "\n2 more files\nshared: true\nskipped: large file"
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "omit"),
+    [
+        ("one\ntwo", True),
+        ("one\nextra\ntwo", False),
+        ("two\none", False),
+        ("someone\ntwo", False),
+        ("one\ntwosome", False),
+    ],
+)
+def test_command_contains_added_lines(tmp_path: Path, command: str, omit: bool) -> None:
+    """Whole adjacent lines can account for additions, never deletions or ranges."""
+    row = _result("done", toolUseResult={"bashEditDiff": _bash_diff()})
+    _, result = claude_units(
+        _write(tmp_path, _call("Bash", command=f"cat >a <<EOF\n{command}\nEOF"), row)
+    )
+    assert result.kind == "observation" and "\na\n" in result.text
+    assert "@@ -1,1 +1,2 @@\n-old" in result.text
+    assert result.text.count("(added lines as in the command)") == int(omit)
+    assert ("+one" not in result.text) == omit
+
+
+@pytest.mark.parametrize(
+    ("diff", "extra"),
+    [
+        ({}, ""),
+        ({"moreFiles": 3}, "\n3 more files"),
+        ({"unavailable": True}, "\ndiff unavailable"),
+        ({"shared": [], "skipped": None, "screened": "secret"}, "\nscreened: secret"),
+    ],
+)
+def test_partial_diff(tmp_path: Path, diff: Row, extra: str) -> None:
+    """A diff can report only the reason details are missing."""
+    (item,) = claude_units(_write(tmp_path, _result("done", bashEditDiff=diff)))
+    assert item.kind == "observation" and item.text == "done" + extra
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [
+        {"newKey": 1},
+        {"changedLines": {"newKey": 1}},
+        {"files": [{"newKey": 1}]},
+        {"files": [{"hunks": [{"newKey": 1}]}]},
+    ],
+)
+def test_closed_diff_objects(tmp_path: Path, diff: Row) -> None:
+    """The enclosing tool payload remains open, even though its diff is closed."""
+    row = _result("done", toolUseResult={"bashEditDiff": diff})
+    with pytest.raises(ValueError, match="newKey"):
+        next(claude_units(_write(tmp_path, _call("Bash"), row)))
+
+
+def test_subagent_file_changes(tmp_path: Path) -> None:
+    """Subagent changes are a UI notice, independent of the issuing tool."""
+    row = _system("subagent_file_changes", content="Updates", bashEditDiff=_bash_diff())
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "observation" and item.origin == "system"
+    assert item.text.startswith("[Not seen by the AI] Updates\na\n@@ -1,1 +1,2 @@\n")
+
+
+@pytest.mark.parametrize(
+    ("content", "meta", "expected"),
+    [
+        ('{ "n": 2 }', {"structuredContent": {"n": 2}}, '{ "n": 2 }'),
+        ([_text("Report"), _text('{"n":2}')], {"structuredContent": {"n": 2}}, 'Report\n{"n":2}'),
+        (
+            [_text('{"n":2}'), _text("false")],
+            {"structuredContent": {"result": [{"n": 2}, False]}, "_meta": {"count": 2}},
+            '{"n":2}\nfalse\nmcpMeta._meta.count: 2',
+        ),
+        (
+            [_text("part\none"), _text("part two")],
+            {"structuredContent": {"result": ["part\none", "part two"]}},
+            "part\none\npart two",
+        ),
+        (
+            "shown",
+            {"structuredContent": {"a": "shown", "b": "new words"}, "extra": "more words"},
+            "shown\nmcpMeta.structuredContent.b: new words\nmcpMeta.extra: more words",
+        ),
+        ("ok", {"_meta": {"note": "server warning"}}, "ok\nmcpMeta._meta.note: server warning"),
+    ],
+)
+def test_mcp_payload(tmp_path: Path, content: str | list[Row], meta: Row, expected: str) -> None:
+    """Structured output can repeat one JSON block of a longer response."""
+    row = _result("", mcpMeta=meta)
+    row["message"]["content"][0]["content"] = content
+    if isinstance(content, list):
+        row["toolResultParts"] = content
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "observation" and item.tool_use_id == "tx" and item.text == expected
+
+
+@pytest.mark.parametrize("rendered", [True, False])
+@pytest.mark.parametrize(
+    "instructions", ["Keep this rule", "New rule", ["Keep this rule", "New rule"]]
+)
+def test_server_instructions(tmp_path: Path, rendered: bool, instructions: str | list[str]) -> None:
+    """New server wording can supplement a rendered rule or its raw blocks."""
+    row = _attachment(
+        "mcp_instructions_delta",
+        addedBlocks=[] if rendered else ["Keep this rule"],
+        addedServerInstructions=instructions,
+    )
+    if rendered:
+        row["rendered"] = [{"content": "Keep this rule"}]
+    items = list(claude_units(_write(tmp_path, row)))
+    assert all(i.kind == "system_rules" for i in items)
+    text = "\n".join(i.body for i in items if i.kind == "system_rules")
+    assert text.count("Keep this rule") == 1
+    assert text.count("New rule") == int("New rule" in instructions)
+    if rendered and "New rule" in instructions:
+        assert len(items) == 2
+
+
+def test_executed_input_changes(tmp_path: Path) -> None:
+    """A tool outside the edit family can also have its input changed."""
+    call = _call("Search", pattern="old", path="same", flag=False)
+    row = _result(
+        "new", executedInput={"sources": ["hook"], "pattern": "new", "path": "same", "flag": 0}
+    )
+    _, result = claude_units(_write(tmp_path, call, row))
+    assert result.kind == "observation" and result.tool_use_id == "tx"
+    assert result.text == 'new\nInput that ran:\nsources: ["hook"]\npattern: new\nflag: 0'
+
+
+@pytest.mark.parametrize("rendered", [True, False])
+def test_memory_notice(tmp_path: Path, rendered: bool) -> None:
+    """The reason can already be in the notice."""
+    row = _attachment("memory_location_notice", lines=["First", "Second"], reason="New location")
+    if rendered:
+        row["rendered"] = [{"content": "New location here"}]
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "observation" and item.origin == "system"
+    assert item.text == ("New location here" if rendered else "First\nSecond\nreason: New location")
+
+
+@pytest.mark.parametrize(
+    ("row", "field"),
+    [
+        (_attachment("credential_org"), "attachment.accountUuid"),
+        (_assistant(_text("text")), "entrypointInherited"),
+        (_attachment("date", date="today"), "entrypointInherited"),
+        *[
+            (_claude_user("u", "text"), key)
+            for key in (
+                "entrypointInherited",
+                "clientPlatform",
+                "turnAttributionKey",
+                "senderMarks",
+            )
+        ],
+        *[
+            (row, prefix + key)
+            for row, prefix in [
+                (_queued("text", origin={"kind": "human"}), "attachment.origin."),
+                (_claude_user("u", "text", origin={"kind": "human"}), "origin."),
+            ]
+            for key in ("subkind", "fireReason")
+        ],
+    ],
+)
+def test_bookkeeping_rejects_prose(row: Row, field: str) -> None:
+    """Unconfirmed fields may contain identifiers and must fail closed on prose."""
+    baseline = conversation_payload(row)
+    row = deepcopy(row)
+    parent = row
+    *path, key = field.split(".")
+    for step in path:
+        parent = parent[step]
+    parent[key] = "label"
+    assert conversation_payload(row) == baseline
+    parent[key] = "A new sentence."
+    with pytest.raises(ValueError, match=key + ": unexpected whitespace"):
+        conversation_payload(row)
+
+
+@pytest.mark.parametrize("queued", [True, False])
+def test_host_injected_preserves_origin(tmp_path: Path, queued: bool) -> None:
+    """The host injection flag does not change the explicitly named author."""
+    origin = {"kind": "human", "hostInjected": True}
+    row = _queued("text", origin=origin) if queued else _claude_user("u", "text", origin=origin)
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "user_message" and item.body == "text"
+    origin["hostInjected"] = 1
+    assert any("hostInjected: expected boolean" in error for error in unclassified(row))
+
+
+@pytest.mark.parametrize("field", ["entrypointInherited", "source"])
+def test_system_bookkeeping(field: str) -> None:
+    """The same row passes through both the record and subtype schemas."""
+    for name in SCHEMA.root:
+        if name.startswith("system:"):
+            row = _system(name.removeprefix("system:"))
+            assert conversation_payload(row | {field: "label"}) == conversation_payload(row)
+            errors = unclassified(row | {field: "A new sentence."})
+            for shape in ("record:system", name):
+                assert f"{shape}.{field}: unexpected whitespace in bookkeeping" in errors
+
+
+@pytest.mark.parametrize("source", ["config", "hook", "classifier"])
+@pytest.mark.parametrize("decision", ["accept", "reject"])
+def test_personal_denial_survives_automation(tmp_path: Path, source: str, decision: str) -> None:
+    """An earlier accept or an automatic denial cannot erase a person's explicit refusal."""
+    row = _result(
+        _REJECT + "Wait here",
+        is_error=True,
+        permissionDecision={"source": source, "decision": decision},
+        toolDenialKind="user-rejected",
+    )
+    if decision == "reject":
+        row["toolDenialByPerson"] = True
+    signal, message = claude_units(_write(tmp_path, row))
+    assert signal.kind == "user_signal" and signal.signal == "rejection"
+    assert "Wait here" not in signal.text
+    assert message.kind == "user_message" and message.body == "Wait here"
+
+
+@pytest.mark.parametrize("blank", [False, True])
+def test_command_diff_multiple_hunks(tmp_path: Path, blank: bool) -> None:
+    """One citation covers the file, including hunks that keep their context lines."""
+    diff = _bash_diff()
+    hunks = diff["files"][0]["hunks"]
+    additions = ["  ", " "] if blank else ["one", "two"]
+    hunks[0]["lines"] = ["-old", "+" + additions[0], " context"]
+    hunks.append({**hunks[0], "oldStart": 7, "lines": ["-other", "+" + additions[1]]})
+    _, item = claude_units(
+        _write(
+            tmp_path,
+            _call("Bash", command="\n".join(additions)),
+            _result("done", bashEditDiff=diff),
+        )
+    )
+    assert item.kind == "observation"
+    assert item.text.count("(added lines as in the command)") == int(not blank)
+    assert item.text.count("@@ -") == 2 and "-other" in item.text and " context" in item.text
+    assert [s[1:] for s in item.text.splitlines() if s.startswith("+")] == (
+        additions if blank else []
+    )
+
+
+def test_stop_feedback_lead_keeps_goal_citation(tmp_path: Path) -> None:
+    """The Stop prefix belongs to the verdict itself."""
+    lead = "Stop hook feedback:"
+    status = _attachment("goal_status", condition="ship it", reason="Try again", met=False)
+    row = _claude_user("f", lead + " [ship it]: Try again", hookText=True, hookTextLead=lead)
+    _, item = claude_units(_write(tmp_path, status, row))
+    assert (
+        item.kind == "observation"
+        and item.text == "Stop hook feedback: [[the user's /goal]]: Try again"
+    )
+
+
+@pytest.mark.parametrize(
+    "fields", [{"hookTextLead": "From hook"}, {"hookFeedback": {"event": "Review"}}]
+)
+def test_feedback_across_parts(tmp_path: Path, fields: Row) -> None:
+    """A later delivery also accounts for the error when cutting just the first slice."""
+    feedback = _claude_user("f", "Error text", sourceToolUseID="tx", **fields)
+    path = _write(tmp_path, _blocking_error("Error text"), feedback, name="claude-demo.jsonl")
+    first = write_part(path, 0, 1, None, tmp_path / "first", None, "test")
+    second = write_part(path, 1, None, None, tmp_path / "second", None, "test")
+    (notice,) = claude_units(first)
+    assert (
+        notice.kind == "observation"
+        and "check draft" in notice.text
+        and "Error text" not in notice.text
+    )
+    rest = list(claude_units(second))
+    assert [notice, *rest] == list(claude_units(path))
+    assert all(i.kind == "observation" and i.origin == "system" for i in rest)
+    assert sum(i.text.count("Error text") for i in rest if i.kind == "observation") == 1
+
+
+def test_hook_labels_only_supplement_the_body(tmp_path: Path) -> None:
+    """A kind alone cannot change authorship. Duplicate labels add no wording."""
+    human = _claude_user("u", "A request", hookKinds=["request"])
+    hook = _claude_user(
+        "h", "Review now", hookFeedback={"event": " Review "}, hookKinds=["lint", "lint ", "Review"]
+    )
+    assert _texts(list(claude_units(_write(tmp_path, human, hook)))) == [
+        ("user_message", "A request"),
+        ("observation", "Review now\nhookKinds[0]: lint"),
+    ]
+
+
+def test_empty_meta_is_independent_of_hook_framing(tmp_path: Path) -> None:
+    """An empty meta record survives. A lead-only message has no second body."""
+    rows = [
+        _claude_user("m", "", isMeta=True),
+        _claude_user("h", "Intro", hookText=True, hookTextLead="Intro"),
+    ]
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == [
+        ("observation", ""),
+        ("observation", "Intro"),
+    ]
+
+
+@pytest.mark.parametrize("rendered", [True, False])
+def test_distinct_blocking_command(tmp_path: Path, rendered: bool) -> None:
+    """The nested invocation can differ from the configured command."""
+    row = _blocking_error("  Needs edits\n")
+    row["attachment"]["blockingError"]["command"] = "run checker"
+    if rendered:
+        row["rendered"] = [{"content": "Review: Needs edits"}]
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "observation" and item.text.count("Needs edits") == 1
+    assert item.text.count("run checker") == 1
+    if rendered:
+        assert item.text.startswith("Review: Needs edits\n[Not seen by the AI] ")
+    else:
+        assert "check draft" in item.text
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_hook_error_whitespace_and_denial_lead(tmp_path: Path, delivered: bool) -> None:
+    """A denial lead need not end in a colon or newline."""
+    summary = _system("stop_hook_summary", hookErrors=[" Issue found\n"])
+    rows = [summary, _blocking_error("\nIssue found  ")]
+    if delivered:
+        decision = {"decision": "reject", "source": "hook", "hookFraming": {"lead": " Refused — "}}
+        rows.append(_result("Refused — Issue found", is_error=True, permissionDecision=decision))
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert len(items) == 1 + int(delivered)
+    assert sum(i.text.count("Issue found") for i in items if i.kind == "observation") == 1
+
+
+@pytest.mark.parametrize("rendered", [True, False])
+def test_named_server_instructions_match_whole_lines(tmp_path: Path, rendered: bool) -> None:
+    """Server names identify the extra sections. A short rule can occur inside a different word."""
+    text = "unblocked\nKeep this rule"
+    row = _attachment(
+        "mcp_instructions_delta",
+        addedBlocks=[] if rendered else [text],
+        addedServerInstructions={"alpha": "blocked", "beta": "  Keep this rule\n"},
+    )
+    if rendered:
+        row["rendered"] = [{"content": text}]
+    original, extra = claude_units(_write(tmp_path, row))
+    assert original.kind == "system_rules" and text in original.body
+    assert extra.kind == "system_rules" and extra.name == "alpha" and extra.body == "blocked"
+
+
+@pytest.mark.parametrize("value", [None, 42, [42], [["nested"]], {"demo": ["nested"]}])
+def test_server_instructions_require_strings(value: object) -> None:
+    """Only flat collections have a defined server attribution."""
+    row = _attachment("mcp_instructions_delta", addedServerInstructions=value)
+    assert any("addedServerInstructions" in error for error in unclassified(row))
+
+
+@pytest.mark.parametrize("proposed", [{"plan": "draft"}, {}])
+def test_executed_plan_already_given(tmp_path: Path, proposed: Row) -> None:
+    """The accepted plan is in the correction or the result, including file-based approvals."""
+    row = _result(
+        "approved",
+        permissionDecision=_ACCEPT,
+        toolUseResult={"plan": "Final plan"},
+        executedInput={"plan": "Final plan", "sources": ["review"]},
+    )
+    _, signal, result = claude_units(_write(tmp_path, _call("ExitPlanMode", **proposed), row))
+    assert signal.kind == "user_signal" and result.kind == "observation"
+    assert (signal.text + result.text).count("Final plan") == 1
+    assert 'Input that ran:\nsources: ["review"]' in result.text
+
+
+def test_shortened_executed_plan_is_shown(tmp_path: Path) -> None:
+    """A plan that ran can be a part of the plan that the result quotes."""
+    plan = "step one\nstep two"
+    row = _result(
+        f"User has approved your plan.\n{plan}",
+        permissionDecision=_ACCEPT,
+        toolUseResult={"plan": plan},
+        executedInput={"plan": "step one", "sources": ["hook"]},
+    )
+    *_, result = claude_units(_write(tmp_path, _call("ExitPlanMode", plan=plan), row))
+    assert result.kind == "observation"
+    assert "plan: step one" in result.text.partition("Input that ran:")[2]
+
+
+def test_known_brief_values() -> None:
+    """Both values occur in recorded sessions."""
+    for brief in ("other", "asked"):
+        assert not unclassified(_claude_user("u", "go", brief=brief))
+    assert unclassified(_claude_user("u", "go", brief="new"))
+
+
+def test_subagent_notices_are_events(tmp_path: Path) -> None:
+    """Two distinct changes may have identical summaries."""
+    rows = [
+        _system("subagent_file_changes", key, content=None, bashEditDiff={"changedFiles": ["a"]})
+        for key in ("first", "next")
+    ]
+    assert (
+        _texts(list(claude_units(_write(tmp_path, *rows))))
+        == [("observation", "[Not seen by the AI] a")] * 2
+    )
+
+
+def test_conflicting_diff_locations() -> None:
+    """Both representations may be present only when their payloads agree."""
+    row = _result(
+        "ok", bashEditDiff={"moreFiles": 1}, toolUseResult={"bashEditDiff": {"moreFiles": 2}}
+    )
+    assert any("bashEditDiff" in error for error in unclassified(row))
+
+
+def test_same_diff_across_forks(tmp_path: Path) -> None:
+    """A null outer diff cannot shadow the same successful command on a fork."""
+    diff = _bash_diff()
+    row = _result("ok", bashEditDiff=None, toolUseResult={"bashEditDiff": diff})
+    assert not unclassified(row | {"bashEditDiff": diff})
+    sources = [
+        Source(
+            path=_write(tmp_path, record | {"sessionId": name}, name=name),
+            session_id=name,
+            label=name,
+        )
+        for name, record in (("parent", row), ("child", row | {"bashEditDiff": diff}))
+    ]
+    output = tmp_path / "merged"
+    result = merge(sources, output, claude.copy_key, conversation_payload)
+    assert result.records == result.copies_dropped == 1
+    (item,) = claude_units(output)
+    assert item.kind == "observation" and item.text.count("+one") == 1
+
+
+def test_null_hook_and_result_fields(tmp_path: Path) -> None:
+    """Optional nulls have the same effect as omitted fields."""
+    hook = _attachment("hook_blocking_error", command="check", blockingError=None)
+    message = _claude_user("u", "go", hookFeedback=None)
+    decision = {"decision": "reject", "source": "hook", "hookFraming": None}
+    result = _result(
+        "denied",
+        is_error=True,
+        permissionDecision=decision,
+        executedInput=None,
+        bashEditDiff=None,
+        mcpMeta=None,
+    )
+    assert conversation_payload(hook) == conversation_payload(
+        _attachment("hook_blocking_error", command="check")
+    )
+    assert conversation_payload(message) == conversation_payload(_claude_user("u", "go"))
+    assert conversation_payload(result) == conversation_payload(
+        _result(
+            "denied", is_error=True, permissionDecision={"decision": "reject", "source": "hook"}
+        )
+    )
+    assert _texts(list(claude_units(_write(tmp_path, hook, message, result)))) == [
+        ("observation", "[Not seen by the AI] hook_blocking_error:\ncommand: check"),
+        ("user_message", "go"),
+        ("observation", "denied"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("diff", "expected"),
+    [
+        ({"files": None, "moreFiles": None, "changedLines": None}, "done"),
+        (
+            {
+                "files": [{"filePath": "a", "hunks": None}],
+                "changedLines": {"added": None, "removed": None},
+                "createdFiles": None,
+                "changedFiles": None,
+                "deletedFiles": None,
+            },
+            "done\na",
+        ),
+    ],
+)
+def test_nullable_diff_collections(tmp_path: Path, diff: Row, expected: str) -> None:
+    """A missing hunk list still leaves its file path."""
+    row = _result("done", bashEditDiff=diff, toolUseResult={"bashEditDiff": None})
+    assert _texts(list(claude_units(_write(tmp_path, row)))) == [("observation", expected)]
+
+
+@pytest.mark.parametrize(
+    ("row", "field"),
+    [
+        (_system("subagent_file_changes", content=["text"]), "content"),
+        (_claude_user("u", "body", hookTextLead=1), "hookTextLead"),
+        (_claude_user("u", "body", hookFeedback={"event": 1}), "hookFeedback.event"),
+        (_claude_user("u", "body", hookKinds="Stop"), "hookKinds"),
+        (_result("no", permissionDecision={**_ACCEPT, "hookFraming": "bad"}), "hookFraming"),
+        (
+            _result("no", permissionDecision={**_ACCEPT, "hookFraming": {"lead": []}}),
+            "hookFraming.lead",
+        ),
+        (_result("ok", executedInput="bad"), "executedInput"),
+        (_result("ok", executedInput={"sources": "bad"}), "executedInput.sources"),
+        (
+            _attachment("hook_blocking_error", blockingError={"blockingError": []}),
+            "blockingError.blockingError",
+        ),
+        (
+            _attachment("hook_blocking_error", blockingError={"blockingError": "no", "command": 1}),
+            "blockingError.command",
+        ),
+        (_attachment("hook_additional_context"), "content"),
+        (_attachment("hook_additional_context", content="hello"), "content"),
+        (_attachment("hook_blocking_error", command=1), "command"),
+        (_attachment("memory_location_notice", lines="hello"), "lines"),
+        (_attachment("mcp_instructions_delta", addedBlocks="hello"), "addedBlocks"),
+        (_system("stop_hook_summary", hookErrors="oops"), "hookErrors"),
+        (_system("stop_hook_summary", hookAdditionalContext="bad"), "hookAdditionalContext"),
+    ],
+)
+def test_malformed_reported_values(row: Row, field: str) -> None:
+    """Report malformed fields during preflight, before any text is emitted."""
+    assert any(field in error for error in unclassified(row))
+
+
+@pytest.mark.parametrize(
+    ("diff", "field"),
+    [
+        ({"changedFiles": "a"}, "changedFiles"),
+        ({"createdFiles": [1]}, "createdFiles"),
+        ({"deletedFiles": [{}]}, "deletedFiles"),
+        ({"changedLines": "one"}, "changedLines"),
+        ({"files": [{}]}, "filePath"),
+        ({"files": [{"filePath": ["a"]}]}, "filePath"),
+        ({"files": [{"filePath": "a", "hunks": [{}]}]}, "hunk"),
+        ({"files": [{"filePath": "a", "hunks": [{"lines": []}]}]}, "hunk"),
+    ],
+)
+def test_malformed_diff_entries(diff: Row, field: str) -> None:
+    """Paths and hunk ranges cannot be inferred from a partial file entry."""
+    row = _result("ok", toolUseResult={"bashEditDiff": diff})
+    assert any(field in error for error in unclassified(row))
+
+
+@pytest.mark.parametrize("lines", ["+new", [False], None])
+def test_malformed_hunk_lines(lines: object) -> None:
+    """A hunk requires a list of complete text lines."""
+    diff = _bash_diff()
+    diff["files"][0]["hunks"][0]["lines"] = lines
+    assert any("lines" in error for error in unclassified(_result("ok", bashEditDiff=diff)))

@@ -14,8 +14,20 @@ from typing import Any
 import attrs
 
 from intent_aligner.claude_queue import Ledger, Position, canonical
-from intent_aligner.claude_schema import conversation_payload, same_json, unclassified
-from intent_aligner.claude_speech import AUTHORS, UTTERANCES, Part, parts
+from intent_aligner.claude_schema import (
+    bash_edit_diff,
+    conversation_payload,
+    same_json,
+    unclassified,
+)
+from intent_aligner.claude_speech import (
+    AUTHORS,
+    UTTERANCES,
+    Part,
+    has_hook_feedback,
+    hook_denial_lead,
+    parts,
+)
 from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
 from intent_aligner.merge import duplicate, missing_record
 
@@ -31,6 +43,13 @@ def record_key(record: Row, line: int, session: str, part: int = 0) -> str:
     part = provenance.get("part", part)
     suffix = f":{part}" if part else ""
     return f"{record['type']}:{provenance.get('session', session)}:{provenance.get('line', line)}{suffix}"
+
+
+def hook_wording(error: str) -> re.Pattern[str]:
+    """A hook may follow a label on a line, including in a multiline denial."""
+    return re.compile(
+        r"(?:^|(?<=: ))[ \t]*" + re.escape(error.strip()) + r"[ \t]*\r?$", re.MULTILINE
+    )
 
 
 @attrs.frozen(kw_only=True)
@@ -67,6 +86,10 @@ class Timeline:
     first_stamp: str = ""
     last_stamp: str = ""
     feedback: dict[str, list[str]] = attrs.Factory(dict)
+    hook_feedback: set[str] = attrs.Factory(set)
+    error_results: dict[str, str] = attrs.Factory(dict)
+    blocking_errors: set[str] = attrs.Factory(set)
+    cited_calls: set[str] = attrs.Factory(set)
     _current_goal: str = ""
     _goal_sources: dict[str, str] = attrs.Factory(dict)
     _pending_goals: dict[str, tuple[Position, int]] = attrs.Factory(dict)
@@ -89,6 +112,12 @@ class Timeline:
     _utterances: set[str] = attrs.Factory(set)
     _sources: list[tuple[Position, str, tuple[str, ...]]] = attrs.Factory(list)
     words: set[str] = attrs.Factory(set)
+
+    def hook_delivered(self, pattern: re.Pattern[str], call: str | None) -> bool:
+        """Only the tool identified by the hook can explain a matching denial."""
+        if call and pattern.search(self.error_results.get(call, "")):
+            return True
+        return any(pattern.search(body) for body in self.hook_feedback)
 
     def visit(self, row: Row, line: Position, tools: _ToolHistory) -> None:
         """Index deliveries and their duplicates without retaining full transcripts."""
@@ -115,6 +144,11 @@ class Timeline:
         elif kind == "queue-operation":
             self.ledger.operation(line, row)
         elif kind == "attachment":
+            attachment = row["attachment"]
+            if attachment["type"] == "hook_blocking_error" and (
+                error := attachment.get("blockingError")
+            ):
+                self.blocking_errors.add(error["blockingError"].strip())
             if "uuid" in row and row.get("parentUuid"):
                 self._parents[row["uuid"]] = row["parentUuid"]
         elif kind == "user":
@@ -161,9 +195,14 @@ class Timeline:
             for index, part in enumerate(pieces):
                 if part.kind == "tool_result":
                     assert part.block is not None
-                    tools.results[part.block["tool_use_id"]] = hashlib.sha256(
-                        part.body.encode()
-                    ).digest()
+                    call = part.block["tool_use_id"]
+                    tools.results[call] = hashlib.sha256(part.body.encode()).digest()
+                    if part.block.get("is_error"):
+                        self.error_results[call] = (
+                            part.body.lstrip().removeprefix(hook_denial_lead(row)).strip()
+                        )
+                    if row.get("executedInput") or bash_edit_diff(row):
+                        self.cited_calls.add(call)
                 if part.kind == "goal":
                     if not part.body.strip():
                         raise ValueError("Blank goal condition.")
@@ -197,8 +236,12 @@ class Timeline:
                             self._utterances.add(row["uuid"])
                 if part.kind == "image_source":
                     self._sources.append((line, row.get("parentUuid", ""), part.images))
-                if part.kind == "meta" and part.body.lstrip().startswith("Stop hook feedback"):
-                    self.feedback.setdefault(self._current_goal, []).append(part.body)
+                if part.kind == "meta":
+                    stop = part.body.lstrip().startswith("Stop hook feedback")
+                    if stop:
+                        self.feedback.setdefault(self._current_goal, []).append(part.body)
+                    if stop or has_hook_feedback(row):
+                        self.hook_feedback.add(part.body.strip())
 
     def _link_interrupt(self, row: Row, line: Position, pieces: list[Part]) -> None:
         """A harness marker can repeat a tool stop in this or the preceding user record."""

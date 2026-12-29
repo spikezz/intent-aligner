@@ -80,7 +80,7 @@ Only the offline transcript recheck receives the entire read-only Claude `projec
 
 The tracker and cutter share `intent_aligner/claude_schema.yaml`. The tracker calls the cutter's `unclassified(record)` on every record. It reports unknown names, values outside an enumeration, wrong types, unexpected whitespace in bookkeeping and inconsistent structures.
 
-The first dot separates a shape from its field path. For example, `record:user.origin.kind` selects `kind` inside the user record's `origin` object. Described objects reject unknown keys. In `artifacts.*.threads`, the wildcard selects every child of the `artifacts` mapping. A new key inside an entry is reported with the wildcard in place of its private identifier. The checker uses the concrete keys to change a value and treats those keys as interchangeable for proof.
+The first dot separates a shape from its field path. For example, `record:user.origin.kind` selects `kind` inside the user record's `origin` object. Closed objects reject unknown keys. Each tool can supply its own fields in `toolUseResult`. Its `bashEditDiff` object, file entries and hunks are closed. In `artifacts.*.threads`, the wildcard selects every child of the `artifacts` mapping. A new key inside an entry is reported with the wildcard in place of its private identifier. The checker uses the concrete keys to change a value and treats those keys as interchangeable for proof.
 
 Each new entry's numeric `since` must match the earliest observation in the scan or ledger. An unversioned record inherits the preceding version in its file or the first later one. For a file without a version, the report labels its value types `unknown` and uses the release under test when no version is known.
 
