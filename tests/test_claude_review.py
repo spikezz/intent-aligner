@@ -120,6 +120,8 @@ _REM = "<system-reminder>x</system-reminder>"
 _EXIT_IDS = {"commandUuid": "c", "deliveryId": "d"}
 _DELIVERY_IDS = {"source_uuid": "c", "delivery_id": "d"}
 _SYSTEM_KINDS = ["meta", "skill", "scheduled", "task_notification", "peer"]
+_COMMAND = "<command-name>/status</command-name>"
+_SHELL = "<bash-input>other</bash-input>"
 
 
 @pytest.mark.parametrize("op", ["remove", "dequeue"])
@@ -268,6 +270,60 @@ def _sent(tmp_path: Path, *rows: Row) -> list[tuple[str, str]]:
     return _texts(list(claude_units(_write(tmp_path, *rows))))
 
 
+@pytest.mark.parametrize("op", ["remove", "dequeue"])
+@pytest.mark.parametrize("ids", [{}, _EXIT_IDS])
+@pytest.mark.parametrize(
+    ("copy", "system"),
+    [
+        ("run", _COMMAND + "\nrun"),
+        ("run", _SHELL + "\nrun"),
+        ("run", "unrelated\nrun"),
+        ("run", "run\nunrelated"),
+        ("run", "run\n[image]"),
+        ("/status", _COMMAND + "\nrun"),
+        ("!other", _SHELL + "\nrun"),
+        ("run", '<channel source="demo" user="A">run</channel>'),
+        ("run", "<agent-message>run</agent-message>"),
+    ],
+)
+def test_system_fragments_cannot_consume_a_copy(
+    tmp_path: Path, op: str, ids: Row, copy: str, system: str
+) -> None:
+    """Even matching identifiers cannot attribute a fragment to the system."""
+    delivery = _queued(system, isMeta=True, **(_DELIVERY_IDS if ids else {}))
+    rows = [_queue("enqueue", copy), _queue(op, copy) | ids, delivery]
+    original, note = claude_units(_write(tmp_path, *rows))
+    assert original.kind == "user_message" and original.body == copy
+    assert original.delivered == (op == "remove")
+    assert note.kind == "observation" and note.text == system
+
+
+@pytest.mark.parametrize("ids", [{}, _EXIT_IDS])
+@pytest.mark.parametrize("system", [_COMMAND + "\nrun", _SHELL + "\nrun", "run"])
+def test_whole_system_text_has_no_user_fragments(tmp_path: Path, ids: Row, system: str) -> None:
+    """The queue parser can split a single system observation into several parts."""
+    delivery = _queued(system, isMeta=True, **(_DELIVERY_IDS if ids else {}))
+    rows = [_queue("enqueue", system), _queue("remove", system) | ids, delivery]
+    assert _sent(tmp_path, *rows) == [("observation", system)]
+
+
+def test_reserved_batch_does_not_search_for_unidentified_siblings(tmp_path: Path) -> None:
+    """Once identified, the exit cannot borrow another record for the missing sender."""
+    first = '<channel source="demo" user="A">first</channel>'
+    second = '<channel source="demo" user="B">second</channel>'
+    rows = [
+        _queue("enqueue", first + second),
+        _queue("dequeue", first + second) | _EXIT_IDS,
+        _queued(first, **_DELIVERY_IDS),
+        user("b", second),
+    ]
+    assert [
+        (item.body, item.delivered)
+        for item in claude_units(_write(tmp_path, *rows))
+        if item.kind == "user_message"
+    ] == [("second", False), ("first", True), ("second", True)]
+
+
 @pytest.mark.parametrize("ids", [{}, _EXIT_IDS])
 def test_system_prompt_after_another_turn_keeps_the_queued_message(
     tmp_path: Path, ids: Row
@@ -290,6 +346,23 @@ def test_system_prompt_does_not_overtake_an_older_entry(tmp_path: Path, op: str)
         ("observation", "continue"),
         ("user_message", "fix"),
     ]
+    draft, _, sent = claude_units(_write(tmp_path, *rows))
+    assert draft.kind == "user_message" and not draft.delivered
+    assert sent.kind == "user_message" and sent.delivered
+
+
+@pytest.mark.parametrize("op", ["remove", "dequeue"])
+def test_textless_exit_keeps_the_oldest_entry_without_a_user_delivery(
+    tmp_path: Path, op: str
+) -> None:
+    """The oldest entry retains the exit's delivery state even without a later user turn."""
+    rows = [_queue("enqueue", "first"), _queue("enqueue", "second"), _queue(op)]
+    rows += [user("m", "second", isMeta=True), _queue("popAll")]
+    assert sorted(
+        (item.body, item.delivered)
+        for item in claude_units(_write(tmp_path, *rows))
+        if item.kind == "user_message"
+    ) == [("first", op == "remove"), ("second", False)]
 
 
 def test_notification_can_overtake_an_older_entry(tmp_path: Path) -> None:
@@ -324,6 +397,14 @@ def test_system_delivery_with_an_image(tmp_path: Path, image_first: bool) -> Non
     assert kind == "observation" and sorted(body.splitlines()) == ["[image]", "look"]
 
 
+def test_system_reminder_beside_an_attachment_is_already_present(tmp_path: Path) -> None:
+    """A placeholder added to the observation can follow the last text block."""
+    words = "look" + _REM
+    content = [_text(words), {"type": "document"}]
+    rows = [_queue("enqueue", words), _queue("remove", words), _queued(content, isMeta=True)]
+    assert _sent(tmp_path, *rows) == [("observation", words + "\n[document]")]
+
+
 @pytest.mark.parametrize("op", ["remove", "dequeue"])
 def test_named_sender_needs_a_named_delivery(tmp_path: Path, op: str) -> None:
     words = '<channel source="telegram" user="ann">deploy it</channel>'
@@ -336,6 +417,112 @@ def test_queued_reminder_appears_once(tmp_path: Path, delivered: str) -> None:
     rows = [_queue("enqueue", f"run{_REM}"), _queue("remove", f"run{_REM}")]
     sent = _sent(tmp_path, *rows, _queued(delivered, origin={"kind": "human"}))
     assert sorted(sent) == [("observation", _REM), ("user_message", "run")]
+
+
+@pytest.mark.parametrize(
+    ("copy", "prompt", "sources"),
+    [
+        (_REM + "\nrun", _REM + "\nrun", ["a1"]),
+        ("run\n" + _REM, [_text("run"), _text(_REM)], ["a1"]),
+        ("run\n" + _REM, "run\n" + _REM, ["a1"]),
+        ("run\n" + _REM, "run", ["queue-operation:s:1"]),
+        ("run" + _REM * 2, "run" + _REM, ["queue-operation:s:1", "a1"]),
+        (_REM + "run" + _REM, [_text(_REM), _text("run")], ["queue-operation:s:1", "a1"]),
+    ],
+)
+def test_identified_delivery_counts_each_reminder_once(
+    tmp_path: Path, copy: str, prompt: str | list[Row], sources: list[str]
+) -> None:
+    """A split-off reminder can still occur in the raw text of the speech part."""
+    rows = [_queue("enqueue", copy), _queue("remove", copy) | _EXIT_IDS]
+    rows.append(_queued(prompt, origin={"kind": "human"}, **_DELIVERY_IDS))
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [i.body for i in items if i.kind == "user_message"] == ["run"]
+    assert [(i.source.uuid, i.text) for i in items if i.kind == "observation"] == [
+        (source, _REM) for source in sources
+    ]
+
+
+@pytest.mark.parametrize("ids", [{}, _EXIT_IDS])
+@pytest.mark.parametrize("copy", ["run now", _COMMAND + "\nrun", _SHELL + "\nrun"])
+def test_whole_system_match_retains_missing_reminders(tmp_path: Path, ids: Row, copy: str) -> None:
+    """A system observation accounts only for the occurrences it contains."""
+    queued = _REM + copy + _REM
+    for suffix in ("", _REM):
+        body = "  ".join(copy.split()) + suffix
+        rows = [_queue("enqueue", queued), _queue("remove", queued) | ids]
+        rows.append(_queued(body, isMeta=True, **(_DELIVERY_IDS if ids else {})))
+        assert _sent(tmp_path, *rows) == [
+            *[("observation", _REM)] * (1 if suffix else 2),
+            ("observation", body),
+        ]
+
+
+def test_batch_shares_one_reminder_across_senders(tmp_path: Path) -> None:
+    """Two copies may claim the same record, but only one can claim its reminder."""
+    first = '<channel source="demo" user="A">first</channel>'
+    second = '<channel source="demo" user="B">second</channel>'
+    rows = [
+        _queue("enqueue", _REM + first),
+        _queue("enqueue", _REM + second),
+        _queue("dequeue"),
+        _queue("dequeue"),
+        _queued([_text(_REM), _text(first + second)], origin={"kind": "channel"}),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [i.body for i in items if i.kind == "user_message"] == ["first", "second"]
+    assert [(i.source.uuid, i.text) for i in items if i.kind == "observation"] == [
+        ("queue-operation:s:1", _REM),
+        ("a1", _REM),
+    ]
+
+
+@pytest.mark.parametrize("ids", [{}, _EXIT_IDS])
+@pytest.mark.parametrize("system", [False, True])
+def test_reminder_only_copy_needs_the_entire_delivery(
+    tmp_path: Path, ids: Row, system: bool
+) -> None:
+    """Separate text blocks may carry the complete sequence of reminders."""
+    notes = _REM * 2
+    rows = [_queue("enqueue", notes), _queue("remove", notes) | ids]
+    delivery = _queued([_text(_REM), _text(_REM)], isMeta=system, **(_DELIVERY_IDS if ids else {}))
+    expected = [_REM + "\n" + _REM] if system else [_REM, _REM]
+    assert _sent(tmp_path, *rows, delivery) == [("observation", note) for note in expected]
+
+
+@pytest.mark.parametrize(
+    "delivery",
+    [_queued(_REM, delivery_id="other"), _queued(_REM + "run"), _queued(_REM * 2)],
+)
+def test_unmatched_reminder_only_copy_survives(tmp_path: Path, delivery: Row) -> None:
+    """Neither a conflicting identifier nor a partial text match explains the copy."""
+    rows = [_queue("enqueue", _REM), _queue("remove", _REM) | _EXIT_IDS, delivery]
+    first = next(claude_units(_write(tmp_path, *rows)))
+    assert first.kind == "observation" and first.source.uuid == "queue-operation:s:1"
+    assert first.text == _REM
+
+
+@pytest.mark.parametrize("system", [False, True])
+def test_earlier_reminder_cannot_explain_a_later_copy(tmp_path: Path, system: bool) -> None:
+    """Reminder-only copies need a later record even with the same identifiers."""
+    rows = [
+        _queued(_REM, isMeta=system, **_DELIVERY_IDS),
+        _queue("enqueue", _REM),
+        _queue("remove", _REM) | _EXIT_IDS,
+    ]
+    assert _sent(tmp_path, *rows) == [("observation", _REM)] * 2
+
+
+def test_reminders_from_another_record_cannot_cancel_a_queue_note(tmp_path: Path) -> None:
+    """The repeated reminder belongs to two different submissions."""
+    rows = [
+        _queue("enqueue", "run" + _REM),
+        _queue("remove"),
+        _queued("run"),
+        user("b", _REM + "next"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [i.source.uuid for i in items if i.kind == "observation"] == ["queue-operation:s:1", "b"]
 
 
 def test_last_prompt_across_forks(tmp_path: Path) -> None:
@@ -594,4 +781,37 @@ def test_many_pending_identical_texts() -> None:
         ledger.delivery((i + 2 * n, 0), speech, {})
     ledger.resolve()
     assert len(ledger.matched) == n and not ledger.fallback
+    assert perf_counter() - start < 2
+
+
+@pytest.mark.parametrize("identified", [False, True])
+def test_many_distinct_pending_texts(identified: bool) -> None:
+    """Reverse order forces positional exits to look beyond the oldest entry."""
+    ledger = Ledger()
+    n = 3000
+    for i in range(n):
+        ledger.operation((i, 0), _queue("enqueue", str(i)))
+    for i in range(n):
+        words = str(n - i - 1)
+        ids = {"deliveryId": words} if identified else {}
+        ledger.operation((n + i, 0), _queue("remove") | ids)
+        delivery = Part(kind="speech", raw=words, body=words)
+        ledger.delivery((2 * n + i, 0), delivery, {"delivery_id": words})
+    start = perf_counter()
+    ledger.resolve()
+    assert len(ledger.matched) == n and not ledger.fallback
+    assert perf_counter() - start < 2
+
+
+def test_repeated_conflicting_identifiers() -> None:
+    """Unrelated deliveries with identical words must not be rescanned at every exit."""
+    ledger = Ledger()
+    n = 3000
+    speech = Part(kind="speech", raw="run", body="run")
+    for i in range(n):
+        ledger.operation((i, 0), _queue("remove", "run") | {"deliveryId": "missing"})
+        ledger.delivery((n + i, 0), speech, {"delivery_id": "other"})
+    start = perf_counter()
+    ledger.resolve()
+    assert len(ledger.fallback) == n and not ledger.matched
     assert perf_counter() - start < 2

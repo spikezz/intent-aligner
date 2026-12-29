@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,7 +13,13 @@ from typing import Any
 
 import attrs
 
-from intent_aligner.claude_queue import SYSTEM_DELIVERIES, Ledger, Position, canonical
+from intent_aligner.claude_queue import (
+    SYSTEM_DELIVERIES,
+    Ledger,
+    Position,
+    canonical,
+    emitted_reminders,
+)
 from intent_aligner.claude_schema import (
     bash_edit_diff,
     conversation_payload,
@@ -30,6 +36,7 @@ from intent_aligner.claude_speech import (
 )
 from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
 from intent_aligner.merge import duplicate, missing_record
+from intent_aligner.units import split_reminders
 
 type Row = dict[str, Any]
 EPOCH = datetime.fromtimestamp(0, UTC)
@@ -112,6 +119,8 @@ class Timeline:
     _utterances: set[str] = attrs.Factory(set)
     _sources: list[tuple[Position, str, tuple[str, ...]]] = attrs.Factory(list)
     words: set[str] = attrs.Factory(set)
+    reminders: Counter[str] = attrs.Factory(Counter)
+    prompt_reminders: dict[Position, list[str]] = attrs.Factory(dict)
 
     def hook_delivered(self, pattern: re.Pattern[str], call: str | None) -> bool:
         """Only the tool identified by the hook can explain a matching denial."""
@@ -181,6 +190,17 @@ class Timeline:
 
         if kind in ("attachment", "user", "system"):
             pieces = parts(row)
+            if pieces and all(p.kind == "reminder" for p in pieces):
+                text = "\n".join(p.raw for p in pieces)
+                self.ledger.delivery(
+                    line, Part(kind="reminder", raw=text, body=text), row.get("attachment", {})
+                )
+            else:
+                for piece in pieces:
+                    if piece.kind in ("reminder", "host"):
+                        self.ledger.reminders.setdefault(line, Counter()).update(
+                            emitted_reminders(piece)
+                        )
             if kind == "user":
                 self._link_interrupt(row, line, pieces)
                 if (
@@ -308,9 +328,15 @@ class Timeline:
         for line, text in self.commands.items():
             self.ledger.delivery(line, Part(kind="command", body=text, raw=text), {})
             self.words.add(text)
+        for counts in self.ledger.reminders.values():
+            self.reminders.update(counts)
         self.ledger.resolve()
         for fallback in self.ledger.fallback.values():
-            self.words.update(canonical(piece) for piece, _ in fallback if piece.kind in UTTERANCES)
+            for piece, _ in fallback:
+                if piece.kind in UTTERANCES:
+                    self.words.update((canonical(piece), piece.body, piece.raw))
+                else:
+                    self.reminders.update(emitted_reminders(piece))
 
 
 def _resolve_prompts(
@@ -319,23 +345,37 @@ def _resolve_prompts(
     """A merged fork can refer to words kept only in the parent session."""
     if not prompts:
         return
-    words = set()
-    clipped = set()
+    words: set[str] = set()
+    clipped: set[str] = set()
+    reminders: Counter[str] = Counter()
+
+    def remember(key: str, text: str) -> None:
+        words.add(key)
+        # Only long messages can produce the CLI's ellipsis-marked prompt preview.
+        if len(text.encode("utf-16-le")) >= 400:
+            clipped.add(key)
+
     for timeline in sessions.values():
+        reminders.update(timeline.reminders)
         for text in timeline.words:
-            key = _prompt_key(text)
-            words.add(key)
-            # Only long messages can produce the CLI's ellipsis-marked prompt preview.
-            if len(text.encode("utf-16-le")) >= 400:
-                clipped.add(key)
+            _, text, _ = split_reminders(text)
+            remember(_prompt_key(text), text)
     for timeline, line, prompt in prompts:
-        key = _prompt_key(prompt)
+        leading, middle, trailing = split_reminders(prompt)
+        occurrences: Counter[str] = Counter()
+        for span in leading + trailing:
+            note = prompt[span]
+            occurrences[note] += 1
+            if occurrences[note] > reminders[note]:
+                timeline.prompt_reminders.setdefault(line, []).append(note)
+                reminders[note] += 1
+        key = _prompt_key(middle)
         if not key or key in words:
             continue
         if len(key) > 1 and key.endswith("…") and any(w.startswith(key[:-1]) for w in clipped):
             continue
-        timeline.commands[line] = prompt
-        words.add(key)
+        timeline.commands[line] = middle
+        remember(key, middle)
 
 
 def _prompt_key(text: str) -> str:

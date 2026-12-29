@@ -639,6 +639,19 @@ def test_plain_goal_before_reminder(tmp_path: Path, row: Row, body: str, queued:
     assert message.queued == queued and message.delivered
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_removed_goal_matches_status_with_or_without_cache(tmp_path: Path, cached: bool) -> None:
+    """The status supplies the objective and the queue supplies the missing reminder."""
+    words = "/goal ship" + _REM
+    rows = [_enqueue(words), _queue("remove", words), _goal("ship")]
+    if cached:
+        rows.append({"type": "last-prompt", "sessionId": "s", "lastPrompt": words})
+    note, message = claude_units(_write(tmp_path, *rows))
+    assert note.kind == "observation" and note.text == _REM
+    assert message.kind == "user_message" and message.body == "ship"
+    assert message.queued and message.delivered
+
+
 def test_reminder_in_goal_arguments_is_literal(tmp_path: Path) -> None:
     goal = "ship" + _REM
     command = _cmd("/goal", goal)
@@ -661,6 +674,24 @@ def test_cite_only_the_goal_slot(tmp_path: Path, opening: str, close: str, goal:
     _, note = claude_units(_write(tmp_path, *rows))
     assert note.kind == "observation"
     assert note.text == opening + "[the user's /goal]" + close + " repeat " + goal
+
+
+@pytest.mark.parametrize("opening", ["Goal check-in: «", "Stop hook feedback: ["])
+@pytest.mark.parametrize("objective", ["ship", "ship  ", " \tship\n "])
+def test_plain_goal_citation_includes_inner_whitespace(
+    tmp_path: Path, opening: str, objective: str
+) -> None:
+    """The slot owns the padding, while the original command keeps its spelling."""
+    close = "»" if opening.endswith("«") else "]:"
+    original = "/goal " + objective
+    rows = [
+        user("u", original, origin={"kind": "human"}),
+        user("m", opening + objective + close, isMeta=True),
+    ]
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == [
+        ("user_message", original),
+        ("observation", opening + "[the user's /goal]" + close),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1236,6 +1267,50 @@ def test_prompt_cache(tmp_path: Path, sent: str, cache: str, count: int) -> None
     row = {"type": "last-prompt", "sessionId": "s", "lastPrompt": cache}
     items = list(claude_units(_write(tmp_path, user("u", sent), row)))
     assert len(items) == count and all(x.kind == "user_message" for x in items)
+
+
+@pytest.mark.parametrize(
+    ("sent", "cache"),
+    [
+        ("run", "run"),
+        (_cmd("/status", "all"), "/status all"),
+        (_cmd("/goal", "ship"), "/goal ship"),
+        ("x" * 210, "x" * 200 + "…"),
+    ],
+)
+@pytest.mark.parametrize("present", [False, True])
+def test_known_cached_words_keep_only_missing_reminders(
+    tmp_path: Path, sent: str, cache: str, present: bool
+) -> None:
+    """A parent can supply words and reminders after a child's preview in merge order."""
+    prompt = {"type": "last-prompt", "sessionId": "child", "lastPrompt": _REM + cache + _REM}
+    parent = user("u", sent + (_REM if present else ""), sessionId="parent")
+    items = list(claude_units(_write(tmp_path, prompt, prompt, parent)))
+    assert [i.source.session for i in items if i.kind == "user_message"] == ["parent"]
+    assert [(i.source.session, i.text) for i in items if i.kind == "observation"] == [
+        ("child", _REM),
+        ("parent" if present else "child", _REM),
+    ]
+
+
+@pytest.mark.parametrize("words", ["run", "/status all", "/goal ship", ""])
+def test_unknown_cached_prompt_splits_off_reminders(tmp_path: Path, words: str) -> None:
+    """A repeated cache entry cannot reintroduce the prompt or its reminder."""
+    cache = {"type": "last-prompt", "sessionId": "s", "lastPrompt": words + _REM}
+    items = list(claude_units(_write(tmp_path, cache, cache)))
+    assert [i.text for i in items if i.kind == "observation"] == [_REM]
+    assert [i.body for i in items if i.kind == "user_message"] == ([words] if words else [])
+
+
+def test_cached_preview_can_refer_to_an_earlier_full_cache(tmp_path: Path) -> None:
+    """A later preview can add a reminder without repeating the original words."""
+    words = "x" * 210
+    full = {"type": "last-prompt", "sessionId": "s", "lastPrompt": words}
+    preview = {**full, "lastPrompt": words[:200] + "…" + _REM}
+    assert _texts(list(claude_units(_write(tmp_path, full, preview)))) == [
+        ("user_message", words),
+        ("observation", _REM),
+    ]
 
 
 def test_torn_byte_between_complete_objects(tmp_path: Path) -> None:

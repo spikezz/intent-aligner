@@ -318,6 +318,8 @@ def _record_items_as_written(
     record: dict[str, Any], where: str, state: _ClaudeState
 ) -> Iterator[Item]:
     kind = record.get("type")
+    for note in state.timeline.prompt_reminders.get(state.line, ()):
+        yield _observation(record, "system", note)
     for fields in state.timeline.tool_logs.get(state.line, ()):
         if not fields:
             continue
@@ -1134,7 +1136,7 @@ def _emit(
                     continue
                 if delivered and text not in state.goals:
                     pattern = r"\s+".join(map(re.escape, text.split()))
-                    state.goals[text] = re.compile(pattern)
+                    state.goals[text] = re.compile(r"\s*" + pattern + r"\s*")
                 text = part.raw
                 # The first status supplies the words, the matching command supplies delivery details.
                 part = state.timeline.goal_deliveries.get(state.line, part)

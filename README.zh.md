@@ -167,7 +167,7 @@ claude plugin install intent-aligner@intent-aligner
 
 每轮结束（`Stop`）和会话结束（`SessionEnd`）时，hook 都会启动一个独立的后台进程。两个事件都无需等待切分或构图完成。在 `SessionEnd` 时，shell 优先用 `setsid` 在新会话中启动 uv。没有 `setsid` 时改用 `nohup` 忽略挂断信号，但在后台进程脱离之前，uv 仍属于 hook 的进程组。hook、后台进程和构图命令都使用 Python 隔离模式（`-I`），避免从当前打开的仓库或 `PYTHONPATH` 导入模块。
 
-后台进程离线合并主会话记录并切分成处理单元，期间不调用模型，也不发送遥测。会话记录未变化时复用上次成功的切分结果。如果最后一行不完整，后台进程最多等待两秒，等到换行符或完整的 JSON 值就开始切分。超时后仍会尝试从已有内容中恢复记录。要处理子代理的附属记录和相关分叉，请用 `intent_aligner.corpus`。
+后台进程离线合并主会话记录并切分成处理单元，期间不调用模型，也不发送遥测。只有会话文件的字节数、修改时间和切分器摘要都与 `status.json` 中的成功记录一致时，才复用切分结果。后台进程根据已安装的 `intent_aligner` 包内的 Python 和 YAML 文件计算摘要。如果最后一行不完整，后台进程最多等待两秒，等到换行符或完整的 JSON 值就开始切分。超时后仍会尝试从已有内容中恢复记录。要处理子代理的附属记录和相关分叉，请用 `intent_aligner.corpus`。
 
 ### 会话文件和错误提示
 
@@ -185,7 +185,7 @@ claude plugin install intent-aligner@intent-aligner
 
 将 `INTENT_ALIGNER_BACKEND` 留空即可只做离线记录。要在 `SessionEnd` 时构图，可选择 `hive`、`claude` 或 `codex`。Hive 向你的网关发送请求，默认使用 `deployment/local-model`。Claude 和 Codex 向各自的厂商发送请求，必须设置 `INTENT_ALIGNER_MODEL`。
 
-每次构图都使用会话目录内 `runs/<backend>-<sanitized-model>-<hash>/` 中的快照。哈希取 SHA-256 的前 12 个十六进制字符，输入依次为后端名、一个空字节、原始模型名、一个空字节和合并后的会话记录字节。输入相同时从同一目录续跑，任一输入变化时另建目录。同一会话的构图任务会依次执行，期间仍可切分新一轮的记录。在 POSIX 系统上，即使后台进程被杀死，执行构图的 shell 仍会持有构图锁。其他构图任务会等到锁释放，Stop 也会在锁释放后才提示中断。
+每次构图都使用会话目录内 `runs/<backend>-<sanitized-model>-<hash>/` 或带数字后缀的同级目录中的快照。哈希取 SHA-256 的前 12 个十六进制字符，输入依次为后端名、一个空字节、原始模型名、一个空字节和合并后的会话记录字节。只有目录中的 `cutter.sha256` 与当前切分器的摘要一致时才能续跑。摘要缺失或不同时，后台进程另选目录，手动执行原目录的 `run.sh` 会停止。同一会话的构图任务会依次执行，期间仍可切分新一轮的记录。在 POSIX 系统上，即使后台进程被杀死，执行构图的 shell 仍会持有构图锁。其他构图任务会等到锁释放，Stop 也会在锁释放后才提示中断。
 
 运行目录里有 `run.sh`、快照、摘要和分段结果，`extract/` 保存意图图，`llm-home/` 保存模型调用记录。将 `RUN` 设为 `build.json` 中记录的目录，用 `"$PY" -P -m intent_aligner.replay "$RUN"` 查看回放。**仅在该会话没有构图任务运行时**，才可用 `bash "$RUN/run.sh"` 手动续跑压缩和提取。手动运行不经过自动构图的锁，也不会更新 `build.json`。
 

@@ -42,6 +42,7 @@ class Part(BaseModel):
     kind: Kind
     body: str
     raw: str
+    text_only: str | None = None
     relay: Relay | None = None
     images: tuple[str, ...] = ()
     queued: bool = False
@@ -398,7 +399,11 @@ def _non_speech(kind: Kind, blocks: list[Row], lead: str | None) -> list[Part]:
     body = text
     if lead and not lead.startswith("Stop hook feedback") and text.lstrip().startswith(lead):
         body = text.lstrip().removeprefix(lead).lstrip()
-    return [Part(kind=kind, raw=text, body=body)]
+    # Only real attachments add placeholders. A literal "[image]" is part of the words.
+    text_only = None
+    if any(b["type"] in ("image", "document") for b in blocks):
+        text_only = text_of([b for b in blocks if b["type"] not in ("image", "document")])
+    return [Part(kind=kind, raw=text, body=body, text_only=text_only)]
 
 
 def _speech(
