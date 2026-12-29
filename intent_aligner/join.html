@@ -7,17 +7,17 @@
 <style>
 :root {
   --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #d9d9d4; --signal: #0b6e8a;
-  --I: #4656b8; --A: #0f7d6b; --S: #9136a6; --G: #a86a00; --O: #b3322a; --earlier: #eef2fb; --later: #fbf1e6;
+  --I: #4656b8; --A: #0f7d6b; --S: #9136a6; --G: #a86a00; --O: #b3322a; --M: #1e293b; --earlier: #eef2fb; --later: #fbf1e6;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f98; --line: #3a3a36; --signal: #4dbcd8;
-    --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75; --earlier: #1d2433; --later: #33281b;
+    --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75; --M: #f1f5f9; --earlier: #1d2433; --later: #33281b;
   }
 }
 :root[data-theme="dark"] {
   --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f98; --line: #3a3a36; --signal: #4dbcd8;
-  --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75; --earlier: #1d2433; --later: #33281b;
+  --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75; --M: #f1f5f9; --earlier: #1d2433; --later: #33281b;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 system-ui, "Noto Sans CJK SC", sans-serif; }
@@ -90,8 +90,8 @@ function clip(text) {
   if (lines.length > LINES) { lines.length = LINES; lines[LINES - 1] = lines[LINES - 1].slice(0, -1) + "…"; }
   return lines;
 }
-function leaf(id, parent, title, n, full, key) {
-  const kind = kindOf(n), lines = clip(n.label ?? "");
+function leaf(id, parent, title, n, full, key, kind = kindOf(n)) {
+  const lines = clip(n.label ?? "");
   return {group: "nodes", data: {id, parent, kind, color: cssVar("--" + kind),
     label: `${title} · ${nodeKindName(n)}\n${lines.join("\n")}`, h: 2 * PAD + LINE_PX * (lines.length + 1), full}, classes: "leaf " + key};
 }
@@ -123,7 +123,7 @@ function joinedElements() {
       const box = at("system");
       elements.push({group: "nodes", data: {id: box, parent: key, label: "系统消息"}, classes: "topic " + key});
       for (const [id, n] of messages)
-        elements.push(leaf(at(id), box, id, n, `${name}的 ${id}（${nodeKindName(n)}）\n${nodeDetails(n)}`, key));
+        elements.push(leaf(at(id), box, id, n, `${name}的 ${id}（${nodeKindName(n)}）\n${nodeDetails(n)}`, key, "M"));
     }
     for (const [topic, g] of Object.entries(block.topics)) {
       const box = at("topic:" + topic);

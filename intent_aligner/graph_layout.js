@@ -1,5 +1,5 @@
 /* Graph layout shared by the run replay and the join replay. Both pages draw a topic's nodes NODE_W wide,
-   with the node's height in data("h") and its kind (I, A, S, G or O) in data("kind"). */
+   with the node's height in data("h") and its kind (I, A, S, G, O, or M for a system message) in data("kind"). */
 const NODE_TEXT_W = 230, NODE_W = NODE_TEXT_W + 16;
 /* A column of a topic holds one kind only. Columns sit left to right, each stacked top to bottom in the order given. An
    edge within a column bows to the right far enough to clear the boxes between its ends, and the gap after a
@@ -7,7 +7,7 @@ const NODE_TEXT_W = 230, NODE_W = NODE_TEXT_W + 16;
    boxes stacked from 0 and the stack's height, and returns how far down to move the stack; `sort` may first
    reorder a column from the positions placed so far. */
 /* The gap between columns holds an edge label of two lines, such as a relation and the evidence a call asks for. */
-const COL_GAP = 170, BOW_CLEAR = 24, ROW_GAP = 18, KINDS = ["I", "A", "S", "G", "O"];
+const COL_GAP = 170, BOW_CLEAR = 24, ROW_GAP = 18, KINDS = ["I", "A", "S", "G", "O", "M"];
 const INTENT_KINDS = {user: "I", ai: "A", system: "S"};
 const KIND_NAMES = {I: "用户意图", A: "AI 意图", S: "系统意图", G: "聚合", O: "观测"};
 const kindOf = n => n.type === "intent" ? INTENT_KINDS[n.actor] : n.type === "aggregate" ? "G" : "O";

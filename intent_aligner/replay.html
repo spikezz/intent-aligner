@@ -10,21 +10,21 @@
   --l1: #3b7dd8; --l2: #7a5cc7; --seg: #d08a1e; --loop: #2f9e6a;
   --ok: #2f9e6a; --bad: #d1453b; --review: #b5179e; --warn: #d08a1e; --pending: #c9c9c3; --active: #111111;
   --feedback: #cfe2ff; --var: #fbe3c0; --var-ink: #8a5300; --code: #f1f1ee; --signal: #0b6e8a;
-  --I: #4656b8; --A: #0f7d6b; --S: #9136a6; --G: #a86a00; --O: #b3322a;
+  --I: #4656b8; --A: #0f7d6b; --S: #9136a6; --G: #a86a00; --O: #b3322a; --M: #1e293b;
   --tk-prompt: #b9b8b2; --tk-think: #7a5cc7; --tk-answer: #c03f8f;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f98; --line: #3a3a36;
     --pending: #4a4a45; --active: #ffffff; --feedback: #1d3f70; --var: #4a3512; --var-ink: #f0c070;
-    --code: #262624; --signal: #4dbcd8; --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75;
+    --code: #262624; --signal: #4dbcd8; --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75; --M: #f1f5f9;
     --tk-prompt: #5f5e59; --tk-think: #a58bea; --tk-answer: #e07bb8;
   }
 }
 :root[data-theme="dark"] {
   --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f98; --line: #3a3a36;
   --pending: #4a4a45; --active: #ffffff; --feedback: #1d3f70; --var: #4a3512; --var-ink: #f0c070;
-  --code: #262624; --signal: #4dbcd8; --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75;
+  --code: #262624; --signal: #4dbcd8; --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75; --M: #f1f5f9;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 system-ui, "Noto Sans CJK SC", sans-serif; }
@@ -190,7 +190,7 @@ html:fullscreen #bench { flex: 1; height: auto !important; resize: none; }
   </details>
   <section class="box" id="gbox">
     <div class="head"><span class="ftitle" id="gtitle"></span><button id="relayout" class="relayout">重新自动排版</button><button id="fullscreen" class="relayout"></button></div>
-    <div class="legend"><span>实线框和实线边：已经写入存储</span> · <span>已采纳的 S 回答立即显示连接</span> · <span>粗框：这次调用 header 里的候选</span> · <span>虚线大框：一个 topic，框内左边是一条边都没有的节点</span> · <span>“当前单元的意图”框：header 里还没有登记进图谱的内容</span> · <span style="color:#168254">绿色虚线：这次调用的回答</span> · <span style="color:var(--warn)">橙色边：这次调用展开了依据</span> · <span style="color:var(--I)">I 用户的意图</span> · <span style="color:var(--A)">I AI 的意图</span> · <span style="color:var(--S)">R 系统意图（常驻）</span> · <span style="color:var(--G)">G 工具调用的聚合</span> · <span style="color:var(--O)">O 观测</span> · <span style="color:var(--O)">红色点线 validates：聚合的观测检验这个聚合的意图所带的预期</span></div>
+    <div class="legend"><span>实线框和实线边：已经写入存储</span> · <span>已采纳的 S 回答立即显示连接</span> · <span>粗框：这次调用 header 里的候选</span> · <span>虚线大框：一个 topic，框内左边是一条边都没有的节点</span> · <span>“当前单元的意图”框：header 里还没有登记进图谱的内容</span> · <span style="color:#168254">绿色虚线：这次调用的回答</span> · <span style="color:var(--warn)">橙色边：这次调用展开了依据</span> · <span style="color:var(--I)">I 用户的意图</span> · <span style="color:var(--A)">I AI 的意图</span> · <span style="color:var(--S)">R 系统意图（常驻）</span> · <span style="color:var(--G)">G 工具调用的聚合</span> · <span style="color:var(--O)">O 环境观测（工具结果）</span> · <span style="color:var(--M)">O 系统消息</span> · <span style="color:var(--O)">红色点线 validates：聚合的观测检验这个聚合的意图所带的预期</span></div>
     <div id="benchwrap"><div id="bench"></div><canvas id="minimap" hidden></canvas><div id="cammode" hidden>自由镜头 · 按 F 跟随</div></div>
     <p id="gnote"></p>
     <details><summary>全部常驻规则</summary><ul id="standing"></ul></details>
@@ -1435,9 +1435,11 @@ function frameGraph(record, header, reply, call, job) {
        just opened has no nodes until its unit commits, and the topic answer already names it. */
     if (!Object.keys(nodes).length) return;
     group("topic:" + topic, topic === "standing" ? "常驻规则" : topic === "system" ? "系统消息" : `${topic} ${PAGE.topics[topic] ?? titles.get(topic) ?? ""}`);
-    for (const [id, n] of Object.entries(nodes))
+    for (const [id, n] of Object.entries(nodes)) {
+      const kind = topic === "system" ? "M" : kindOf(n);
       node(id, nameOf(id, n), n.label, nodeDetails(n), "topic:" + topic,
-        [candidates.has(id) ? "hot" : "", isDone(id, n) ? "done" : ""].join(" "), cssVar("--" + kindOf(n)), kindOf(n));
+        [candidates.has(id) ? "hot" : "", isDone(id, n) ? "done" : ""].join(" "), cssVar("--" + kind), kind);
+    }
   }
   /* An aggregate's observation names its aggregate in a field, not through an edge; the page draws that tie
      as the observation validating the expectation the aggregate's intent carries. */

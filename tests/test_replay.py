@@ -676,11 +676,13 @@ def test_browser_system_message_closes_an_intent_across_boxes(
       const show = selector => document.querySelector("#dag "+selector).dispatchEvent(new MouseEvent("click",{bubbles:true}));
       show('rect.node[data-id="unit:3"]');
       const cy = byId("bench")._cyreg.cy, get = id => cy.getElementById(id);
+      const cssVar = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
       if (!byId("unit").textContent.includes("系统消息，不属于任何 topic")) throw Error("place");
       function check(count) {
         const box = get("O001").parent();
         if (box.data("label") !== "系统消息" || box.parent().length || get("I001").parent().id() !== "topic:T001") throw Error("boxes");
-        if (cy.nodes().filter(n => n.data("kind") === "O").length !== 1 || cy.edges().length !== count) throw Error("duplicate");
+        if (cy.nodes().filter(n => n.data("kind") === "M").length !== 1 || cy.edges().length !== count) throw Error("duplicate");
+        if (get("O001").data("color") !== cssVar("--M") || cssVar("--M") === cssVar("--O")) throw Error("color");
         if (!get("I001").hasClass("done") || !get("O001").edgesTo(get("I001")).length) throw Error("outcome");
       }
       check(1);
@@ -711,6 +713,7 @@ def test_browser_join_has_a_separate_system_box_per_block(system_run: Path, tmp_
         const boxes=cy.getElementById(key).children().filter(n => n.data("label") === "系统消息");
         const message=cy.getElementById(key+":O001"), intent=cy.getElementById(key+":I001");
         if (boxes.length!==1 || !boxes.children().same(message) || !message.edgesTo(intent).length) throw Error(key);
+        if (message.data("color") !== cssVar("--M") || cssVar("--M") === cssVar("--O")) throw Error("color");
       }
       document.body.dataset.testResult="ok";
     } catch(e) { document.body.dataset.testResult=String(e); }
