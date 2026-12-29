@@ -13,7 +13,7 @@ from typing import Any
 
 import attrs
 
-from intent_aligner.claude_queue import Ledger, Position, canonical
+from intent_aligner.claude_queue import SYSTEM_DELIVERIES, Ledger, Position, canonical
 from intent_aligner.claude_schema import (
     bash_edit_diff,
     conversation_payload,
@@ -223,11 +223,7 @@ class Timeline:
                     if status:
                         self._pending_goals[goal] = (line, index)
                     self._goal_sources[goal] = row.get("uuid", "")
-                if part.kind in UTTERANCES or part.kind in (
-                    "peer",
-                    "task_notification",
-                    "scheduled",
-                ):
+                if part.kind in UTTERANCES or part.kind in SYSTEM_DELIVERIES:
                     if not needs_unmarked:
                         self.ledger.delivery(line, part, row.get("attachment", {}))
                     if part.kind in UTTERANCES:

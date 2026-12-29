@@ -82,7 +82,7 @@ Ordinary graph prompts, including checks and expansion rounds, contain only loca
 
 After step 1 finishes, `corpus/index.json` lists each merged conversation, including its member sessions, record count, number of discarded fork copies, and malformed lines.
 
-Step 2 writes the original record with indentation added. Field values are unchanged.
+In step 2, `turns` writes the selected `user_message` as it appears in the units file, including its body, source, `queued` and `delivered` flags, image paths and relay information.
 
 ### Result directories and reruns
 

@@ -10,10 +10,10 @@ import pytest
 
 from intent_aligner.claude_queue import Ledger
 from intent_aligner.claude_schema import conversation_payload, unclassified
-from intent_aligner.claude_speech import Part
+from intent_aligner.claude_speech import Kind, Part
 from intent_aligner.units import claude_units
 from tests.test_claude_capture import _REJECT, _assistant, _call, _queue, _result, _text
-from tests.test_units import _attachment, _queued, _system, _write
+from tests.test_units import _attachment, _queued, _system, _texts, _write
 from tests.test_units import _claude_user as user
 
 type Row = dict[str, Any]
@@ -116,14 +116,226 @@ def test_queue_exit_text_fallback(tmp_path: Path, ids: Row, body: str, automatic
     assert item.kind == ("observation" if automatic else "user_message")
 
 
-def test_later_user_delivery_has_priority() -> None:
+_REM = "<system-reminder>x</system-reminder>"
+_EXIT_IDS = {"commandUuid": "c", "deliveryId": "d"}
+_DELIVERY_IDS = {"source_uuid": "c", "delivery_id": "d"}
+_SYSTEM_KINDS = ["meta", "skill", "scheduled", "task_notification", "peer"]
+
+
+@pytest.mark.parametrize("op", ["remove", "dequeue"])
+@pytest.mark.parametrize("ids", [{}, _EXIT_IDS])
+@pytest.mark.parametrize(
+    ("marks", "kind"),
+    [
+        ({"isMeta": True, "commandMode": "prompt"}, "observation"),
+        ({"commandMode": "task-notification"}, "observation"),
+        ({"origin": {"kind": "auto-continuation"}, "isMeta": True}, "observation"),
+        ({"origin": {"kind": "peer"}}, "observation"),
+        ({"origin": {"kind": "human"}}, "user_message"),
+    ],
+)
+def test_delivery_decides_the_author(
+    tmp_path: Path, op: str, ids: Row, marks: Row, kind: str
+) -> None:
+    text = "Run periodic checks."
+    delivery = _queued(text, **marks, **(_DELIVERY_IDS if ids else {}))
+    rows = [_queue("enqueue", text), _queue(op, text) | ids, delivery]
+    (item,) = claude_units(_write(tmp_path, *rows))
+    assert item.kind == kind and item.source.uuid == delivery["uuid"]
+
+
+@pytest.mark.parametrize(
+    "delivery",
+    [
+        user("u", "run", isMeta=True, sourceToolUseID="t"),
+        user("u", "run", hookTextLead="run", hookText=True),
+        _forward("u", "unattributed", "run"),
+    ],
+)
+def test_delivery_matches_original_prompt(tmp_path: Path, delivery: Row) -> None:
+    rows = [_queue("enqueue", "run"), _queue("remove"), delivery]
+    (item,) = claude_units(_write(tmp_path, *rows))
+    if "sourceToolUseID" in delivery:
+        assert item.kind == "system_rules" and item.source.uuid == "u#rule-1"
+    else:
+        assert item.kind == "observation" and item.source.uuid == "u"
+
+
+@pytest.mark.parametrize("op", ["remove", "dequeue"])
+@pytest.mark.parametrize("ids", [{}, _EXIT_IDS])
+@pytest.mark.parametrize("kind", _SYSTEM_KINDS)
+@pytest.mark.parametrize("user_first", [False, True])
+def test_identified_user_delivery_is_preferred(
+    op: str, ids: Row, kind: Kind, user_first: bool
+) -> None:
     ledger = Ledger()
     ledger.operation((0, 0), _queue("enqueue", "run"))
-    ledger.operation((1, 0), _queue("dequeue"))
-    ledger.delivery((2, 0), Part(kind="scheduled", body="run", raw="run"), {})
-    ledger.delivery((3, 0), Part(kind="speech", body="run", raw="run"), {})
+    ledger.operation((1, 0), _queue(op, "run") | ids)
+    human = Part(kind="speech", body="run", raw="run")
+    system = Part(kind=kind, body="run", raw="run")
+    for i, part in enumerate([human, system] if user_first else [system, human], 2):
+        ledger.delivery((i, 0), part, _DELIVERY_IDS if ids else {})
     ledger.resolve()
-    assert ledger.matched == {(3, 0)} and not ledger.fallback
+    # Without identifiers the nearest delivery is the only evidence.
+    assert ledger.matched == {(3 if ids and not user_first else 2, 0)} and not ledger.fallback
+
+
+@pytest.mark.parametrize("op", ["remove", "dequeue"])
+@pytest.mark.parametrize("identified", [False, True])
+@pytest.mark.parametrize("user_first", [False, True])
+def test_repeated_exits_consume_distinct_deliveries(
+    op: str, identified: bool, user_first: bool
+) -> None:
+    ledger = Ledger()
+    for i in range(3):
+        ledger.operation((i, 0), _queue("enqueue", "run"))
+    for i in range(3):
+        row = _queue(op, "run")
+        if identified:
+            row["deliveryId"] = str(i)
+        ledger.operation((i + 3, 0), row)
+    kinds: list[Kind] = ["speech", "meta"] if user_first else ["meta", "speech"]
+    for i, kind in enumerate(kinds):
+        ids = {"delivery_id": str(2 - i)} if identified else {}
+        ledger.delivery((i + 6, 0), Part(kind=kind, raw="run", body="run"), ids)
+    ledger.resolve()
+    assert ledger.matched == {(6, 0), (7, 0)}
+    leftover = (0 if identified else 2) + (3 if op == "remove" else 0)
+    assert set(ledger.fallback) == {(leftover, 0)}
+
+
+@pytest.mark.parametrize("op", ["remove", "dequeue"])
+@pytest.mark.parametrize("ids", [{}, _EXIT_IDS])
+@pytest.mark.parametrize("kind", _SYSTEM_KINDS)
+def test_system_delivery_matches_one_exit_and_no_draft(op: str, ids: Row, kind: Kind) -> None:
+    ledger = Ledger()
+    for i, operation in enumerate(["enqueue", "popAll", "enqueue", "enqueue"]):
+        ledger.operation((i, 0), _queue(operation, "run"))
+    ledger.operation((4, 0), _queue(op) | ids)
+    body = "rendered" if kind in ("meta", "skill") else "run"
+    for i in (5, 6):
+        ledger.delivery((i, 0), Part(kind=kind, body=body, raw="run"), _DELIVERY_IDS if ids else {})
+    ledger.resolve()
+    assert ledger.matched == {(5, 0)}
+    assert set(ledger.fallback) == {(0, 0), (3, 0)}
+    for draft in ledger.fallback.values():
+        ((piece, delivered),) = draft
+        assert piece.kind == "speech" and piece.body == "run" and not delivered
+
+
+@pytest.mark.parametrize("op", ["remove", "dequeue"])
+@pytest.mark.parametrize("ids", [{}, _EXIT_IDS])
+@pytest.mark.parametrize(
+    ("text", "marks"),
+    [
+        ("<task-notification>ready</task-notification>", {"commandMode": "task-notification"}),
+        ("<agent-message>ready</agent-message>", {"origin": {"kind": "peer"}}),
+    ],
+)
+def test_typed_system_copy_needs_an_exit(
+    tmp_path: Path, op: str, ids: Row, text: str, marks: Row
+) -> None:
+    delivery = _queued(text, **marks, **(_DELIVERY_IDS if ids else {}))
+    rows = [_queue("enqueue", text), _queue(op, text) | ids, _queue("enqueue", text), delivery]
+    draft, sent = claude_units(_write(tmp_path, *rows))
+    assert draft.kind == "observation" and draft.source.uuid == "queue-operation:s:2"
+    assert sent.kind == "observation" and sent.source.uuid == delivery["uuid"]
+
+
+@pytest.mark.parametrize("op", ["remove", "dequeue"])
+@pytest.mark.parametrize("system", [False, True])
+@pytest.mark.parametrize(
+    ("ids", "delivered_ids", "words"),
+    [
+        (_EXIT_IDS, {**_DELIVERY_IDS, "source_uuid": "other"}, "run"),
+        (_EXIT_IDS, {**_DELIVERY_IDS, "delivery_id": "other"}, "run"),
+        (_EXIT_IDS, _DELIVERY_IDS, "rerun"),
+        ({}, {}, "rerun"),
+    ],
+)
+def test_unrelated_delivery_does_not_consume_exit(
+    tmp_path: Path, op: str, system: bool, ids: Row, delivered_ids: Row, words: str
+) -> None:
+    delivery = _queued(words, isMeta=system, **delivered_ids)
+    rows = [_queue("enqueue", "run"), _queue(op, "run") | ids, delivery]
+    copy, other = claude_units(_write(tmp_path, *rows))
+    assert copy.kind == "user_message" and copy.body == "run" and copy.delivered == (op == "remove")
+    assert other.source.uuid == delivery["uuid"]
+    assert other.kind == ("observation" if system else "user_message")
+
+
+def _sent(tmp_path: Path, *rows: Row) -> list[tuple[str, str]]:
+    return _texts(list(claude_units(_write(tmp_path, *rows))))
+
+
+@pytest.mark.parametrize("ids", [{}, _EXIT_IDS])
+def test_system_prompt_after_another_turn_keeps_the_queued_message(
+    tmp_path: Path, ids: Row
+) -> None:
+    copy = [_queue("enqueue", "continue"), _queue("remove", "continue") | ids]
+    later = user("m", "continue", isMeta=True)
+    assert _sent(tmp_path, *copy, user("u", "next"), later) == [
+        ("user_message", "continue"),
+        ("user_message", "next"),
+        ("observation", "continue"),
+    ]
+
+
+@pytest.mark.parametrize("op", ["remove", "dequeue"])
+def test_system_prompt_does_not_overtake_an_older_entry(tmp_path: Path, op: str) -> None:
+    rows = [_queue("enqueue", "fix"), _queue("enqueue", "continue"), _queue(op)]
+    rows += [user("m", "continue", isMeta=True), user("u", "fix"), _queue("popAll")]
+    assert _sent(tmp_path, *rows) == [
+        ("user_message", "continue"),
+        ("observation", "continue"),
+        ("user_message", "fix"),
+    ]
+
+
+def test_notification_can_overtake_an_older_entry(tmp_path: Path) -> None:
+    note = "<task-notification>ready</task-notification>"
+    rows = [_queue("enqueue", "fix"), _queue("enqueue", note), _queue("remove"), _queue("remove")]
+    rows += [_queued(note, commandMode="task-notification"), user("u", "fix")]
+    assert _sent(tmp_path, *rows) == [("observation", note), ("user_message", "fix")]
+
+
+@pytest.mark.parametrize("words", ["run", None])
+def test_user_repeats_a_system_prompt(tmp_path: Path, words: str | None) -> None:
+    leave = _queue("dequeue", words) if words else _queue("dequeue")
+    rows = [_queue("enqueue", "run"), leave, user("m", "run", isMeta=True)]
+    rows += [_queue("enqueue", "run"), leave, user("u", "run")]
+    assert _sent(tmp_path, *rows) == [("observation", "run"), ("user_message", "run")]
+
+
+@pytest.mark.parametrize("words", [f"run{_REM}", f"{_REM}run", "!ls -l"])
+@pytest.mark.parametrize("marks", [{"isMeta": True}, {"origin": {"kind": "auto-continuation"}}])
+def test_system_delivery_owns_its_whole_copy(tmp_path: Path, words: str, marks: Row) -> None:
+    rows = [_queue("enqueue", words), _queue("remove", words), _queued(words, **marks)]
+    assert _sent(tmp_path, *rows) == [("observation", words)]
+
+
+@pytest.mark.parametrize("image_first", [False, True])
+def test_system_delivery_with_an_image(tmp_path: Path, image_first: bool) -> None:
+    content = [_text("look"), {"type": "image"}]
+    if image_first:
+        content.reverse()
+    rows = [_queue("enqueue", "look"), _queue("remove", "look"), _queued(content, isMeta=True)]
+    ((kind, body),) = _sent(tmp_path, *rows)
+    assert kind == "observation" and sorted(body.splitlines()) == ["[image]", "look"]
+
+
+@pytest.mark.parametrize("op", ["remove", "dequeue"])
+def test_named_sender_needs_a_named_delivery(tmp_path: Path, op: str) -> None:
+    words = '<channel source="telegram" user="ann">deploy it</channel>'
+    rows = [_queue("enqueue", words), _queue(op), user("m", words, isMeta=True)]
+    assert sorted(_sent(tmp_path, *rows)) == [("observation", words), ("user_message", "deploy it")]
+
+
+@pytest.mark.parametrize("delivered", [f"run{_REM}", "run"])
+def test_queued_reminder_appears_once(tmp_path: Path, delivered: str) -> None:
+    rows = [_queue("enqueue", f"run{_REM}"), _queue("remove", f"run{_REM}")]
+    sent = _sent(tmp_path, *rows, _queued(delivered, origin={"kind": "human"}))
+    assert sorted(sent) == [("observation", _REM), ("user_message", "run")]
 
 
 def test_last_prompt_across_forks(tmp_path: Path) -> None:

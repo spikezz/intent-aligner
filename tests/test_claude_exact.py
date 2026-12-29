@@ -11,8 +11,17 @@ from intent_aligner import claude
 from intent_aligner.claude_schema import Schema
 from intent_aligner.jsonl import Record
 from intent_aligner.units import claude_units
-from tests.test_claude_capture import _ACCEPT, _REJECT, _assistant, _call, _queue, _result, _text
-from tests.test_units import _attachment, _queued, _system, _write
+from tests.test_claude_capture import (
+    _ACCEPT,
+    _REJECT,
+    _assistant,
+    _call,
+    _queue,
+    _result,
+    _span,
+    _text,
+)
+from tests.test_units import _attachment, _queued, _system, _texts, _write
 from tests.test_units import _claude_user as user
 
 type Row = dict[str, Any]
@@ -195,8 +204,121 @@ def _cmd(name: str, args: str) -> str:
 
 
 _REM = "<system-reminder>x</system-reminder>"
+_OUTER = f'<system-reminder id="1">before {_REM} after</system-reminder>'
 _NEST = _channel("B", "x")
 _AMBIG = "here</channel>" + _NEST + " end</channel>"
+
+
+@pytest.mark.parametrize("marks", [{}, {"promptSource": "typed"}, {"origin": {"kind": "human"}}])
+@pytest.mark.parametrize(
+    "body",
+    [f"Explain {_REM} in this example.", f'Example:\n{{\n  "context": "{_REM}"\n}}\nKeep this.'],
+)
+def test_quoted_reminder(tmp_path: Path, marks: Row, body: str) -> None:
+    (message,) = claude_units(_write(tmp_path, user("u", body, **marks)))
+    assert message.kind == "user_message" and message.body == body
+
+
+@pytest.mark.parametrize(
+    ("text", "notes", "words"),
+    [
+        ("  keep\n\nthis  ", [], "  keep\n\nthis  "),
+        (_OUTER + "Hello", [_OUTER], "Hello"),
+        ("  " + _REM + "\n" + _OUTER + "  ", [_REM, _OUTER], ""),
+        (_OUTER + " \n a\n\nb \n" + _REM + _OUTER, [_OUTER, _REM, _OUTER], "a\n\nb"),
+        ("What is <system-reminder>?\n" + _OUTER, [_OUTER], "What is <system-reminder>?"),
+        ("<system-reminder>see " + _REM + " hi", ["<system-reminder>see " + _REM], "hi"),
+        ("<system-reminder> what is it?\n" + _REM, [_REM], "<system-reminder> what is it?"),
+        (
+            "<system-reminder>a <system-reminder> tag</system-reminder>\nhi",
+            ["<system-reminder>a <system-reminder> tag</system-reminder>"],
+            "hi",
+        ),
+        ("Explain <system-reminder tags\n" + _REM, [_REM], "Explain <system-reminder tags"),
+        ("Is <system-reminder that's it?\n" + _REM, [_REM], "Is <system-reminder that's it?"),
+        (
+            "<system-reminder note=it's>x</system-reminder>\nhi",
+            ["<system-reminder note=it's>x</system-reminder>"],
+            "hi",
+        ),
+        ("<system-reminder>unfinished", [], "<system-reminder>unfinished"),
+    ],
+)
+def test_reminder_boundaries(tmp_path: Path, text: str, notes: list[str], words: str) -> None:
+    items = list(claude_units(_write(tmp_path, user("u", text, origin={"kind": "human"}))))
+    expected = [("observation", note) for note in notes]
+    if words:
+        expected.append(("user_message", words))
+    assert _texts(items) == expected
+
+
+def test_unfinished_reminder_without_an_author(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="unknown tag"):
+        list(claude_units(_write(tmp_path, user("u", "<system-reminder>unfinished"))))
+
+
+@pytest.mark.parametrize("labelled", [True, False])
+def test_separate_reminder_block_between_words(tmp_path: Path, labelled: bool) -> None:
+    blocks = [_text("left"), _text(_OUTER + "\n" + _REM), _text("right")]
+    row = user("u", blocks)
+    if labelled:
+        row["textAuthors"] = [_span("app", 0, 1, 2)]
+    notes = [("observation", _OUTER), ("observation", _REM)]
+    items = list(claude_units(_write(tmp_path, row)))
+    if labelled:
+        assert _texts(items) == [
+            ("user_message", "left\n[text by the app]ight"),
+            *notes,
+            ("observation", "Text in the user's message written by the app:\nr"),
+        ]
+    else:
+        assert _texts(items) == [*notes, ("user_message", "left\nright")]
+
+
+def test_author_span_crossing_into_a_reminder(tmp_path: Path) -> None:
+    text = "intro\n" + _OUTER
+    row = user("u", text, textAuthors=[_span("app", 0, len(text))])
+    assert _texts(list(claude_units(_write(tmp_path, row)))) == [
+        ("observation", "Text in the user's message written by the app:\nintro"),
+        ("observation", _OUTER),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("blocks", "words"),
+    [
+        ([_OUTER + "first", _REM], "first"),
+        ([_OUTER, "  first\n\nsecond  ", _REM], "first\n\nsecond"),
+        (["  ", _OUTER, _REM, "\t"], ""),
+    ],
+)
+def test_reminders_across_blocks(tmp_path: Path, blocks: list[str], words: str) -> None:
+    row = user("u", [_text(block) for block in blocks])
+    expected = [("observation", _OUTER), ("observation", _REM)]
+    if words:
+        expected.append(("user_message", words))
+    assert _texts(list(claude_units(_write(tmp_path, row)))) == expected
+
+
+def test_coordinator_after_nested_reminder(tmp_path: Path) -> None:
+    row = user("u", _OUTER + "\n/goal ship", origin={"kind": "coordinator"})
+    note, command = claude_units(_write(tmp_path, row))
+    assert note.kind == "observation" and note.text == _OUTER
+    assert command.kind == "user_message" and command.body == "/goal ship"
+    assert command.relay and command.relay.via == "coordinator"
+
+
+def test_aside_removes_only_the_first_reminder(tmp_path: Path) -> None:
+    question = _REM + "\nWhy?" + _REM
+    row = user("u", _OUTER + "\n" + question, isSidechain=True)
+    (record,) = claude.aside_records(_write(tmp_path, row))
+    assert isinstance(record, Record) and record.data["message"]["content"] == question
+
+
+def test_summary_keeps_reminders(tmp_path: Path) -> None:
+    body = _OUTER + "\nrecap" + _REM
+    (summary,) = claude_units(_write(tmp_path, user("u", body, isCompactSummary=True)))
+    assert summary.kind == "observation" and summary.text == body
 
 
 @pytest.mark.parametrize(
@@ -494,6 +616,129 @@ def test_U22(tmp_path: Path) -> None:
 def test_queued_goal(tmp_path: Path, row: Row) -> None:
     (item,) = claude_units(_write(tmp_path, row, _goal("run") | {"uuid": "status"}))
     assert item.kind == "user_message" and item.queued and item.delivered and "run" in item.body
+
+
+@pytest.mark.parametrize(
+    ("row", "body", "queued"),
+    [
+        (_enqueue("/goal ship" + _REM), "ship", True),
+        (_queued("/goal ship" + _REM), "/goal ship", True),
+        (user("u", "/goal ship" + _REM), "/goal ship", False),
+        (
+            user("u", "/goal ship" + _REM, promptSource="queued", origin={"kind": "human"}),
+            "/goal ship",
+            True,
+        ),
+    ],
+)
+def test_plain_goal_before_reminder(tmp_path: Path, row: Row, body: str, queued: bool) -> None:
+    status = _goal("ship") | {"uuid": "status"}
+    note, message = claude_units(_write(tmp_path, row, status))
+    assert note.kind == "observation" and note.text == _REM
+    assert message.kind == "user_message" and message.body == body
+    assert message.queued == queued and message.delivered
+
+
+def test_reminder_in_goal_arguments_is_literal(tmp_path: Path) -> None:
+    goal = "ship" + _REM
+    command = _cmd("/goal", goal)
+    (message,) = claude_units(_write(tmp_path, user("u", command), _goal(goal)))
+    assert message.kind == "user_message" and message.body == command
+
+
+@pytest.mark.parametrize(
+    ("opening", "close", "goal"),
+    [
+        ("Goal check-in: «", "»", "check"),
+        ("Goal check-in: «", "»", "check» again"),
+        ("Stop hook feedback:\n[", "]:", "hook"),
+        ("Stop hook feedback: \n\t[", "]:", "use ]: here"),
+    ],
+)
+def test_cite_only_the_goal_slot(tmp_path: Path, opening: str, close: str, goal: str) -> None:
+    body = opening + goal + close + " repeat " + goal
+    rows = [user("u", _cmd("/goal", goal)), user("m", body, isMeta=True)]
+    _, note = claude_units(_write(tmp_path, *rows))
+    assert note.kind == "observation"
+    assert note.text == opening + "[the user's /goal]" + close + " repeat " + goal
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "latest test results",
+        "Goal check-in: «test again»",
+        "Goal check-in: «another» test",
+        "Stop hook feedback: [test again]:",
+        "Stop hook feedback: [test] missing delimiter",
+        "Stop hook feedback: test",
+        "Example: Goal check-in: «test»",
+    ],
+)
+def test_text_outside_goal_slot_is_unchanged(tmp_path: Path, body: str) -> None:
+    _, note = claude_units(_write(tmp_path, _goal("test"), user("m", body, isMeta=True)))
+    assert note.kind == "observation" and note.text == body
+
+
+@pytest.mark.parametrize("parent", [False, True])
+@pytest.mark.parametrize("text", [_REM, "[Image #1]"])
+def test_image_owner(tmp_path: Path, parent: bool, text: str) -> None:
+    rows = [user("previous", "before")] if parent else []
+    request = user("u", [{"type": "image"}, _text(text)], origin={"kind": "human"})
+    if parent:
+        request["parentUuid"] = "previous"
+    source = user("src", "[Image: source: photo.png]", isMeta=True, parentUuid="u")
+    items = list(claude_units(_write(tmp_path, *rows, request, source)))
+    assert [
+        (i.source.uuid, i.body, i.images) for i in items if i.kind == "user_message" and i.images
+    ] == [("u", "[image]" if text == _REM else text, ("photo.png",))]
+    assert [i.text for i in items if i.kind == "observation"] == ([_REM] if text == _REM else [])
+
+
+@pytest.mark.parametrize("kind", ["image", "document"])
+def test_attachment_without_source_record(tmp_path: Path, kind: str) -> None:
+    row = user("u", [{"type": kind, "source": {}}, _text(_REM)])
+    note, message = claude_units(_write(tmp_path, row))
+    assert note.kind == "observation" and note.text == _REM
+    assert message.kind == "user_message" and message.body == f"[{kind}]" and not message.images
+
+
+def test_interrupt_with_image_stays_a_signal(tmp_path: Path) -> None:
+    row = user("u", [{"type": "image"}, _text("[Request interrupted by user]")])
+    (signal,) = claude_units(_write(tmp_path, row))
+    assert signal.kind == "user_signal" and signal.signal == "interrupt"
+
+
+def test_reminders_with_inline_image_paths(tmp_path: Path) -> None:
+    row = _queued(_REM + _OUTER, inlinedImagePaths=["photo.png"])
+    first, second, message = claude_units(_write(tmp_path, row))
+    assert first.kind == "observation" and first.text == _REM
+    assert second.kind == "observation" and second.text == _OUTER
+    assert message.kind == "user_message" and message.queued and message.body == ""
+    assert message.images == ("photo.png",)
+
+
+def test_system_prompt_with_inline_image_paths(tmp_path: Path) -> None:
+    row = _queued("context", isMeta=True, inlinedImagePaths=["photo.png"])
+    assert _texts(list(claude_units(_write(tmp_path, row)))) == [
+        ("observation", "context"),
+        ("observation", "[Image: source: photo.png]"),
+    ]
+
+
+def test_ide_action_does_not_take_an_image(tmp_path: Path) -> None:
+    request = user("u", [_text("crop it"), {"type": "image"}], origin={"kind": "human"})
+    opened = _attachment("opened_file_in_ide", filename="notes.md") | {"parentUuid": "u"}
+    source = user("s", "[Image: source: photo.png]", isMeta=True, parentUuid="a1")
+    message, action = claude_units(_write(tmp_path, request, opened, source))
+    assert message.kind == "user_message" and message.images == ("photo.png",)
+    assert action.kind == "user_message" and not action.images
+
+
+def test_meta_document_keeps_sibling_text(tmp_path: Path) -> None:
+    row = user("u", [{"type": "document", "source": {}}, _text("note")], isMeta=True)
+    (note,) = claude_units(_write(tmp_path, row))
+    assert note.kind == "observation" and note.text == "[document]\nnote"
 
 
 @pytest.mark.parametrize(
