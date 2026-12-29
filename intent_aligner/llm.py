@@ -44,8 +44,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from tokenizers import CompiledTokenizer, Tokenizer
 
 from intent_aligner.corpus import TOOL_ROOT
+from intent_aligner.hook import CHILD_ENV
 
-LLM_HOME = TOOL_ROOT / "llm-home"
+LLM_HOME = (Path.cwd() if os.environ.get(CHILD_ENV) else TOOL_ROOT) / "llm-home"
 
 Backend = Literal["claude", "codex", "pi", "hive"]
 Effort = Literal["low", "medium", "high", "xhigh"]

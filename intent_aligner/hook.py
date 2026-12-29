@@ -1,46 +1,19 @@
-"""Claude Code hook: keep an intent-aligner corpus of every session, locally and automatically.
+"""Claude Code starts an isolated, detached worker on Stop and SessionEnd.
 
-Claude Code runs this module on Stop, SubagentStop and SessionEnd (see hooks/hooks.json)
-and passes a JSON payload on standard input with `session_id`, `transcript_path` and
-`hook_event_name`. For each event the hook:
-
-1. merges the session transcript into `<state>/<session>/claude-<session>.jsonl` with
-   intent_aligner.merge (the same merge the corpus build uses, so every record carries
-   its `_merge` provenance), and
-2. cuts it into processing units with intent_aligner.units, written to `units.jsonl`.
-
-Both steps are offline and deterministic: no model call, no network, no telemetry.
-The result is the input of steps 4 and 5 in the README.
-
-On SessionEnd only, and only when the user has chosen a backend (plugin option or
-environment variable INTENT_ALIGNER_BACKEND, plus INTENT_ALIGNER_MODEL), the hook also
-writes `run/run.sh` with the README's compress and extract commands and starts it as a
-detached process. That run builds the intent graph under `run/extract/` and can be opened
-with `python -m intent_aligner.replay <state>/<session>/run`. Whether it leaves the
-machine depends on the backend: `hive` talks to a local gateway, `claude` and `codex`
-call their vendors through their own CLIs. Without a backend nothing is started.
-
-The hook never stops the agent: it prints nothing on standard output, always exits 0,
-and records failures in `status.json` next to the results instead (with the Claude Code
-version found in the transcript, which is what a bug report about a new record type
-needs). Two hooks of one session take turns on a lock, so one may wait for the other;
-Claude Code's hook timeout (hooks/hooks.json) caps the run time either way.
-
-What it does not do: it does not read sidecar subagent transcripts or fork relatives
-(intent_aligner.corpus does that for a curated corpus), and it does not retry a failed
-graph build; rerunning `run/run.sh` resumes where it stopped.
-
-Usage (normally invoked by Claude Code, not by hand):
-    echo '{"session_id": "...", "transcript_path": "...", "hook_event_name": "Stop"}' \\
-        | python -m intent_aligner.hook
+Workers take turns merging and cutting the main transcript. SessionEnd can also
+snapshot it for a graph build under a separate lock. Stop reports new failures
+without waiting for either lock.
 """
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -48,284 +21,455 @@ from collections import Counter
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import BinaryIO, Literal, Self
 
-from intent_aligner import claude
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
 from intent_aligner.jsonl import Record, read_jsonl
-from intent_aligner.merge import Source, merge
-from intent_aligner.units import conversation_units
 
-#: Set in the environment of the graph build it starts, so that Claude Code sessions
-#: opened by that build (backend `claude`) do not run the hook again.
 CHILD_ENV = "INTENT_ALIGNER_HOOK_CHILD"
-#: Events the hook acts on; any other event is ignored.
-EVENTS = ("Stop", "SubagentStop", "SessionEnd")
+EVENTS = ("Stop", "SessionEnd")
 BACKENDS = ("claude", "codex", "hive")
-#: A session id becomes a directory and a file name, so it may not climb out of the state root.
 SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def option(name: str, env: Mapping[str, str]) -> str:
-    """A plugin option: Claude Code exports it as CLAUDE_PLUGIN_OPTION_<name>; a plain
-    environment variable of the same name is the fallback for use without the plugin."""
+    """Prefer a configured plugin option over the plain environment variable."""
     return env.get(f"CLAUDE_PLUGIN_OPTION_{name}") or env.get(name) or ""
 
 
 def state_root(env: Mapping[str, str]) -> Path:
-    """Where per-session results go: INTENT_ALIGNER_STATE, else ~/.claude/state/intent-aligner."""
+    """Resolve relative state paths before the worker changes directory."""
     configured = option("INTENT_ALIGNER_STATE", env)
     if configured:
-        # Absolute, because run/run.sh is started with another working directory.
         return Path(configured).expanduser().absolute()
-    return claude.CLAUDE_PROJECTS.parent / "state" / "intent-aligner"
+    return Path.home() / ".claude" / "state" / "intent-aligner"
 
 
-def handle(payload: Mapping[str, Any], env: Mapping[str, str]) -> dict[str, Any] | None:
-    """Act on one hook payload; return the status written, or None when nothing was done.
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
-    Raises nothing for a bad transcript: the error goes into status.json. Raises only
-    for a payload whose session id is missing or unsafe as a path, which `main` swallows.
-    """
-    if env.get(CHILD_ENV) or payload.get("hook_event_name") not in EVENTS:
+
+def _error_text(error: Exception) -> str:
+    first = str(error).splitlines()
+    return f"{type(error).__name__}: {first[0] if first else ''}"
+
+
+class _Request(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    session_id: str
+    transcript_path: Path
+    hook_event_name: str
+
+
+def _request(payload: object) -> _Request | None:
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a JSON object as the hook payload")
+    event = payload.get("hook_event_name")
+    if not isinstance(event, str) or not event:
+        raise ValueError("Expected a hook payload with hook_event_name")
+    if event not in EVENTS:
         return None
     session = payload.get("session_id")
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         raise ValueError(f"session id {session!r} is not a safe directory name")
-    directory = state_root(env) / session
-    directory.mkdir(parents=True, exist_ok=True)
-    event = str(payload["hook_event_name"])
     path = payload.get("transcript_path")
-    if not isinstance(path, str) or not path:
-        # Recorded, so a payload change in a newer Claude Code shows up in status.json.
-        return _finish(
-            directory, session, event, time.monotonic(), error="payload has no transcript_path"
-        )
-    transcript = Path(path).expanduser()
-    # Stop and SubagentStop can fire together for one session. One lock per session, from
-    # the cache check to the last status write, keeps their merged file, units and status
-    # from one run each instead of a mix that status.json would then mark as fresh.
-    with _session_lock(directory):
-        status = refresh(session, transcript, directory, event)
-        if payload["hook_event_name"] == "SessionEnd" and status["ok"]:
-            status["graph_build"] = start_graph_build(directory, session, env)
-            _write_status(directory, status)
-    return status
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise ValueError("payload has no transcript_path")
+    return _Request(
+        session_id=session,
+        transcript_path=Path(path).expanduser().absolute(),
+        hook_event_name=event,
+    )
+
+
+class _Status(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    updated: str = Field(default_factory=_now)
+    error: str | None = None
+    reported: str | None = None
+    cli_version: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @classmethod
+    def read(cls, path: Path) -> Self | None:
+        """A missing or invalid record cannot establish a cache hit or acknowledgement."""
+        try:
+            return cls.model_validate_json(path.read_bytes())
+        except (FileNotFoundError, ValidationError):
+            return None
+
+    def write(self, path: Path, previous: _Status | None = None) -> None:
+        """Carry the acknowledgement across retries of the same error only."""
+        status = self
+        if previous and self.error and self.error == previous.reported:
+            status = self.model_copy(update={"reported": self.error})
+        # A concurrent cut removes *.partial, even while a build is publishing its status.
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(status.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
+
+
+class _CutStatus(_Status):
+    session_id: str
+    event: str
+    ok: bool
+    seconds: float = 0
+    fingerprint: tuple[int, int] | None = None
+    units: dict[str, int] | None = None
+    damaged: int = 0
+    salvaged: int = 0
+
+
+class _BuildStatus(_Status):
+    directory: Path | None
+    state: Literal["running", "finished", "failed"]
+    exit_code: int | None = None
 
 
 @contextmanager
-def _session_lock(directory: Path) -> Iterator[None]:
-    """Hold an exclusive lock on `<directory>/.lock` while the block runs.
-
-    POSIX uses flock and waits; Windows uses msvcrt.locking, which gives up after about
-    ten seconds with OSError, so the hook then records nothing and `main` exits 0. The
-    operating system drops the lock when the process dies, so a killed hook leaves no
-    stale lock behind.
-    """
-    with (directory / ".lock").open("a+b") as handle:
+def _session_lock(path: Path, *, wait: bool = True) -> Iterator[BinaryIO | None]:
+    """Yield the locked handle, or None if a nonblocking attempt finds it busy."""
+    with path.open("a+b") as handle:
         if sys.platform == "win32":
             import msvcrt
 
             handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            # LK_LOCK gives up after ten attempts, but a build can take hours.
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    if not wait:
+                        yield None
+                        return
+                    time.sleep(0.1)
             try:
-                yield
+                yield handle
             finally:
                 handle.seek(0)
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            except BlockingIOError:
+                if wait:
+                    raise
+                yield None
+                return
+            # Closing the last descriptor releases flock, including one inherited by bash.
+            yield handle
 
 
-def refresh(session: str, transcript: Path, directory: Path, event: str) -> dict[str, Any]:
-    """Merge and cut `transcript` into `directory`; skip the work if it has not changed.
-
-    The fingerprint is the transcript's size and mtime, so a Stop after a turn that wrote
-    nothing costs one stat call. The status (also written to status.json) says what
-    happened: `ok`, `units` per kind, or `error` with the Claude Code version.
-    """
-    started = time.monotonic()
-    previous = _read_status(directory)
-    try:
-        stat = transcript.stat()
-    except OSError as error:
-        return _finish(directory, session, event, started, error=f"transcript unreadable: {error}")
-    fingerprint = [stat.st_size, stat.st_mtime_ns]
-    if previous.get("ok") and previous.get("fingerprint") == fingerprint:
-        cached = {**previous, "event": event}
-        cached.pop("graph_build", None)
-        _write_status(directory, cached)
-        return cached
-
-    merged = directory / f"claude-{session}.jsonl"
-    units_file = directory / "units.jsonl"
-    # Both files are written under names private to this process and swapped in, so a
-    # reader never sees half a file. `handle` holds the session lock around all of this.
-    merged_partial = _partial(merged)
-    units_partial = _partial(units_file)
-    try:
-        merge(
-            [Source(session_id=session, path=transcript, label=transcript.name)],
-            merged_partial,
-            claude.copy_key,
-        )
-        counts: Counter[str] = Counter()
-        with units_partial.open("w", encoding="utf-8") as out:
-            # The cutter picks the platform from the name's "claude-" prefix, which this keeps.
-            for item in conversation_units(merged_partial):
-                counts[item.kind] += 1
-                out.write(item.model_dump_json() + "\n")
-        merged_partial.replace(merged)
-        units_partial.replace(units_file)
-    except Exception as error:  # a damaged or newer transcript must not stop the agent
-        merged_partial.unlink(missing_ok=True)
-        units_partial.unlink(missing_ok=True)
-        return _finish(
-            directory,
-            session,
-            event,
-            started,
-            error=f"{type(error).__name__}: {str(error).splitlines()[0] if str(error) else ''}",
-            cli_version=_cli_version(transcript),
-        )
-    return _finish(directory, session, event, started, fingerprint=fingerprint, units=dict(counts))
+def _report(path: Path, status: _Status | None) -> str | None:
+    if status is None:
+        if not path.exists():
+            return None
+        invalid = path.with_name(path.name + ".invalid")
+        path.replace(invalid)
+        return f"intent-aligner: Invalid {path.name} saved at {invalid}."
+    if not status.error or status.error == status.reported:
+        return None
+    version = f" (Claude Code {status.cli_version})" if status.cli_version else ""
+    status.model_copy(update={"reported": status.error}).write(path)
+    return f"intent-aligner{version}: {status.error} See {path}."
 
 
-def _partial(path: Path) -> Path:
-    """A sibling of `path` that only this process writes; it keeps the name's prefix."""
-    return path.with_name(f"{path.name}.{os.getpid()}.partial")
+def _failures(directory: Path) -> Iterator[str]:
+    with _session_lock(directory / ".lock", wait=False) as acquired:
+        if not acquired:
+            return
+        path = directory / "status.json"
+        if message := _report(path, _CutStatus.read(path)):
+            yield message
+        with _session_lock(directory / ".build-lock", wait=False) as available:
+            if available:
+                path = directory / "build.json"
+                if message := _report(path, _BuildStatus.read(path)):
+                    yield message
 
 
-def start_graph_build(directory: Path, session: str, env: Mapping[str, str]) -> str:
-    """Write run/run.sh and start it detached when a backend is configured.
-
-    Returns what happened, for status.json: "off" (no backend), "invalid backend ...",
-    or "started pid N". The script is the README's steps 4 and 5; replay reads it back.
-    A second SessionEnd (a resumed session ending again) starts a second script, which
-    exits at once while the first holds run/lock; after the first has finished it resumes
-    from the results on disk and calls a model only for what is new.
-    """
-    backend = option("INTENT_ALIGNER_BACKEND", env)
-    if not backend:
-        return "off"
-    if backend not in BACKENDS:
-        return f"invalid backend {backend!r}; use one of {', '.join(BACKENDS)}"
-    model = option("INTENT_ALIGNER_MODEL", env) or "deployment/local-model"
-    run = directory / "run"
-    run.mkdir(exist_ok=True)
-    script = run / "run.sh"
-    # Swapped in, not rewritten: a build still running keeps reading the script it started.
-    partial = _partial(script)
-    partial.write_text(_run_script(directory, session, backend, model), encoding="utf-8")
-    partial.replace(script)
-    child_env = {**env, CHILD_ENV: "1"}
-    with (run / "run.log").open("a", encoding="utf-8") as log:
+def _start_worker(directory: Path, request: _Request) -> None:
+    # On a full disk a log can still grow within its last block. Only a new file fails here,
+    # where the user sees the error, as the worker's files would.
+    probe = directory / "probe.tmp"
+    probe.write_bytes(b"x")
+    probe.unlink(missing_ok=True)
+    with (directory / "worker.log").open("ab") as log:
         process = subprocess.Popen(
-            ["bash", str(script)],
+            [sys.executable, "-I", "-m", "intent_aligner.hook", "--work"],
             cwd=directory,
-            env=child_env,
-            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            stdin=subprocess.PIPE,
             stdout=log,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
         )
-    return f"started pid {process.pid}"
-
-
-def _run_script(directory: Path, session: str, backend: str, model: str) -> str:
-    """The README's compress and extract commands for this session, paths relative to it.
-
-    One build runs per session. A SessionEnd that arrives while one runs (a resumed
-    session) rewrites this script with its settings and leaves run/again; the running
-    build, when done, runs the current script once more, so the newer transcript and
-    settings are built instead of skipped. Each pass copies the merged transcript first,
-    because the hook replaces it on every Stop and both steps must read the same bytes.
-    """
-    q = shlex.quote
-    merged = f"claude-{session}.jsonl"
-    snapshot = f"run/{merged}"  # keeps the "claude-" prefix the cutter reads
-    common = f"--backend {q(backend)} --model {q(model)}"
-    return (
-        "#!/usr/bin/env bash\n"
-        "# Written by intent_aligner.hook; rerun to resume an interrupted build.\n"
-        "set -euo pipefail\n"
-        f"cd {q(str(directory))}\n"
-        "# One build per session at a time; delete run/lock if a killed build left it.\n"
-        "touch run/again\n"
-        "if ! mkdir run/lock 2>/dev/null; then\n"
-        '  echo "a build is already running; it will run again for the newer transcript"\n'
-        "  exit 0\n"
-        "fi\n"
-        "trap 'rmdir run/lock' EXIT\n"
-        "rm -f run/again\n"
-        f"cp {q(merged)} {q(snapshot)}\n"
-        f"PY={q(sys.executable)}\n"
-        f'"$PY" -m intent_aligner.compress {q(snapshot)} {common} --out run/digests.jsonl\n'
-        f'"$PY" -m intent_aligner.extract {q(snapshot)} --digests run/digests.jsonl '
-        f"--segments run/segments.jsonl {common} --out run/extract\n"
-        "rmdir run/lock\n"
-        "trap - EXIT\n"
-        "# A SessionEnd during this build asked for another pass with the current script.\n"
-        'if [ -e run/again ]; then exec bash "$0"; fi\n'
-    )
+        assert process.stdin is not None
+        with process.stdin:
+            process.stdin.write(request.model_dump_json().encode())
 
 
 def _cli_version(transcript: Path) -> str | None:
-    """The `version` field of the last record that has one: the Claude Code that wrote it."""
+    """Use the last recorded version because sessions can span CLI upgrades."""
     version = None
     try:
         for item in read_jsonl(transcript):
             if isinstance(item, Record) and isinstance(item.data.get("version"), str):
                 version = item.data["version"]
-    except Exception:
+    except (OSError, ValueError, RecursionError):
         return version
     return version
 
 
-def _finish(
-    directory: Path, session: str, event: str, started: float, **fields: Any
-) -> dict[str, Any]:
-    status: dict[str, Any] = {
-        "session_id": session,
-        "event": event,
-        "ok": "error" not in fields,
-        "updated": datetime.now(UTC).isoformat(timespec="seconds"),
-        "seconds": round(time.monotonic() - started, 3),
-        **fields,
-    }
-    _write_status(directory, status)
-    return status
-
-
-def _read_status(directory: Path) -> dict[str, Any]:
+def _complete_tail(transcript: Path, size: int) -> bool:
+    """Check only the prefix that the two merge passes will read, even during an append."""
+    with transcript.open("rb") as stream:
+        span = min(size, 8192)
+        while True:
+            stream.seek(size - span)
+            data = stream.read(span)
+            if data.endswith(b"\n"):
+                return True
+            start = data.rfind(b"\n") + 1
+            if start or span == size:
+                break
+            span = min(size, span * 2)
     try:
-        data = json.loads((directory / "status.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+        json.loads(data[start:])
+    except ValueError:
+        return False
+    return True
 
 
-def _write_status(directory: Path, status: Mapping[str, Any]) -> None:
-    partial = _partial(directory / "status.json")
-    partial.write_text(json.dumps(status, indent=2) + "\n", encoding="utf-8")
-    partial.replace(directory / "status.json")
+def _new_fingerprint(transcript: Path, previous: _CutStatus | None) -> tuple[int, int] | None:
+    """Skip a cached cut. Give a writer two seconds before salvaging a torn last line."""
+    deadline = time.monotonic() + 2
+    checked = None
+    while True:
+        stat = transcript.stat()
+        current = stat.st_size, stat.st_mtime_ns
+        if previous and previous.ok and previous.fingerprint == current:
+            return None
+        if current != checked and stat.st_size and _complete_tail(transcript, stat.st_size):
+            return current
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return current
+        checked = current
+        time.sleep(min(0.05, remaining))
+
+
+def _cut(directory: Path, request: _Request) -> bool:
+    """The session lock protects the cache check, both file swaps and the status."""
+    path = directory / "status.json"
+    previous = _CutStatus.read(path)
+    transcript = request.transcript_path
+    session = request.session_id
+    event = request.hook_event_name
+    started = time.monotonic()
+    merged = directory / f"claude-{session}.jsonl"
+    units = directory / "units.jsonl"
+    merged_partial = merged.with_suffix(".jsonl.partial")
+    units_partial = units.with_suffix(".jsonl.partial")
+    try:
+        for stale in directory.glob("*.partial"):
+            stale.unlink()
+        fingerprint = _new_fingerprint(transcript, previous)
+        if fingerprint is None:
+            return True
+
+        stamp = _now()
+        _CutStatus(
+            session_id=session,
+            event=event,
+            ok=False,
+            updated=stamp,
+            error=f"The run that started at {stamp} did not finish.",
+        ).write(path)
+        # Loading the Claude schema and cutter must not delay the foreground hook.
+        from intent_aligner import claude
+        from intent_aligner.claude_schema import conversation_payload
+        from intent_aligner.merge import Source, merge
+        from intent_aligner.units import conversation_units
+
+        # A resumed session can append between the two passes of merge().
+        source = Source(
+            session_id=session,
+            path=transcript,
+            label=transcript.name,
+            reader=partial(read_jsonl, byte_limit=fingerprint[0]),
+        )
+        result = merge([source], merged_partial, claude.copy_key, conversation_payload)
+        counts: Counter[str] = Counter()
+        with units_partial.open("w", encoding="utf-8") as out:
+            for item in conversation_units(merged_partial):
+                counts[item.kind] += 1
+                out.write(item.model_dump_json() + "\n")
+        merged_partial.replace(merged)
+        units_partial.replace(units)
+        status = _CutStatus(
+            session_id=session,
+            event=event,
+            ok=True,
+            fingerprint=fingerprint,
+            units=dict(counts),
+            damaged=len(result.damage),
+            salvaged=result.salvaged,
+            seconds=round(time.monotonic() - started, 3),
+        )
+    except Exception as error:  # Surface any cutter failure at the next Stop.
+        status = _CutStatus(
+            session_id=session,
+            event=event,
+            ok=False,
+            error=_error_text(error),
+            cli_version=_cli_version(transcript),
+            seconds=round(time.monotonic() - started, 3),
+        )
+    status.write(path, previous)
+    merged_partial.unlink(missing_ok=True)
+    units_partial.unlink(missing_ok=True)
+    return status.ok
+
+
+def _snapshot(directory: Path, session: str, backend: str, model: str) -> Path:
+    """Hash and copy under the same session lock before another cut can replace the source."""
+    merged = directory / f"claude-{session}.jsonl"
+    prefix = f"{backend}\0{model}\0".encode()
+    with merged.open("rb") as stream:
+        digest = hashlib.file_digest(stream, lambda: hashlib.sha256(prefix)).hexdigest()[:12]
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", model)
+    run = directory / "runs" / f"{backend}-{name}-{digest}"
+    run.mkdir(parents=True, exist_ok=True)
+    # A previous build of these same bytes may still be reading its copy.
+    temporary = directory / "snapshot.partial"
+    shutil.copyfile(merged, temporary)
+    temporary.replace(run / merged.name)
+    return run
+
+
+def _run_script(run: Path, session: str, backend: str, model: str) -> str:
+    """Replay reads the cd and extract arguments to locate the run's files."""
+    merged = f"claude-{session}.jsonl"
+    common = f"--backend {shlex.quote(backend)} --model {shlex.quote(model)}"
+    return (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "umask 077\n"
+        f"cd {shlex.quote(str(run))}\n"
+        f"export {CHILD_ENV}=1\n"
+        f"PY={shlex.quote(sys.executable)}\n"
+        f'"$PY" -I -m intent_aligner.compress {merged} {common} --out digests.jsonl\n'
+        f'"$PY" -I -m intent_aligner.extract {merged} --digests digests.jsonl '
+        f"--segments segments.jsonl {common} --out extract\n"
+    )
+
+
+def _build(
+    directory: Path, run: Path, request: _Request, backend: str, model: str, lock: BinaryIO
+) -> _BuildStatus:
+    stamp = _now()
+    _BuildStatus(
+        directory=run,
+        state="running",
+        updated=stamp,
+        error=f"The worker of the build that started at {stamp} was interrupted. See run.log in {run}.",
+    ).write(directory / "build.json")
+    script = _run_script(run, request.session_id, backend, model)
+    (run / "run.sh").write_text(script, encoding="utf-8")
+    log_path = run / "run.log"
+    with log_path.open("ab") as log:
+        result = subprocess.run(
+            ["bash", "run.sh"],
+            cwd=run,
+            env={**os.environ, CHILD_ENV: "1"},
+            # Bash can outlive a killed worker and must still exclude the next build.
+            pass_fds=(lock.fileno(),) if os.name == "posix" else (),
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+    if result.returncode:
+        return _BuildStatus(
+            directory=run,
+            state="failed",
+            exit_code=result.returncode,
+            error=f"Graph build exited with code {result.returncode} ({log_path}).",
+        )
+    return _BuildStatus(directory=run, state="finished", exit_code=0)
+
+
+def _work(directory: Path, request: _Request) -> None:
+    with _session_lock(directory / ".lock"):
+        if not _cut(directory, request) or request.hook_event_name != "SessionEnd":
+            return
+        backend = option("INTENT_ALIGNER_BACKEND", os.environ)
+        if not backend:
+            return
+        model = option("INTENT_ALIGNER_MODEL", os.environ)
+        run = None
+        try:
+            if backend not in BACKENDS:
+                raise ValueError(
+                    f"Invalid backend {backend!r}. Choose one of {', '.join(BACKENDS)}."
+                )
+            if not model:
+                if backend != "hive":
+                    raise ValueError(f"Set INTENT_ALIGNER_MODEL for {backend}.")
+                model = "deployment/local-model"
+            run = _snapshot(directory, request.session_id, backend, model)
+        except (OSError, ValueError) as error:
+            status = _BuildStatus(directory=None, state="failed", error=_error_text(error))
+
+    with _session_lock(directory / ".build-lock") as lock:
+        assert lock is not None
+        path = directory / "build.json"
+        previous = _BuildStatus.read(path)
+        if run is not None:
+            try:
+                status = _build(directory, run, request, backend, model, lock)
+            except (OSError, ValueError) as error:
+                status = _BuildStatus(directory=run, state="failed", error=_error_text(error))
+        status.write(path, previous)
 
 
 def main() -> int:
-    """Entry point for the hook command. Fail-open: always 0, never any stdout."""
+    """Show front-end errors in Claude Code without blocking the turn."""
+    os.umask(0o077)
+    if os.environ.get(CHILD_ENV):
+        return 0
+    messages: list[str] = []
     try:
-        raw = sys.stdin.read()
-        payload = json.loads(raw) if raw.strip() else {}
-        if isinstance(payload, dict):
-            handle(payload, os.environ)
-    except Exception as error:  # never block Claude Code
-        print(f"intent-aligner hook: {type(error).__name__}: {error}", file=sys.stderr)
+        request = _request(json.load(sys.stdin.buffer))
+        if request is None:
+            return 0
+        if sys.argv[1:] == ["--work"]:
+            _work(Path.cwd(), request)
+        else:
+            directory = state_root(os.environ) / request.session_id
+            directory.mkdir(parents=True, exist_ok=True)
+            if sys.platform != "win32":
+                # Older plugin versions created sessions with the caller's umask.
+                directory.chmod(0o700)
+            if request.hook_event_name == "Stop":
+                try:
+                    messages.extend(_failures(directory))
+                except Exception as error:  # Reporting failures must never prevent capture.
+                    messages.append(f"intent-aligner: {_error_text(error)}")
+            _start_worker(directory, request)
+    except Exception as error:  # A hook failure must never stop Claude Code.
+        messages.append(f"intent-aligner: {_error_text(error)}")
+    if messages:
+        print(json.dumps({"systemMessage": "\n".join(messages)}))
     return 0
 
 

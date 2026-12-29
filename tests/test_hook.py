@@ -1,30 +1,55 @@
-"""Exercise the Claude Code hook with synthetic transcripts and no child processes."""
+"""Exercise the plugin with synthetic transcripts and offline stand-ins for uv and the model."""
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import io
 import json
 import os
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
+import sysconfig
 import threading
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stdout, suppress
 from pathlib import Path
-from types import SimpleNamespace
-from typing import NoReturn
+from unittest.mock import patch
 
 import pytest
 
 from intent_aligner import hook, replay
+from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
 
-type PopenCall = tuple[list[str], dict[str, str], bool]
-
+ROOT = Path(__file__).resolve().parents[1]
 SESSION = "demo-session"
 VERSION = "2.1.300"
 UNIT_COUNTS = {"user_message": 1, "ai_text": 1, "tool_call": 1, "observation": 1}
+
+
+@pytest.fixture(scope="session")
+def hook_python(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Make the checkout and existing dependencies importable even in isolated mode."""
+    root = tmp_path_factory.mktemp("hook-venv")
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(root)],
+        cwd=root,
+        check=True,
+        timeout=30,
+    )
+    site = Path(sysconfig.get_path("purelib", scheme="venv", vars={"base": str(root)}))
+    # -I also ignores PYTHONDONTWRITEBYTECODE. Keep generated files out of the checkout.
+    (site / "hook.pth").write_text(
+        f"import sys; sys.dont_write_bytecode = True\n{ROOT}\n{sysconfig.get_path('purelib')}\n",
+        encoding="utf-8",
+    )
+    return root / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
 
 
 def _append_record(path: Path, second: int, record_id: str, fields: Mapping[str, object]) -> None:
@@ -85,782 +110,805 @@ def transcript(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def state_env(tmp_path: Path) -> dict[str, str]:
-    """Supply an isolated state directory through the hook environment mapping."""
-    return {"INTENT_ALIGNER_STATE": str(tmp_path / "state")}
-
-
-@pytest.fixture
-def popen_calls(monkeypatch: pytest.MonkeyPatch) -> list[PopenCall]:
-    """Record launch arguments while keeping every subprocess fake."""
-    calls: list[PopenCall] = []
-
-    def fake_popen(
-        args: Sequence[str], *, env: Mapping[str, str], start_new_session: bool, **_: object
-    ) -> SimpleNamespace:
-        calls.append((list(args), dict(env), start_new_session))
-        return SimpleNamespace(pid=123)
-
-    monkeypatch.setattr("intent_aligner.hook.subprocess.Popen", fake_popen)
-    return calls
+def directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Isolate plugin options and restore the caller's umask after in-process hooks."""
+    for name in ("INTENT_ALIGNER_BACKEND", "INTENT_ALIGNER_MODEL", "INTENT_ALIGNER_STATE"):
+        monkeypatch.delenv(f"CLAUDE_PLUGIN_OPTION_{name}", raising=False)
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv(hook.CHILD_ENV, raising=False)
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "session files"
+    monkeypatch.setenv("INTENT_ALIGNER_STATE", str(root))
+    previous = os.umask(0o077)
+    try:
+        yield root / SESSION
+    finally:
+        os.umask(previous)
 
 
 def _payload(path: Path, event: str = "Stop") -> dict[str, str]:
     return {"session_id": SESSION, "transcript_path": str(path), "hook_event_name": event}
 
 
-def _session_dir(env: Mapping[str, str]) -> Path:
-    return Path(env["INTENT_ALIGNER_STATE"]) / SESSION
+def _work(directory: Path, transcript: Path, event: str = "Stop") -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    hook._work(
+        directory,
+        hook._Request(session_id=SESSION, transcript_path=transcript, hook_event_name=event),
+    )
 
 
-def test_stop_writes_merged_transcript_and_units(
-    transcript: Path, state_env: dict[str, str]
+def _invoke(raw: str) -> str:
+    output = io.StringIO()
+    with (
+        io.TextIOWrapper(io.BytesIO(raw.encode()), encoding="cp1252") as stream,
+        patch.object(sys, "stdin", stream),
+        patch.object(sys, "argv", ["hook"]),
+        redirect_stdout(output),
+    ):
+        assert hook.main() == 0
+    return output.getvalue()
+
+
+def _front(raw: str) -> str:
+    """Let the test schedule workers explicitly after each Stop."""
+    with patch.object(hook, "_start_worker"):
+        return _invoke(raw)
+
+
+def _message(raw: str) -> str:
+    result = json.loads(_front(raw))
+    assert set(result) == {"systemMessage"}
+    message = result["systemMessage"]
+    assert isinstance(message, str) and message
+    return message
+
+
+def _command(event: str) -> str:
+    hooks = json.loads((ROOT / "hooks/hooks.json").read_text(encoding="utf-8"))["hooks"]
+    assert set(hooks) == {"Stop", "SessionEnd"}
+    [group] = hooks[event]
+    [command] = group["hooks"]
+    assert command["type"] == "command"
+    if event == "Stop":
+        assert command["timeout"] == 60
+    return str(command["command"])
+
+
+def _wait_for(complete: Callable[[], bool], timeout: float = 10) -> None:
+    deadline = time.monotonic() + timeout
+    while not complete():
+        if time.monotonic() >= deadline:
+            pytest.fail(f"Timed out after {timeout} seconds")
+        time.sleep(0.02)
+
+
+@pytest.fixture
+def uv_env(tmp_path: Path, directory: Path, hook_python: Path) -> dict[str, str]:
+    """Run the actual hook arguments in the test venv, without installing anything."""
+    uv = tmp_path / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'test "$1 $2 $3 $4 $5 $6" = "run --quiet --frozen --no-dev --project $CLAUDE_PLUGIN_ROOT"\n'
+        'while [ "$1" != python ]; do shift; done\n'
+        "shift\n"
+        'if [ -n "$DELAY" ]; then echo $$ > "$TMPDIR/uv.pid"; sleep "$DELAY"; fi\n'
+        f'exec {shlex.quote(str(hook_python))} "$@"\n',
+        encoding="utf-8",
+    )
+    uv.chmod(0o700)
+    return {
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "PATH": os.pathsep.join((str(tmp_path), os.environ["PATH"])),
+        "PYTHONPATH": os.pathsep + str(ROOT),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "CLAUDE_PLUGIN_ROOT": str(ROOT),
+        "INTENT_ALIGNER_STATE": str(directory.parent),
+        "DELAY": "",
+    }
+
+
+def _cut_finished(status: Path) -> bool:
+    if not status.exists():
+        return False
+    data = json.loads(status.read_bytes())
+    return bool(data["ok"] or "did not finish" not in data["error"])
+
+
+@pytest.mark.parametrize("event", ["Stop", "SessionEnd"])
+def test_shell_hook_cuts_outside_the_open_repository(
+    tmp_path: Path, directory: Path, transcript: Path, event: str, uv_env: dict[str, str]
 ) -> None:
-    """Guard the offline merge, the four unit kinds, and the persisted status."""
-    status = hook.handle(_payload(transcript), state_env)
-    assert status is not None
-    assert status["ok"] is True
-    assert status["units"] == UNIT_COUNTS
+    """Even an empty PYTHONPATH entry must not expose modules from the open repository."""
+    repo = tmp_path / "open repository"
+    (repo / "intent_aligner").mkdir(parents=True)
+    marker = tmp_path / "imported"
+    hostile = f"open({str(marker)!r}, 'w').close()\n"
+    (repo / "json.py").write_text(hostile, encoding="utf-8")
+    (repo / "intent_aligner/__init__.py").write_text(hostile, encoding="utf-8")
+    if event == "SessionEnd":
+        uv_env["DELAY"] = "3"
+    # A full stdin pipe must not keep Claude Code's output descriptors open during uv startup.
+    payload = {**_payload(transcript, event), "extra": "x" * (256 * 1024)}
+    started = time.monotonic()
+    result = subprocess.run(
+        ["sh", "-c", "umask 022\n" + _command(event)],
+        cwd=repo,
+        env=uv_env,
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+    elapsed = time.monotonic() - started
+    status = directory / "status.json"
 
-    directory = _session_dir(state_env)
+    _wait_for(lambda: marker.exists() or _cut_finished(status))
+    assert not marker.exists()
+    assert result.stdout == "", result.stderr
+    if event == "SessionEnd":
+        assert elapsed < 1.0, elapsed
+        assert time.monotonic() - started >= 3
+    saved = json.loads(status.read_bytes())
+    assert saved["ok"] is True, saved
+    assert saved["event"] == event
+    assert saved["units"] == UNIT_COUNTS
     merged = (directory / f"claude-{SESSION}.jsonl").read_text(encoding="utf-8")
     assert [json.loads(line)["uuid"] for line in merged.splitlines()] == ["u1", "a1", "r1"]
     units = (directory / "units.jsonl").read_text(encoding="utf-8")
     assert [json.loads(line)["kind"] for line in units.splitlines()] == list(UNIT_COUNTS)
-    assert json.loads((directory / "status.json").read_text(encoding="utf-8")) == status
+    assert not (directory / "probe.tmp").exists()
+    assert not (directory / "build.json").exists()
+    if sys.platform != "win32":
+        _assert_private(directory.parent)
 
 
-def test_unknown_record_is_reported_with_cli_version(
-    transcript: Path, state_env: dict[str, str]
+def _assert_private(root: Path) -> None:
+    for path in (root, *root.rglob("*")):
+        assert stat.S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600), path
+
+
+@pytest.mark.skipif(not shutil.which("setsid"), reason="Requires setsid")
+def test_session_end_survives_killing_the_hook_group(
+    tmp_path: Path, directory: Path, transcript: Path, uv_env: dict[str, str]
 ) -> None:
-    """Guard fail-open handling and version reporting for an unknown record type."""
-    _append_record(transcript, 4, "x1", {"type": "brand-new-type"})
-    status = hook.handle(_payload(transcript), state_env)
-    assert status is not None
-    assert status["ok"] is False
-    assert "brand-new-type" in status["error"]
-    assert status["cli_version"] == VERSION
-    saved = _session_dir(state_env) / "status.json"
-    assert json.loads(saved.read_text(encoding="utf-8")) == status
-    assert not list(_session_dir(state_env).glob("*.partial"))
+    """Keep the original group alive until uv has actually started, then kill the group."""
+    uv_env["DELAY"] = "1"
+    pid_file = tmp_path / "uv.pid"
+    with subprocess.Popen(
+        ["sh", "-c", _command("SessionEnd") + "\nwait"],
+        cwd=tmp_path,
+        env=uv_env,
+        stdin=subprocess.PIPE,
+        start_new_session=True,
+    ) as shell:
+        try:
+            assert shell.stdin is not None
+            with shell.stdin:
+                shell.stdin.write(json.dumps(_payload(transcript, "SessionEnd")).encode())
+            _wait_for(pid_file.exists)
+            uv_pid = int(pid_file.read_text())
+            group = os.getpgid(uv_pid)
+        finally:
+            with suppress(ProcessLookupError):
+                os.killpg(shell.pid, signal.SIGKILL)
+            shell.wait(timeout=5)
+    assert group != shell.pid
+    status = directory / "status.json"
+    _wait_for(lambda: _cut_finished(status))
+    assert json.loads(status.read_bytes())["units"] == UNIT_COUNTS
 
 
-def test_stop_recuts_only_after_transcript_changes(
-    transcript: Path, state_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Guard cache reuse for an unchanged transcript and recutting after an append."""
-    payload = _payload(transcript)
-    first = hook.handle(payload, state_env)
-    assert first is not None
-    assert first["ok"] is True
-
-    def unexpected_cut(_: Path) -> NoReturn:
-        pytest.fail("The cutter ran on an unchanged transcript")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(hook, "conversation_units", unexpected_cut)
-        assert hook.handle(payload, state_env) == first
-
-    _append_record(transcript, 4, "u2", _human_message("Check the new name"))
-    updated = hook.handle(payload, state_env)
-    assert updated is not None
-    assert updated["ok"] is True
-    assert updated["units"] == {**UNIT_COUNTS, "user_message": 2}
-
-
-def test_session_end_starts_replayable_build(
-    transcript: Path, state_env: dict[str, str], popen_calls: list[PopenCall]
-) -> None:
-    """Guard the detached build, its child marker, and replay compatibility."""
-    backend, model = "hive", "deployment/test-model"
-    env = {**state_env, "INTENT_ALIGNER_BACKEND": backend, "INTENT_ALIGNER_MODEL": model}
-    status = hook.handle(_payload(transcript, "SessionEnd"), env)
-    assert status is not None
-    assert status["ok"] is True
-    assert status["graph_build"] == "started pid 123"
-
-    directory = _session_dir(env)
-    run_dir = directory / "run"
-    script = run_dir / "run.sh"
-    commands = script.read_text(encoding="utf-8")
-    assert "-m intent_aligner.compress" in commands
-    assert "-m intent_aligner.extract" in commands
-    parsed = replay.parse_run(run_dir)
-    assert (parsed.backend, parsed.model, parsed.merged) == (
-        backend,
-        model,
-        run_dir / f"claude-{SESSION}.jsonl",
-    )
-    assert popen_calls == [(["bash", str(script)], {**env, hook.CHILD_ENV: "1"}, True)]
-    assert json.loads((directory / "status.json").read_text(encoding="utf-8")) == status
-
-
-@pytest.mark.parametrize(
-    ("event", "backend", "expected"),
-    [
-        ("SessionEnd", "", "off"),
-        ("SessionEnd", "invalid-choice", "invalid backend 'invalid-choice'"),
-        ("Stop", "hive", None),
-    ],
-)
-def test_build_is_skipped(
-    transcript: Path,
-    state_env: dict[str, str],
-    popen_calls: list[PopenCall],
-    event: str,
-    backend: str,
-    expected: str | None,
-) -> None:
-    """Guard against launches without a valid backend or outside SessionEnd."""
-    if backend:
-        state_env["INTENT_ALIGNER_BACKEND"] = backend
-    status = hook.handle(_payload(transcript, event), state_env)
-    assert status is not None
-    assert status["ok"] is True
-    if expected is None or expected == "off":
-        assert status.get("graph_build") == expected
-    else:
-        assert status["graph_build"].startswith(expected)
-    assert not popen_calls
-    assert not (_session_dir(state_env) / "run").exists()
-
-
-@pytest.mark.parametrize(("event", "child"), [("Stop", True), ("PreToolUse", False)])
-def test_ignored_payload_writes_nothing(
-    transcript: Path, state_env: dict[str, str], event: str, child: bool
-) -> None:
-    """Guard the early return for build children and unrelated events."""
-    if child:
-        state_env[hook.CHILD_ENV] = "1"
-    assert hook.handle(_payload(transcript, event), state_env) is None
-    assert not Path(state_env["INTENT_ALIGNER_STATE"]).exists()
-
-
-@pytest.mark.parametrize("case", ["valid", "garbage", "missing transcript"])
-def test_main_exits_zero_with_empty_stdout(
-    transcript: Path,
-    state_env: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    case: str,
-) -> None:
-    """Guard stdout and the exit code for successful and failing hook input."""
-    monkeypatch.delenv(hook.CHILD_ENV, raising=False)
-    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_INTENT_ALIGNER_STATE", raising=False)
-    monkeypatch.setenv("INTENT_ALIGNER_STATE", state_env["INTENT_ALIGNER_STATE"])
-    path = transcript.with_name("missing.jsonl") if case == "missing transcript" else transcript
-    raw = "garbage" if case == "garbage" else json.dumps(_payload(path))
-    monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
-
-    assert hook.main() == 0
-    assert capsys.readouterr().out == ""
-    if case != "garbage":
-        saved = _session_dir(state_env) / "status.json"
-        status = json.loads(saved.read_text(encoding="utf-8"))
-        assert status["ok"] is (case == "valid")
-        if case == "missing transcript":
-            assert "transcript unreadable" in status["error"]
-
-
-@pytest.mark.parametrize("session_id", ["", "..", "../x", "a/b"])
-def test_unsafe_session_id_is_rejected_without_writes(
-    transcript: Path,
-    state_env: dict[str, str],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    session_id: str,
-) -> None:
-    """Guard against filesystem writes and hook failure for unsafe session IDs."""
-    payload = {**_payload(transcript), "session_id": session_id}
-    before = set(tmp_path.rglob("*"))
-
-    with pytest.raises(ValueError, match="not a safe directory name"):
-        hook.handle(payload, state_env)
-    assert set(tmp_path.rglob("*")) == before
-
-    monkeypatch.delenv(hook.CHILD_ENV, raising=False)
-    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_INTENT_ALIGNER_STATE", raising=False)
-    monkeypatch.setenv("INTENT_ALIGNER_STATE", state_env["INTENT_ALIGNER_STATE"])
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
-
-    assert hook.main() == 0
-    assert capsys.readouterr().out == ""
-    assert set(tmp_path.rglob("*")) == before
-
-
-def test_cached_session_end_updates_event_and_starts_build(
-    transcript: Path,
-    state_env: dict[str, str],
-    popen_calls: list[PopenCall],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Guard the event and build launch when SessionEnd reuses a Stop cut."""
-    env = {**state_env, "INTENT_ALIGNER_BACKEND": "hive"}
-    stopped = hook.handle(_payload(transcript), env)
-    assert stopped is not None
-    assert stopped["ok"] is True
-    assert stopped["event"] == "Stop"
-    assert not popen_calls
-
-    def unexpected_cut(_: Path) -> NoReturn:
-        pytest.fail("The cutter ran on an unchanged transcript")
-
-    monkeypatch.setattr(hook, "conversation_units", unexpected_cut)
-    ended = hook.handle(_payload(transcript, "SessionEnd"), env)
-
-    assert ended is not None
-    assert ended["ok"] is True
-    assert ended["event"] == "SessionEnd"
-    assert ended["graph_build"] == "started pid 123"
-    directory = _session_dir(env)
-    saved = json.loads((directory / "status.json").read_text(encoding="utf-8"))
-    assert saved == ended
-    script = directory / "run" / "run.sh"
-    assert popen_calls == [(["bash", str(script)], {**env, hook.CHILD_ENV: "1"}, True)]
-
-
-def test_run_script_exits_when_session_is_locked(
-    transcript: Path,
-    state_env: dict[str, str],
-    popen_calls: list[PopenCall],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Guard against a second build starting while the session lock exists."""
-    env = {**state_env, "INTENT_ALIGNER_BACKEND": "hive"}
-    directory = _session_dir(env)
-    with monkeypatch.context() as patch:
-        patch.setattr(sys, "executable", str(directory / "missing-python"))
-        status = hook.handle(_payload(transcript, "SessionEnd"), env)
-    assert status is not None
-    assert status["graph_build"] == "started pid 123"
-    assert len(popen_calls) == 1
-    run_dir = directory / "run"
-    lock = run_dir / "lock"
-    lock.mkdir()
-    monkeypatch.undo()
-
+def test_stop_without_uv(tmp_path: Path) -> None:
+    """The fallback must still work when PATH contains no executables."""
+    shell = shutil.which("sh")
+    assert shell is not None
     result = subprocess.run(
-        ["bash", "run/run.sh"],
+        [shell, "-c", _command("Stop")],
+        cwd=tmp_path,
+        env={"PATH": str(tmp_path), "CLAUDE_PLUGIN_ROOT": str(tmp_path)},
+        input="{}",
+        text=True,
+        capture_output=True,
+        timeout=5,
+        check=True,
+    )
+    message = json.loads(result.stdout)["systemMessage"]
+    assert "could not start" in message and "not recorded" in message
+    assert "uv sync --frozen --no-dev" in message and "installed" in message
+
+
+def test_worker_launch_keeps_only_the_three_fields(
+    transcript: Path, directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resolve both paths in the front end and send no other session data."""
+    monkeypatch.setenv("INTENT_ALIGNER_STATE", directory.parent.name)
+    raw = json.dumps({**_payload(Path(transcript.name)), "extra": "never forward"})
+    with patch.object(subprocess, "Popen") as start:
+        assert _invoke(raw) == ""
+    assert start.call_args.args == ([sys.executable, "-I", "-m", "intent_aligner.hook", "--work"],)
+    options = start.call_args.kwargs
+    assert options["cwd"] == directory
+    assert options["start_new_session"] is True
+    assert options["stdin"] == subprocess.PIPE
+    assert options["stdout"].name == str(directory / "worker.log")
+    assert options["stdout"].mode == "ab"
+    assert options["stderr"] == subprocess.STDOUT
+    pipe = start.return_value.stdin
+    assert json.loads(pipe.write.call_args.args[0]) == _payload(transcript)
+    start.return_value.wait.assert_not_called()
+
+
+def test_payload_bytes_ignore_the_locale(directory: Path, tmp_path: Path) -> None:
+    """The UTF-8 bytes must survive a CP1252 text stream."""
+    transcript = tmp_path / "München-会话.jsonl"
+    with patch.object(hook, "_start_worker") as start:
+        assert _invoke(json.dumps(_payload(transcript), ensure_ascii=False)) == ""
+    assert start.call_args.args[0] == directory
+    assert start.call_args.args[1].transcript_path == transcript
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+def test_chmod_without_symlink_keyword(directory: Path, transcript: Path) -> None:
+    """Existing session directories must stay usable on platforms with basic chmod."""
+    directory.mkdir(parents=True)
+    directory.chmod(0o755)
+    chmod = Path.chmod
+
+    def basic_chmod(path: Path, mode: int) -> None:
+        chmod(path, mode)
+
+    with patch.object(Path, "chmod", basic_chmod), patch.object(hook, "_start_worker") as start:
+        assert _invoke(json.dumps(_payload(transcript))) == ""
+    start.assert_called_once()
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX file size limits")
+def test_write_failure_prevents_launch(
+    directory: Path, transcript: Path, hook_python: Path
+) -> None:
+    """A real write failure must reach stdout before a detached worker can start."""
+    program = """
+from unittest.mock import patch
+from intent_aligner import hook
+
+with patch("subprocess.Popen") as start:
+    assert hook.main() == 0
+    start.assert_not_called()
+"""
+    result = subprocess.run(
+        ["sh", "-c", 'ulimit -f 0 && exec "$@"', "sh", str(hook_python), "-I", "-c", program],
+        cwd=directory.parent.parent,
+        input=json.dumps(_payload(transcript)),
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+    assert f"Errno {errno.EFBIG}" in json.loads(result.stdout)["systemMessage"]
+
+
+def test_stop_quarantines_invalid_files_and_still_cuts(directory: Path, transcript: Path) -> None:
+    """Keep invalid JSON and schema violations for inspection, with one notice each."""
+    directory.mkdir(parents=True)
+    invalid = {"status.json": b'{"ok":', "build.json": b'{"state":"unknown"}'}
+    for name, contents in invalid.items():
+        (directory / name).write_bytes(contents)
+    raw = json.dumps(_payload(transcript))
+    with patch.object(hook, "_start_worker", hook._work):
+        message = json.loads(_invoke(raw))["systemMessage"]
+        for name, contents in invalid.items():
+            saved = directory / f"{name}.invalid"
+            assert str(saved) in message and saved.read_bytes() == contents
+        assert json.loads((directory / "status.json").read_bytes())["ok"]
+        assert _invoke(raw) == ""
+
+
+def test_reporting_error_does_not_prevent_capture(directory: Path, transcript: Path) -> None:
+    """A problem reading build status must not stop a new cut."""
+    (directory / "build.json").mkdir(parents=True)
+    with patch.object(hook, "_start_worker", hook._work):
+        message = json.loads(_invoke(json.dumps(_payload(transcript))))["systemMessage"]
+    assert "build.json" in message
+    assert json.loads((directory / "status.json").read_bytes())["ok"]
+
+
+@pytest.mark.parametrize("session_id", ["", "..", "../x", "a/b", None, 7])
+def test_unsafe_session_id_is_rejected_without_writes(
+    transcript: Path, directory: Path, session_id: object
+) -> None:
+    """Reject missing, non-string and unsafe session IDs before creating state."""
+    raw = json.dumps({**_payload(transcript), "session_id": session_id})
+    assert "not a safe directory name" in _message(raw)
+    assert not directory.parent.exists()
+
+
+@pytest.mark.parametrize("raw", ["garbage", "[]", "{}", "", '{"hook_event_name":"Stop"}'])
+def test_invalid_payload_reports_immediately(raw: str, directory: Path) -> None:
+    """An invalid payload has no worker to report its failure later."""
+    assert "intent-aligner" in _message(raw)
+    assert not directory.parent.exists()
+
+
+@pytest.mark.parametrize("fields", [{}, {"transcript_path": None}, {"transcript_path": ""}])
+def test_missing_transcript_path(directory: Path, fields: dict[str, str | None]) -> None:
+    """Report a missing path before detaching."""
+    payload = {"session_id": SESSION, "hook_event_name": "Stop", **fields}
+    assert "transcript_path" in _message(json.dumps(payload))
+    assert not directory.parent.exists()
+
+
+def test_unwritable_state(directory: Path, transcript: Path) -> None:
+    """An unusable state root must be visible even when status.json cannot be created."""
+    directory.parent.touch()
+    assert str(directory.parent) in _message(json.dumps(_payload(transcript)))
+
+
+@pytest.mark.parametrize("event", ["Stop", "PreToolUse", "SubagentStop"])
+def test_ignore_children_and_other_events(
+    event: str, transcript: Path, directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A graph build must not capture its own Claude sessions."""
+    if event == "Stop":
+        monkeypatch.setenv(hook.CHILD_ENV, "1")
+    assert _front(json.dumps(_payload(transcript, event))) == ""
+    assert not directory.parent.exists()
+
+
+def test_options_and_relative_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nonempty plugin options win, empty options let environment settings through."""
+    monkeypatch.chdir(tmp_path)
+    env = {"INTENT_ALIGNER_STATE": "rel-state", "CLAUDE_PLUGIN_OPTION_INTENT_ALIGNER_STATE": ""}
+    assert hook.state_root(env) == tmp_path / "rel-state"
+    env["CLAUDE_PLUGIN_OPTION_INTENT_ALIGNER_STATE"] = "configured"
+    assert hook.state_root(env) == tmp_path / "configured"
+    assert hook.option("INTENT_ALIGNER_MODEL", env) == ""
+
+
+def test_cached_cut_reuses_status_and_cleans_partials(directory: Path, transcript: Path) -> None:
+    """An unchanged SessionEnd keeps the original status even after an interrupted write."""
+    _work(directory, transcript)
+    path = directory / "status.json"
+    first = path.read_bytes()
+    (directory / "old.partial").touch()
+    with patch("intent_aligner.merge.merge") as merge:
+        _work(directory, transcript, "SessionEnd")
+        merge.assert_not_called()
+    assert path.read_bytes() == first
+    assert not list(directory.glob("*.partial"))
+    _append_record(transcript, 4, "u2", _human_message("Check the new name"))
+    _work(directory, transcript)
+    assert json.loads(path.read_bytes())["units"] == {**UNIT_COUNTS, "user_message": 2}
+
+
+def test_damaged_and_salvaged_counts(directory: Path, transcript: Path) -> None:
+    """Keep the lost line count separate from the number of recovered records."""
+    transcript.write_bytes(b'{"type":"assistant","message":\n' + b"\x00" + transcript.read_bytes())
+    with transcript.open("ab") as stream:
+        stream.write(b"\x00")
+    _append_record(transcript, 4, "u2", _human_message("Still here"))
+    _work(directory, transcript)
+    saved = json.loads((directory / "status.json").read_bytes())
+    assert saved["ok"], saved
+    assert (saved["damaged"], saved["salvaged"]) == (1, 2)
+
+
+def test_append_between_merge_passes_waits_for_the_next_cut(
+    directory: Path, transcript: Path
+) -> None:
+    """The fingerprint and both passes must describe the same prefix."""
+    size = transcript.stat().st_size
+
+    def growing(path: Path, *, byte_limit: int | None = None) -> Iterator[Record | DamagedLine]:
+        yield from read_jsonl(path, byte_limit=byte_limit)
+        if path.stat().st_size == size:
+            _append_record(path, 4, "u2", _human_message("Resumed"))
+
+    with patch.object(hook, "read_jsonl", growing):
+        _work(directory, transcript)
+    path = directory / "status.json"
+    first = json.loads(path.read_bytes())
+    assert first["fingerprint"][0] == size and first["units"] == UNIT_COUNTS
+    _work(directory, transcript)
+    assert json.loads(path.read_bytes())["units"]["user_message"] == 2
+
+
+def test_cut_waits_for_an_append_in_progress(directory: Path, transcript: Path) -> None:
+    """Include the rest of the final record even if it arrives without a newline."""
+    complete = transcript.read_bytes().rstrip(b"\n")
+    transcript.write_bytes(complete[:-8])
+
+    def finish_append() -> None:
+        with transcript.open("ab") as stream:
+            stream.write(complete[-8:])
+
+    writer = threading.Timer(0.2, finish_append)
+    writer.start()
+    try:
+        _work(directory, transcript)
+    finally:
+        writer.join()
+    saved = json.loads((directory / "status.json").read_bytes())
+    assert saved["fingerprint"] == [len(complete), transcript.stat().st_mtime_ns]
+    assert saved["units"] == UNIT_COUNTS and saved["damaged"] == 0
+
+
+def test_complete_long_last_line_needs_no_delay(directory: Path, transcript: Path) -> None:
+    """A valid final record can span several read buffers."""
+    _append_record(transcript, 4, "u2", _human_message("x" * 150_000))
+    transcript.write_bytes(transcript.read_bytes().rstrip(b"\n"))
+    with patch.object(time, "sleep", side_effect=AssertionError("complete JSON")):
+        _work(directory, transcript)
+    assert json.loads((directory / "status.json").read_bytes())["units"]["user_message"] == 2
+
+
+def test_torn_tail_still_goes_through_salvage(directory: Path, transcript: Path) -> None:
+    """After the grace period keep both the damaged prefix and the recoverable suffix."""
+    lines = transcript.read_bytes().splitlines(keepends=True)
+    transcript.write_bytes(b"".join(lines[:-1]) + b'{"type":"user","lost":' + lines[-1].rstrip())
+    started = time.monotonic()
+    _work(directory, transcript)
+    elapsed = time.monotonic() - started
+    saved = json.loads((directory / "status.json").read_bytes())
+    assert 1.9 <= elapsed < 4
+    assert saved["ok"] and (saved["damaged"], saved["salvaged"]) == (1, 1)
+
+
+def test_unknown_record_is_reported_once_until_change_or_success(
+    transcript: Path, directory: Path
+) -> None:
+    """Keep acknowledgement across retries and clear it after a successful cut."""
+    raw = json.dumps(_payload(transcript))
+    path = directory / "status.json"
+    clean = transcript.read_bytes()
+    for kind in ("brand-new-type", "another-type"):
+        transcript.write_bytes(clean)
+        _append_record(transcript, 4, "x1", {"type": kind})
+        _work(directory, transcript)
+        saved = json.loads(path.read_bytes())
+        assert not saved["ok"] and kind in saved["error"], saved
+        assert saved["cli_version"] == VERSION
+        assert not list(directory.glob("*.partial"))
+        message = _message(raw)
+        assert kind in message and VERSION in message and str(path) in message
+        _work(directory, transcript)
+        assert json.loads(path.read_bytes())["reported"] == saved["error"]
+        assert _front(raw) == ""
+    transcript.write_bytes(clean)
+    _work(directory, transcript)
+    saved = json.loads(path.read_bytes())
+    assert saved["ok"] and not saved.get("reported")
+    assert _front(raw) == ""
+    _append_record(transcript, 4, "x1", {"type": "another-type"})
+    _work(directory, transcript)
+    assert "another-type" in _message(raw)
+
+
+@contextmanager
+def _worker_process(
+    python: Path, directory: Path, payload: dict[str, str]
+) -> Iterator[subprocess.Popen[bytes]]:
+    """Own a separate process group so a failed assertion also cleans up orphan builds."""
+    with subprocess.Popen(
+        [str(python), "-I", "-m", "intent_aligner.hook", "--work"],
         cwd=directory,
-        timeout=30,
+        start_new_session=True,
+        stdin=subprocess.PIPE,
+    ) as worker:
+        try:
+            assert worker.stdin is not None
+            with worker.stdin:
+                worker.stdin.write(json.dumps(payload).encode())
+            yield worker
+        finally:
+            with suppress(ProcessLookupError):
+                os.killpg(worker.pid, signal.SIGKILL)
+            worker.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires a POSIX FIFO")
+def test_cut_interrupted_while_holding_lock(
+    directory: Path, transcript: Path, hook_python: Path
+) -> None:
+    """Block the reader on a FIFO so the OS must release the killed worker's lock."""
+    directory.mkdir(parents=True)
+    blocked = transcript.with_name("blocked.jsonl")
+    os.mkfifo(blocked)
+    path = directory / "status.json"
+    raw = json.dumps(_payload(transcript))
+    with _worker_process(hook_python, directory, _payload(blocked)) as worker:
+        _wait_for(path.exists)
+        assert _front(raw) == ""
+        assert worker.poll() is None
+    saved = json.loads(path.read_bytes())
+    assert saved["ok"] is False
+    assert saved["error"] == f"The run that started at {saved['updated']} did not finish."
+    assert saved["error"] in _message(raw)
+    assert _front(raw) == ""
+    _work(directory, transcript)
+    assert json.loads(path.read_bytes())["ok"]
+    assert not list(directory.glob("*.partial"))
+
+
+@pytest.fixture
+def graph(tmp_path: Path, directory: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Let bash run the generated script, replacing both model commands with a recorder."""
+    interpreter = tmp_path / "py dir's" / "python"
+    interpreter.parent.mkdir()
+    interpreter.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'test "$INTENT_ALIGNER_HOOK_CHILD" = 1\n'
+        'test -f "$4"\n'
+        'printf "%s\\n" "$@"\n'
+        'exit "$BUILD_EXIT"\n',
+        encoding="utf-8",
+    )
+    interpreter.chmod(0o700)
+    monkeypatch.setattr(sys, "executable", str(interpreter))
+    monkeypatch.setenv("INTENT_ALIGNER_BACKEND", "hive")
+    monkeypatch.setenv("BUILD_EXIT", "0")
+    return directory
+
+
+def _run(directory: Path, transcript: Path) -> Path:
+    _work(directory, transcript, "SessionEnd")
+    saved = json.loads((directory / "build.json").read_bytes())
+    assert saved["state"] == "finished" and saved["exit_code"] == 0, saved
+    assert saved["error"] is None and saved["reported"] is None
+    run = Path(saved["directory"])
+    assert run.parent == directory / "runs"
+    return run
+
+
+@pytest.mark.parametrize("filename", ["status.json", "build.json"])
+def test_worker_ignores_invalid_previous_status(
+    graph: Path, transcript: Path, filename: str
+) -> None:
+    """SessionEnd can precede the next Stop and must still cut and build."""
+    graph.mkdir(parents=True)
+    (graph / filename).write_bytes(b"not JSON")
+    assert _run(graph, transcript).is_dir()
+    assert json.loads((graph / "status.json").read_bytes())["ok"]
+
+
+def test_replay_reads_quoted_commands(
+    graph: Path, transcript: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cached cut must produce a standalone script even for paths and models with spaces."""
+    _work(graph, transcript)
+    assert not (graph / "build.json").exists()
+    status = (graph / "status.json").read_bytes()
+    model = "team's model/$(touch unwanted)"
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_INTENT_ALIGNER_MODEL", model)
+    run = _run(graph, transcript)
+    assert (graph / "status.json").read_bytes() == status
+    parsed = replay.parse_run(run)
+    assert (parsed.backend, parsed.model) == ("hive", model)
+    assert parsed.merged == run / f"claude-{SESSION}.jsonl"
+    assert parsed.digests == run / "digests.jsonl"
+    assert parsed.segments == run / "segments.jsonl"
+    assert parsed.extract == run / "extract"
+    assert parsed.merged.read_bytes() == (graph / parsed.merged.name).read_bytes()
+    log = (run / "run.log").read_text(encoding="utf-8")
+    assert log.count(model + "\n") == 2
+    assert log.count("-I\n-m\nintent_aligner.") == 2
+    assert log.count(f"\n{parsed.merged.name}\n") == 2
+    assert not (run / "unwanted").exists()
+    manual = subprocess.run(
+        ["bash", str(run / "run.sh")],
+        cwd=graph.parent,
+        check=True,
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+    assert manual.stdout == log
+    if sys.platform != "win32":
+        _assert_private(graph.parent)
+
+
+def test_build_keeps_model_logs_in_the_run(tmp_path: Path, hook_python: Path) -> None:
+    """Import the client in a build child without invoking a backend."""
+    result = subprocess.run(
+        [str(hook_python), "-I", "-c", "from intent_aligner.llm import LLM_HOME; print(LLM_HOME)"],
+        cwd=tmp_path,
+        env={**os.environ, hook.CHILD_ENV: "1"},
+        check=True,
         capture_output=True,
         text=True,
-        check=False,
+        timeout=10,
     )
-
-    assert result.returncode == 0, result.stderr
-    assert "already running" in result.stdout
-    assert lock.is_dir()
-    assert not (run_dir / "digests.jsonl").exists()
+    assert Path(result.stdout.strip()) == tmp_path / "llm-home"
 
 
-@pytest.mark.parametrize("failed_cut", [False, True])
-def test_cut_cleans_up_process_specific_partials(
-    transcript: Path, state_env: dict[str, str], failed_cut: bool
+def test_run_identity_includes_backend_exact_model_and_merged_bytes(
+    graph: Path, transcript: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Guard process-specific temporary names and cleanup after either cut outcome."""
-    if failed_cut:
-        _append_record(transcript, 4, "x1", {"type": "brand-new-type"})
+    """Only an identical input may resume an existing run, even after sanitizing its name."""
+    initial = _run(graph, transcript)
+    snapshot = initial / f"claude-{SESSION}.jsonl"
+    original = snapshot.read_bytes()
+    suffix = hashlib.sha256(b"hive\0deployment/local-model\0" + original).hexdigest()[:12]
+    assert initial.name == f"hive-deployment_local-model-{suffix}"
+    assert replay.parse_run(initial).model == "deployment/local-model"
+    assert _run(graph, transcript) == initial
 
-    status = hook.handle(_payload(transcript), state_env)
+    monkeypatch.setenv("INTENT_ALIGNER_MODEL", "deployment:local-model")
+    collision = _run(graph, transcript)
+    assert collision.name[:-12] == initial.name[:-12] and collision != initial
+    monkeypatch.setenv("INTENT_ALIGNER_MODEL", "different")
+    different = _run(graph, transcript)
+    assert different != collision
+    monkeypatch.setenv("INTENT_ALIGNER_BACKEND", "codex")
+    other_backend = _run(graph, transcript)
+    assert other_backend != different
 
-    assert status is not None
-    assert status["ok"] is (not failed_cut)
-    if failed_cut:
-        assert "brand-new-type" in status["error"]
-    directory = _session_dir(state_env)
-    assert not list(directory.rglob("*.partial"))
-    assert str(os.getpid()) in hook._partial(directory / "units.jsonl").name
+    _append_record(transcript, 4, "u2", _human_message("Another turn"))
+    longer = _run(graph, transcript)
+    assert longer != other_backend
+    assert (longer / snapshot.name).read_bytes() != original
+    assert snapshot.read_bytes() == original
+    assert _run(graph, transcript) == longer
 
 
-def test_plugin_commands_exit_zero_without_uv(tmp_path: Path) -> None:
-    """Guard fail-open plugin commands when uv is absent from PATH."""
+@pytest.mark.parametrize("backend", ["claude", "codex", "other"])
+def test_invalid_build_options(
+    graph: Path, transcript: Path, backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hive default must never reach another backend."""
+    monkeypatch.setenv("INTENT_ALIGNER_BACKEND", backend)
+    _work(graph, transcript, "SessionEnd")
+    path = graph / "build.json"
+    saved = json.loads(path.read_bytes())
+    assert saved["state"] == "failed"
+    assert saved["exit_code"] is None and saved["directory"] is None
+    assert not (graph / "runs").exists()
+    assert backend in saved["error"]
+    if backend != "other":
+        assert "INTENT_ALIGNER_MODEL" in saved["error"]
+    assert saved["error"] in _message(json.dumps(_payload(transcript)))
+
+
+def test_failed_build_is_reported_once_and_success_clears_it(
+    graph: Path, transcript: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Record the failing command's exit code and stop before extraction."""
+    raw = json.dumps(_payload(transcript))
+    monkeypatch.setenv("BUILD_EXIT", "17")
+    _work(graph, transcript, "SessionEnd")
+    path = graph / "build.json"
+    saved = json.loads(path.read_bytes())
+    assert saved["state"] == "failed" and saved["exit_code"] == 17
+    log = Path(saved["directory"]) / "run.log"
+    assert "intent_aligner.extract" not in log.read_text(encoding="utf-8")
+    message = _message(raw)
+    assert str(path) in message and "17" in message and str(log) in message
+    _work(graph, transcript, "SessionEnd")
+    assert json.loads(path.read_bytes())["reported"] == saved["error"]
+    assert _front(raw) == ""
+    monkeypatch.setenv("BUILD_EXIT", "0")
+    assert _run(graph, transcript) == log.parent
+    assert _front(raw) == ""
+
+
+def test_killed_build_and_cut_share_one_message(graph: Path, transcript: Path) -> None:
+    """Report both outstanding failures in a single JSON object."""
+    raw = json.dumps(_payload(transcript))
+    with (
+        patch.object(subprocess, "run", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        _work(graph, transcript, "SessionEnd")
+    path = graph / "build.json"
+    saved = json.loads(path.read_bytes())
+    assert saved["state"] == "running" and saved["exit_code"] is None
+    assert saved["error"].startswith(
+        f"The worker of the build that started at {saved['updated']} was interrupted."
+    )
+    _append_record(transcript, 4, "x1", {"type": "another-type"})
+    _work(graph, transcript, "SessionEnd")
+    assert json.loads(path.read_bytes()) == saved
+    message = _message(raw)
+    assert saved["error"] in message and "another-type" in message
+    assert _front(raw) == ""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX descriptor inheritance")
+def test_build_keeps_lock_after_worker_is_killed(
+    tmp_path: Path,
+    directory: Path,
+    transcript: Path,
+    hook_python: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The surviving bash must exclude both the reporter and the next build."""
+    directory.mkdir(parents=True)
     bash = shutil.which("bash")
     assert bash is not None
-    config_path = Path(hook.__file__).resolve().parent.parent / "hooks" / "hooks.json"
-    config = json.loads(config_path.read_text(encoding="utf-8"))
-    commands: list[str] = [
-        entry["command"]
-        for groups in config["hooks"].values()
-        for group in groups
-        for entry in group["hooks"]
-        if entry["type"] == "command"
-    ]
-    assert commands
-
-    for command in commands:
-        result = subprocess.run(
-            [bash, "-c", command],
-            env={"PATH": "/nonexistent", "CLAUDE_PLUGIN_ROOT": str(tmp_path)},
-            input="{}",
-            timeout=30,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert result.returncode == 0, (command, result.stderr)
-
-
-@pytest.mark.parametrize("session_id", [None, 7])
-def test_non_string_session_id_is_rejected_without_writes(
-    transcript: Path, state_env: dict[str, str], session_id: int | None
-) -> None:
-    """Reject non-string session IDs before creating the state directory."""
-    payload = {**_payload(transcript), "session_id": session_id}
-
-    with pytest.raises(ValueError, match="not a safe directory name"):
-        hook.handle(payload, state_env)
-
-    assert not Path(state_env["INTENT_ALIGNER_STATE"]).exists()
-
-
-def test_cached_subagent_stop_persists_event(
-    transcript: Path, state_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Persist the SubagentStop event when reusing an unchanged Stop cut."""
-    stopped = hook.handle(_payload(transcript), state_env)
-    assert stopped is not None
-    assert stopped["ok"] is True
-    assert stopped["event"] == "Stop"
-
-    def unexpected_cut(_: Path) -> NoReturn:
-        pytest.fail("The cutter ran on an unchanged transcript")
-
-    monkeypatch.setattr(hook, "conversation_units", unexpected_cut)
-    status = hook.handle(_payload(transcript, "SubagentStop"), state_env)
-
-    assert status is not None
-    assert status["event"] == "SubagentStop"
-    saved = _session_dir(state_env) / "status.json"
-    assert json.loads(saved.read_text(encoding="utf-8")) == status
-
-
-def test_cached_stop_drops_previous_graph_build(
-    transcript: Path,
-    state_env: dict[str, str],
-    popen_calls: list[PopenCall],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Omit the previous build from both returned and persisted Stop status."""
-    env = {**state_env, "INTENT_ALIGNER_BACKEND": "hive"}
-    ended = hook.handle(_payload(transcript, "SessionEnd"), env)
-    assert ended is not None
-    assert ended["graph_build"] == "started pid 123"
-    saved = _session_dir(env) / "status.json"
-    assert json.loads(saved.read_text(encoding="utf-8")) == ended
-
-    def unexpected_cut(_: Path) -> NoReturn:
-        pytest.fail("The cutter ran on an unchanged transcript")
-
-    monkeypatch.setattr(hook, "conversation_units", unexpected_cut)
-    stopped = hook.handle(_payload(transcript), env)
-
-    assert stopped is not None
-    assert stopped["event"] == "Stop"
-    assert "graph_build" not in stopped
-    assert json.loads(saved.read_text(encoding="utf-8")) == stopped
-    assert len(popen_calls) == 1
-
-
-def test_second_session_end_replaces_run_script(
-    transcript: Path, state_env: dict[str, str], popen_calls: list[PopenCall]
-) -> None:
-    """Swap in a new run script after a transcript append and leave no partials."""
-    env = {**state_env, "INTENT_ALIGNER_BACKEND": "hive"}
-    payload = _payload(transcript, "SessionEnd")
-    first = hook.handle(payload, env)
-    assert first is not None
-    assert first["graph_build"] == "started pid 123"
-    run_dir = _session_dir(env) / "run"
-    script = run_dir / "run.sh"
-    first_inode = script.stat().st_ino
-
-    _append_record(transcript, 4, "u2", _human_message("Check the new name"))
-    second = hook.handle(payload, env)
-
-    assert second is not None
-    assert second["graph_build"] == "started pid 123"
-    assert len(popen_calls) == 2
-    assert script.stat().st_ino != first_inode
-    assert not list(run_dir.glob("*.partial"))
-
-
-def test_run_script_quotes_interpreter_with_spaces(
-    transcript: Path,
-    state_env: dict[str, str],
-    popen_calls: list[PopenCall],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Quote the interpreter in both commands and keep the script replayable."""
-    backend, model = "hive", "deployment/test-model"
-    env = {**state_env, "INTENT_ALIGNER_BACKEND": backend, "INTENT_ALIGNER_MODEL": model}
-    monkeypatch.setattr("intent_aligner.hook.sys.executable", str(tmp_path / "py dir" / "python"))
-
-    status = hook.handle(_payload(transcript, "SessionEnd"), env)
-
-    assert status is not None
-    assert status["graph_build"] == "started pid 123"
-    assert len(popen_calls) == 1
-    run_dir = _session_dir(env) / "run"
-    commands = (run_dir / "run.sh").read_text(encoding="utf-8")
-    assert '"$PY" -m intent_aligner.compress' in commands
-    assert '"$PY" -m intent_aligner.extract' in commands
-    parsed = replay.parse_run(run_dir)
-    assert (parsed.backend, parsed.model, parsed.merged) == (
-        backend,
-        model,
-        run_dir / f"claude-{SESSION}.jsonl",
-    )
-
-
-def test_state_root_makes_relative_path_absolute(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Resolve a relative state setting against the hook's working directory."""
-    monkeypatch.chdir(tmp_path)
-
-    assert hook.state_root({"INTENT_ALIGNER_STATE": "rel-state"}) == (Path.cwd() / "rel-state")
-
-
-def test_session_end_uses_absolute_state_paths(
-    transcript: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    popen_calls: list[PopenCall],
-) -> None:
-    """Keep the script launch and its cd command valid from another directory."""
-    monkeypatch.chdir(tmp_path)
-    env = {"INTENT_ALIGNER_STATE": "rel-state", "INTENT_ALIGNER_BACKEND": "hive"}
-    directory = Path.cwd() / _session_dir(env)
-    script = directory / "run" / "run.sh"
-
-    status = hook.handle(_payload(transcript, "SessionEnd"), env)
-
-    assert status is not None
-    assert status["graph_build"] == "started pid 123"
-    assert popen_calls == [(["bash", str(script)], {**env, hook.CHILD_ENV: "1"}, True)]
-    commands = script.read_text(encoding="utf-8").splitlines()
-    assert [shlex.split(line) for line in commands if line.startswith("cd ")] == [
-        ["cd", str(directory)]
-    ]
-
-
-def test_handle_serializes_refresh_for_one_session(
-    transcript: Path, state_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep a SubagentStop refresh from overlapping a Stop refresh for the same session."""
-    stop_entered = threading.Event()
-    subagent_started = threading.Event()
-    subagent_entered = threading.Event()
-    counter_lock = threading.Lock()
-    concurrent = 0
-    max_concurrent = 0
-    calls: list[tuple[str, str]] = []
-
-    def fake_refresh(
-        _session: str, _transcript: Path, _directory: Path, event: str
-    ) -> dict[str, object]:
-        nonlocal concurrent, max_concurrent
-        with counter_lock:
-            concurrent += 1
-            max_concurrent = max(max_concurrent, concurrent)
-            calls.append(("enter", event))
-        try:
-            if event == "Stop":
-                stop_entered.set()
-                assert subagent_started.wait(timeout=5)
-                # Give the second worker time to enter refresh if the lock is missing.
-                subagent_entered.wait(timeout=1)
-            else:
-                subagent_entered.set()
-            return {"ok": True, "event": event}
-        finally:
-            with counter_lock:
-                calls.append(("exit", event))
-                concurrent -= 1
-
-    def handle_subagent_stop() -> object:
-        subagent_started.set()
-        return hook.handle(_payload(transcript, "SubagentStop"), state_env)
-
-    monkeypatch.setattr(hook, "refresh", fake_refresh)
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        stop = executor.submit(hook.handle, _payload(transcript), state_env)
-        assert stop_entered.wait(timeout=5)
-        subagent = executor.submit(handle_subagent_stop)
-        assert stop.result(timeout=10) == {"ok": True, "event": "Stop"}
-        assert subagent.result(timeout=10) == {"ok": True, "event": "SubagentStop"}
-
-    assert max_concurrent == 1, calls
-    assert (_session_dir(state_env) / ".lock").is_file()
-
-
-def test_run_script_queues_request_when_session_is_locked(
-    tmp_path: Path, state_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Guard that a second SessionEnd queues a pass without starting a second build."""
-    bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("bash is required to run the generated script")
-
-    fake_python = tmp_path / "fake-python"
-    fake_python.write_text("#!/usr/bin/env bash\nexit 99\n", encoding="utf-8")
-    fake_python.chmod(0o755)
-    monkeypatch.setattr("intent_aligner.hook.sys.executable", str(fake_python))
-
-    directory = _session_dir(state_env)
-    run_dir = directory / "run"
-    lock = run_dir / "lock"
-    lock.mkdir(parents=True)
-    script = run_dir / "run.sh"
-    script.write_text(
-        hook._run_script(directory, SESSION, "hive", "deployment/test-model"),
-        encoding="utf-8",
-    )
-
-    result = subprocess.run(
-        [bash, str(script)], capture_output=True, text=True, timeout=30, check=False
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "already running" in result.stdout
-    assert lock.is_dir()
-    assert (run_dir / "again").is_file()
-
-
-@pytest.mark.parametrize("late_request", [False, True], ids=["during-pass", "during-unlock"])
-def test_run_script_repeats_compress_and_extract_for_queued_requests(
-    tmp_path: Path,
-    state_env: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    late_request: bool,
-) -> None:
-    """Run both commands again for a request during a pass or during unlock."""
-    bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("bash is required to run the generated script")
-
-    fake_python = tmp_path / "fake-python"
-    fake_python.write_text(
-        "#!/usr/bin/env bash\n"
+    stub = tmp_path / "bash"
+    stub.write_text(
+        f"#!{bash}\n"
         "set -eu\n"
-        'if [[ "$2" == intent_aligner.compress && ! -e run/calls ]]; then\n'
-        "  : > run/again\n"
-        "fi\n"
-        'printf "%s\\n" "$2" >> run/calls\n',
-        encoding="utf-8",
-    )
-    fake_python.chmod(0o755)
-    monkeypatch.setattr("intent_aligner.hook.sys.executable", str(fake_python))
-
-    if late_request:
-        rmdir = shutil.which("rmdir")
-        assert rmdir is not None
-        fake_rmdir = tmp_path / "rmdir"
-        # Queue at the second unlock, after the request from the first pass has been consumed.
-        fake_rmdir.write_text(
-            "#!/usr/bin/env bash\n"
-            "set -eu\n"
-            'if [[ "$1" == run/lock && ! -e run/again && ! -e run/late-request ]]; then\n'
-            "  : > run/late-request\n"
-            "  : > run/again\n"
-            "fi\n"
-            f'exec {shlex.quote(rmdir)} "$@"\n',
-            encoding="utf-8",
-        )
-        fake_rmdir.chmod(0o755)
-        monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
-
-    directory = _session_dir(state_env)
-    run_dir = directory / "run"
-    run_dir.mkdir(parents=True)
-    (directory / f"claude-{SESSION}.jsonl").write_bytes(b"{}\n")
-    script = run_dir / "run.sh"
-    script.write_text(
-        hook._run_script(directory, SESSION, "hive", "deployment/test-model"),
-        encoding="utf-8",
-    )
-
-    result = subprocess.run(
-        [bash, str(script)], capture_output=True, text=True, timeout=30, check=False
-    )
-
-    assert result.returncode == 0, result.stderr
-    calls = (run_dir / "calls").read_text(encoding="utf-8").splitlines()
-    expected_passes = 3 if late_request else 2
-    assert calls == ["intent_aligner.compress", "intent_aligner.extract"] * expected_passes
-    assert not (run_dir / "lock").exists()
-    assert not (run_dir / "again").exists()
-
-
-def test_run_script_reruns_current_script_with_new_model(
-    transcript: Path,
-    state_env: dict[str, str],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Finish the active pass with its original model and rerun with the new model."""
-    bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("bash is required to run the generated script")
-
-    fake_python = tmp_path / "fake-python"
-    fake_python.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -eu\n"
-        '{ printf "%s\\n" "$@"; printf "\\n"; } >> run/argv\n'
-        'if [[ "$2" == intent_aligner.compress && ! -e run/first-pass ]]; then\n'
-        "  : > run/first-pass\n"
-        '  printf "compress started\\n"\n'
-        "  read -r -t 10 release\n"
-        '  [[ "$release" == continue ]]\n'
+        'cd "$TMPDIR"\n'
+        'if [[ "$INTENT_ALIGNER_MODEL" == first ]]; then\n'
+        "  touch started\n"
+        "  while [[ ! -e release ]]; do sleep 0.02; done\n"
+        "  touch finished\n"
+        "else\n"
+        "  test -f finished || exit 23\n"
+        "  touch second\n"
         "fi\n",
         encoding="utf-8",
     )
-    fake_python.chmod(0o755)
-    monkeypatch.setattr("intent_aligner.hook.sys.executable", str(fake_python))
-
-    directory = _session_dir(state_env)
-    run_dir = directory / "run"
-    script = run_dir / "run.sh"
+    stub.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("INTENT_ALIGNER_BACKEND", "hive")
+    monkeypatch.setenv("INTENT_ALIGNER_MODEL", "first")
     payload = _payload(transcript, "SessionEnd")
+    with _worker_process(hook_python, directory, payload) as first:
+        _wait_for((tmp_path / "started").exists)
+        first.kill()
+        first.wait(timeout=5)
+        notice = _front(json.dumps(_payload(transcript)))
+        monkeypatch.setenv("INTENT_ALIGNER_MODEL", "second")
+        with _worker_process(hook_python, directory, payload) as second:
+            _wait_for(lambda: any((directory / "runs").glob("hive-second-*/claude-*.jsonl")))
+            with pytest.raises(subprocess.TimeoutExpired):
+                second.wait(timeout=0.3)
+            assert notice == ""
+            (tmp_path / "release").touch()
+            assert second.wait(timeout=10) == 0
+    assert (tmp_path / "second").exists()
+    assert json.loads((directory / "build.json").read_bytes())["state"] == "finished"
 
-    def end_session(model: str) -> None:
-        env = {
-            **state_env,
-            "INTENT_ALIGNER_BACKEND": "hive",
-            "INTENT_ALIGNER_MODEL": model,
-        }
-        with monkeypatch.context() as patch:
-            patch.setattr(
-                "intent_aligner.hook.subprocess.Popen",
-                lambda *args, **kwargs: SimpleNamespace(pid=123),
-            )
-            status = hook.handle(payload, env)
-        assert status is not None
-        assert status["graph_build"] == "started pid 123"
 
-    old_model, new_model = "deployment/old-model", "deployment/new-model"
-    end_session(old_model)
-    command = [bash, str(script)]
-    with subprocess.Popen(
-        command,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    ) as first:
+def test_two_session_ends_cut_during_build_and_build_in_order(
+    graph: Path, transcript: Path
+) -> None:
+    """The second worker can snapshot immediately but must wait to run bash."""
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[Path] = []
+    merged = f"claude-{SESSION}.jsonl"
+
+    def run_script(
+        args: list[str], *, cwd: Path, env: Mapping[str, str], **_: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        assert args == ["bash", "run.sh"] and env[hook.CHILD_ENV] == "1"
+        calls.append(cwd)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(timeout=10)
+        else:
+            assert release.is_set()
+        return subprocess.CompletedProcess(args, 0)
+
+    raw = json.dumps(_payload(transcript))
+    with patch.object(subprocess, "run", side_effect=run_script), ThreadPoolExecutor(2) as pool:
+        first = pool.submit(_work, graph, transcript, "SessionEnd")
         try:
-            assert first.stdout is not None
-            assert first.stdout.readline() == "compress started\n"
-            assert (run_dir / "lock").is_dir()
-
-            end_session(new_model)
-            second = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)
-            assert second.returncode == 0, second.stderr
-            assert "already running" in second.stdout
-            assert (run_dir / "again").is_file()
-
-            output, _ = first.communicate("continue\n", timeout=10)
-            assert first.returncode == 0, output
+            assert entered.wait(timeout=5)
+            assert _front(raw) == ""
+            running = json.loads((graph / "build.json").read_bytes())
+            assert running["state"] == "running" and not running["reported"]
+            original = (calls[0] / merged).read_bytes()
+            _append_record(transcript, 4, "u2", _human_message("Resumed"))
+            second = pool.submit(_work, graph, transcript, "SessionEnd")
+            _wait_for(lambda: len(list((graph / "runs").glob(f"*/{merged}"))) == 2, timeout=5)
+            assert (graph / merged).read_bytes() != original
+            assert not second.done() and len(calls) == 1
         finally:
-            if first.poll() is None:
-                first.kill()
-
-    calls = [
-        invocation.splitlines()
-        for invocation in (run_dir / "argv").read_text(encoding="utf-8").strip().split("\n\n")
-    ]
-    assert [(argv[1], argv[argv.index("--model") + 1]) for argv in calls] == [
-        ("intent_aligner.compress", old_model),
-        ("intent_aligner.extract", old_model),
-        ("intent_aligner.compress", new_model),
-        ("intent_aligner.extract", new_model),
-    ]
-
-
-def test_run_script_uses_one_snapshot_for_compress_and_extract(
-    tmp_path: Path, state_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep both inputs on the pass-start bytes when the merged file is replaced."""
-    bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("bash is required to run the generated script")
-
-    directory = _session_dir(state_env)
-    run_dir = directory / "run"
-    run_dir.mkdir(parents=True)
-    merged = directory / f"claude-{SESSION}.jsonl"
-    original = b'{"uuid":"original"}\n'
-    replacement = b'{"uuid":"replacement"}\n'
-    merged.write_bytes(original)
-    (run_dir / "replacement.jsonl").write_bytes(replacement)
-
-    fake_python = tmp_path / "fake-python"
-    fake_python.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -eu\n"
-        'printf "%s\\n" "$3" >> run/inputs\n'
-        'case "$2" in\n'
-        "  intent_aligner.compress)\n"
-        '    cp "$3" run/compress-input\n'
-        f"    mv run/replacement.jsonl {shlex.quote(merged.name)}\n"
-        "    ;;\n"
-        "  intent_aligner.extract)\n"
-        '    cp "$3" run/extract-input\n'
-        "    ;;\n"
-        "  *) exit 99 ;;\n"
-        "esac\n",
-        encoding="utf-8",
-    )
-    fake_python.chmod(0o755)
-    monkeypatch.setattr("intent_aligner.hook.sys.executable", str(fake_python))
-
-    script = run_dir / "run.sh"
-    script.write_text(
-        hook._run_script(directory, SESSION, "hive", "deployment/test-model"),
-        encoding="utf-8",
-    )
-    result = subprocess.run(
-        [bash, str(script)], capture_output=True, text=True, timeout=30, check=False
-    )
-
-    assert result.returncode == 0, result.stderr
-    snapshot = run_dir / merged.name
-    inputs = (run_dir / "inputs").read_text(encoding="utf-8").splitlines()
-    assert [directory / path for path in inputs] == [snapshot, snapshot]
-    assert (run_dir / "compress-input").read_bytes() == original
-    assert (run_dir / "extract-input").read_bytes() == original
-    assert snapshot.read_bytes() == original
-    assert merged.read_bytes() == replacement
-
-
-@pytest.mark.parametrize(
-    "transcript_fields", [{}, {"transcript_path": None}], ids=["missing", "null"]
-)
-def test_missing_transcript_path_records_error_and_exits_quietly(
-    state_env: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    transcript_fields: dict[str, None],
-) -> None:
-    """Guard persisted error reporting and a quiet exit for missing or null transcript paths."""
-    payload = {"session_id": SESSION, "hook_event_name": "Stop", **transcript_fields}
-    status = hook.handle(payload, state_env)
-
-    assert status is not None
-    assert status["ok"] is False
-    assert status["error"] == "payload has no transcript_path"
-    saved = _session_dir(state_env) / "status.json"
-    assert json.loads(saved.read_text(encoding="utf-8")) == status
-
-    monkeypatch.delenv(hook.CHILD_ENV, raising=False)
-    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_INTENT_ALIGNER_STATE", raising=False)
-    monkeypatch.setenv("INTENT_ALIGNER_STATE", state_env["INTENT_ALIGNER_STATE"])
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
-
-    assert hook.main() == 0
-    assert capsys.readouterr().out == ""
+            release.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
+    assert len(calls) == 2 and calls[0] != calls[1]
+    assert (calls[0] / merged).read_bytes() == original
+    assert (calls[1] / merged).read_bytes() == (graph / merged).read_bytes()
+    saved = json.loads((graph / "build.json").read_bytes())
+    assert saved["state"] == "finished" and saved["directory"] == str(calls[1])

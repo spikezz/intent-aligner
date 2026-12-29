@@ -154,24 +154,40 @@ PY=$PY scripts/llm-chat.sh --home /some/dir pi   # Write conversation records to
 
 Enter a line of text and press Return to send it. The reply and the path to the conversation record are printed. Lines beginning with `/` are commands: `/backend` switches endpoints (and selects the new endpoint's default model), `/model` changes the model, `/effort` changes the thinking effort, `/system` changes the system instructions, `/show` displays the current settings, `/help` lists all commands, and `/quit` exits.
 
-## Claude Code plugin: every session, automatically
+## Claude Code plugin
 
-The repository is also a Claude Code plugin. Once installed, a hook runs at the end of every turn (Stop, SubagentStop) and when the session ends (SessionEnd). It merges the session transcript and cuts it into units, as in steps 1 and 3 above, and keeps the result per session. This part is offline: no model call, no network, no telemetry. It needs [uv](https://docs.astral.sh/uv/); on first use uv builds the plugin's environment from `uv.lock`.
+Install [uv](https://docs.astral.sh/uv/) first. On first use, uv prepares the plugin environment from `uv.lock`.
 
 ```bash
 claude plugin marketplace add spikezz/intent-aligner
 claude plugin install intent-aligner@intent-aligner
 ```
 
-Results go to `~/.claude/state/intent-aligner/<session id>/` (plugin option `INTENT_ALIGNER_STATE` changes this):
+You can also try `claude --plugin-dir /path/to/intent-aligner` without installing the plugin. In Claude Code, run `/plugin configure intent-aligner@intent-aligner` to change the options.
 
-- `claude-<session id>.jsonl`: the merged transcript, the input of steps 4 and 5;
-- `units.jsonl`: the processing units;
-- `status.json`: the last run, with unit counts, or an `error` and the Claude Code version that wrote the transcript. A new CLI version can write a record type the cutter does not know yet; that is the error to report, with the type and the version.
+At the end of each turn (`Stop`) and session (`SessionEnd`), the hook starts a detached worker. Neither event waits for the cut or graph build. At `SessionEnd`, the shell starts uv in a new session with `setsid` when available. The `nohup` fallback protects against hangups but leaves uv in the hook's process group until the worker detaches. The hook, worker and graph commands use isolated Python (`-I`) so the open repository and `PYTHONPATH` cannot supply imported modules.
 
-To also build the intent graph, set the plugin option `INTENT_ALIGNER_BACKEND` (`hive`, `claude` or `codex`) and `INTENT_ALIGNER_MODEL` (`claude plugin configure intent-aligner`). When a session ends, the hook then writes `run/run.sh` with the compress and extract commands of steps 4 and 5 and starts it in the background. Open the result with `$PY -m intent_aligner.replay ~/.claude/state/intent-aligner/<session id>/run`; rerun `run/run.sh` to resume an interrupted build. With `hive` the calls stay on your gateway; with `claude` or `codex` they go to that vendor, as any call of those backends does.
+The worker merges the main transcript and cuts it into processing units offline, without model calls or telemetry. It reuses the last successful cut if the transcript is unchanged. If the last line is incomplete, the worker waits up to two seconds for a newline or a complete JSON value, then tries to recover the available records. For subagent sidecars and related forks, use `intent_aligner.corpus`.
 
-The hook never blocks the agent: it prints nothing, always exits 0, records failures in `status.json`, and Claude Code stops it after 60 seconds. Unchanged transcripts are skipped, so a turn that wrote nothing costs one file check. It reads only the main transcript; subagent sidecars and fork relatives are left to `intent_aligner.corpus`. To try it without installing, start Claude Code with `claude --plugin-dir /path/to/intent-aligner`.
+### Session files and failures
+
+Results stay in `~/.claude/state/intent-aligner/<session-id>/` until you delete them. Set `INTENT_ALIGNER_STATE` to change the parent directory. On POSIX systems only your user can read the files (files `0600`, directories `0700`).
+
+- `claude-<session-id>.jsonl` holds the merged transcript and `units.jsonl` holds the processing units.
+- `status.json` records the latest cut, including counts by unit type, damaged lines and salvaged records. `worker.log` holds the output of the worker. The hook tests that it can write a file before it starts the worker, so a full disk is reported at Stop.
+- `build.json` records the latest automatic graph build, its directory, state and exit code. The run's `run.log` contains the command output.
+
+Claude Code shows a cut or build failure **once at the next Stop** in that session, with the status file path and the Claude Code version when known. A busy worker defers the notice. A changed error is shown again, and success clears the previous error. If Stop finds an invalid status file, it renames it to `status.json.invalid` or `build.json.invalid` and shows its path once. Workers ignore invalid status files. Reporting problems do not prevent capture.
+
+If the hook cannot start at Stop, Claude Code warns you immediately. Check that uv is installed and run `uv sync --frozen --no-dev` in the plugin directory to see the cause.
+
+### Optional graph builds
+
+Leave `INTENT_ALIGNER_BACKEND` empty for offline capture only. To build a graph at `SessionEnd`, choose `hive`, `claude` or `codex`. Hive sends requests to your gateway and defaults to `deployment/local-model`. Claude and Codex send requests to their providers and require `INTENT_ALIGNER_MODEL`.
+
+Each build uses a snapshot under `runs/<backend>-<sanitized-model>-<hash>/` inside the session directory. The hash is the first 12 hexadecimal digits of SHA-256 over the backend, a NUL byte, the exact model name, a NUL byte and the merged transcript bytes. Identical inputs resume the same run. Changing any input starts a separate run. Builds for one session run one at a time, while new turns can still be cut. On POSIX, the build shell keeps the lock if its worker is killed. Other builds wait and Stop defers any interruption notice until the lock is released.
+
+The run contains `run.sh`, the snapshot, digests, segments, the graph in `extract/` and model call records in `llm-home/`. Set `RUN` to the directory listed in `build.json`. Open the replay with `"$PY" -P -m intent_aligner.replay "$RUN"`. **Only when no build is running for this session**, run `bash "$RUN/run.sh"` to resume compression and extraction by hand. Manual runs bypass the automatic build lock and do not update `build.json`.
 
 ## Tests
 
