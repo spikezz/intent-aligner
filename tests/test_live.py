@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
+import zlib
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -11,9 +14,55 @@ import pytest
 
 from intent_aligner.live import Snapshots
 from intent_aligner.llm import CallLog, CallRecord, CallStarted, producer_identity
-from intent_aligner.replay import journal_calls, parse_run
+from intent_aligner.packing import pack
+from intent_aligner.replay import Page, journal_calls, parse_run, render
 from intent_aligner.saved_run import Assignment, UnitRef
 from intent_aligner.segment import MessageSegments, Segment
+
+
+def unpack_page(data: bytes | str) -> Page:
+    """Reconstruct a snapshot independently from the live response or the offline scripts."""
+    chunks = (
+        json.loads(data)
+        if isinstance(data, bytes)
+        else re.findall(r'<script>packed\("(\w+)","([^"]+)"\)</script>', data)
+    )
+    index, *rest = [
+        (kind, json.loads(zlib.decompress(base64.b64decode(encoded, validate=True), wbits=-15)))
+        for kind, encoded in chunks
+    ]
+    assert index[0] == "index"
+    page = index[1]
+    columns = page.pop("calls")
+    dictionary: list[str] = []
+    calls: list[dict[str, object]] = []
+    for kind, values in rest:
+        if kind == "lines":
+            assert not calls and len(values) <= page["line_chunk_size"]
+            dictionary.extend(values)
+            continue
+        assert kind == "details" and len(values) <= page["block_size"]
+        assert len(calls) % page["block_size"] == 0
+        sequence: list[str] = []
+        for row in values:
+            start = len(sequence)
+            ops = iter(row.pop("prompt"))
+            for a, n in zip(ops, ops, strict=True):
+                if a < 0:
+                    assert n >= 2 and -a - 1 + n <= len(sequence)
+                    sequence.extend(sequence[-a - 1 : -a - 1 + n])
+                else:
+                    assert 0 < n <= len(dictionary) - a
+                    sequence.extend(dictionary[a : a + n])
+            call = {name: column[len(calls)] for name, column in columns.items()}
+            calls.append(dict(call, **row, prompt="".join(sequence[start:])))
+    assert all(len(column) == len(calls) for column in columns.values())
+    return Page.model_validate(dict(page, calls=calls))
+
+
+def rendered(page: Page) -> str:
+    """Browser tests inject assertions into the complete offline file."""
+    return "".join(render(pack(page), None))
 
 
 def make_run(directory: Path) -> Path:
@@ -74,9 +123,10 @@ def test_refresh_tracks_an_unfinished_call_and_detects_writer_exit(tmp_path: Pat
     first = start_event("first", directory)
     journal.write(first)
     state.refresh()
-    calls = json.loads(state.data)["calls"]
-    assert len(calls) == 1 and calls[0]["verdict"] == "running"
-    assert json.loads(state.data)["jobs"][0]["id"] == "message:demo-msg:0"
+    page = unpack_page(state.data)
+    assert len(page.calls) == 1 and page.calls[0].verdict == "running"
+    assert page.jobs[0].id == "message:demo-msg:0"
+    assert unpack_page(output.read_text()) == page == unpack_page(state.html.decode())
     assert b'<html lang="zh" data-replay-live>' in state.html
     assert '<html lang="zh" data-replay-live>' not in output.read_text()
     state.refresh()
@@ -86,7 +136,7 @@ def test_refresh_tracks_an_unfinished_call_and_detects_writer_exit(tmp_path: Pat
         patch("intent_aligner.replay.producer_identity", return_value=None),
     ):
         state.refresh()
-        assert json.loads(state.data)["calls"][0]["verdict"] == "interrupted"
+        assert unpack_page(state.data).calls[0].verdict == "interrupted"
     assert state.revision == 2
     journal.write(
         CallRecord(
@@ -100,8 +150,8 @@ def test_refresh_tracks_an_unfinished_call_and_detects_writer_exit(tmp_path: Pat
         )
     )
     state.refresh()
-    calls = json.loads(state.data)["calls"]
-    assert len(calls) == 1 and calls[0]["verdict"] == "failed"
+    calls = unpack_page(state.data).calls
+    assert len(calls) == 1 and calls[0].verdict == "failed"
 
 
 def test_interleaved_workers_and_incomplete_trailing_write(tmp_path: Path) -> None:
@@ -131,7 +181,7 @@ def test_interleaved_workers_and_incomplete_trailing_write(tmp_path: Path) -> No
 def test_offline_browser_moves_between_retry_and_expanded_evidence(tmp_path: Path) -> None:
     from intent_aligner.extract import header_block
     from intent_aligner.intent import Intent
-    from intent_aligner.replay import build_page, parse_run, render
+    from intent_aligner.replay import build_page, parse_run
     from intent_aligner.window import CallDigest, ThinkingDigest
 
     directory = make_run(tmp_path / "browser")
@@ -236,13 +286,16 @@ def test_offline_browser_moves_between_retry_and_expanded_evidence(tmp_path: Pat
                 transcript=str(transcript),
             )
         )
-    page = render(build_page(parse_run(directory)), None)
+    page = rendered(build_page(parse_run(directory)))
     verify = """<script>
+    (async () => {
     try {
       const cells=[...document.querySelectorAll('#dag rect[data-call]')];
       if(cells.length!==4 || document.querySelectorAll('#dag line.retries').length!==1) throw Error('retry');
       const segment=document.querySelector('#dag rect.node[data-id^="message:"]');
       if(!segment || Number(segment.getAttribute('width'))<30) throw Error('segment');
+      cells[1].dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));
+      if(!cells[1].querySelector('title').textContent.includes('要 E001')) throw Error('expansion tooltip');
       for(const [i,cell] of cells.entries()) {
         cell.dispatchEvent(new MouseEvent('click',{bubbles:true}));
         if(!document.getElementById('request').textContent.includes('System '+i)
@@ -261,8 +314,21 @@ def test_offline_browser_moves_between_retry_and_expanded_evidence(tmp_path: Pat
         if(cy.edges('.answer').length!==(i===1?1:0)) throw Error('evidence request overlay');
         if(cy.nodes('.answer').length!==(i===3?1:0)) throw Error('future answer');
       }
-      const thoughts=document.querySelectorAll('#timeline .thought');
+      const timeline=document.getElementById("timeline");
+      if(timeline.childElementCount) throw Error("timeline loaded early");
+      function open(details) {
+        return new Promise(resolve => {
+          details.addEventListener("toggle",resolve,{once:true});
+          details.open=true;
+        });
+      }
+      await open(timeline.parentElement);
+      const thoughts=timeline.querySelectorAll('.thought');
       if(thoughts.length!==2 || !thoughts[0].open || thoughts[1].open) throw Error('thinking timeline');
+      if(thoughts[0].querySelector("pre")?.textContent!=="🧪<check>" || thoughts[1].querySelector("pre"))
+        throw Error("thought bodies");
+      await open(thoughts[1]);
+      if(thoughts[1].querySelector("pre")?.textContent!=="x".repeat(601)) throw Error("long thought");
       const result=document.querySelector('#dag rect.node[data-id="tool:demo-tool"][data-ask="result"]');
       if(!result) throw Error('pending L1 result');
       result.dispatchEvent(new MouseEvent('click',{bubbles:true}));
@@ -277,8 +343,9 @@ def test_offline_browser_moves_between_retry_and_expanded_evidence(tmp_path: Pat
         || document.getElementById("bench")._cyreg.cy.elements().length) throw Error("unfinished overview");
       document.body.dataset.testResult='ok';
     } catch(e) {document.body.dataset.testResult=String(e);}
+    })();
     </script>"""
-    check_browser(tmp_path, page, verify)
+    check_browser(tmp_path, page, verify, virtual_time_ms=2000)
 
 
 @pytest.mark.parametrize("finished", [False, True])
@@ -302,7 +369,7 @@ def test_browser_live_follows_the_latest_call_until_finished(
         CallLog(path=run.extract / "calls.jsonl").write(start_event("pending", directory))
     state = Snapshots(directory, directory / "replay.html")
     state.refresh()
-    assert json.loads(state.data)["finished"] is finished
+    assert unpack_page(state.data).finished is finished
     check_browser(
         tmp_path,
         state.html.decode(),
@@ -317,7 +384,7 @@ def test_browser_live_follows_the_latest_call_until_finished(
     )
 
 
-def check_browser(tmp_path: Path, page: str, verify: str, *, virtual_time_ms: int = 0) -> None:
+def check_browser(tmp_path: Path, page: str, verify: str, *, virtual_time_ms: int = 10_000) -> None:
     """Run the assertions inside the same offline page a reader opens."""
     import shutil
     import subprocess
@@ -326,7 +393,16 @@ def check_browser(tmp_path: Path, page: str, verify: str, *, virtual_time_ms: in
     if not browser:
         pytest.skip("a Chromium browser is required for the interactive SVG check")
     path = tmp_path / "check.html"
-    path.write_text(page.replace("</body>", verify + "</body>"))
+    if '<div id="replay-app"' in page:
+        code = verify.strip().removeprefix("<script>").removesuffix("</script>")
+        listener = (
+            '<script>document.addEventListener("replay-ready", () => {\n'
+            + code
+            + "\n}, {once:true});</script>"
+        )
+        path.write_text(page.replace("<body>", "<body>" + listener, 1))
+    else:
+        path.write_text(page.replace("</body>", verify + "</body>"))
     result = subprocess.run(
         [
             browser,
@@ -335,7 +411,7 @@ def check_browser(tmp_path: Path, page: str, verify: str, *, virtual_time_ms: in
             "--disable-background-networking",
             "--no-first-run",
             f"--user-data-dir={tmp_path / 'chrome'}",
-            *([f"--virtual-time-budget={virtual_time_ms}"] if virtual_time_ms else []),
+            f"--virtual-time-budget={virtual_time_ms}",
             "--dump-dom",
             path.as_uri(),
         ],
@@ -343,9 +419,7 @@ def check_browser(tmp_path: Path, page: str, verify: str, *, virtual_time_ms: in
         timeout=45,
     )
     assert result.returncode == 0, result.stderr.decode()[-500:]
-    from re import search
-
-    outcome = search(rb'data-test-result="([^"]*)"', result.stdout)
+    outcome = re.search(rb'data-test-result="([^"]*)"', result.stdout)
     assert outcome and outcome[1] == b"ok", outcome[1] if outcome else result.stderr[-500:]
 
 
@@ -355,7 +429,7 @@ def test_live_snapshot_with_a_partial_checkpoint_at_startup(tmp_path: Path) -> N
     segments.write_bytes(b'{"uuid":"demo-msg","segments":[')
     state = Snapshots(directory, directory / "replay.html")
     state.refresh()
-    assert json.loads(state.data)["calls"] == []
+    assert unpack_page(state.data).calls == []
     with segments.open("ab") as f:
         f.write(b'{"start":0,"end":10,"text":"Run tests.","intents":[],"attempts":1}]}\n')
     state.refresh()
@@ -389,15 +463,15 @@ def test_live_result_with_missing_transcript_has_no_accepted_answer(tmp_path: Pa
     )
     state = Snapshots(directory, directory / "replay.html")
     state.refresh()
-    (call,) = json.loads(state.data)["calls"]
-    assert call["verdict"] == "unavailable" and call["reply"] is None
+    (call,) = unpack_page(state.data).calls
+    assert call.verdict == "unavailable" and call.reply is None
     transcript = directory / "missing.jsonl"
     transcript.write_text(
         json.dumps(dict(type="request", model=first.model, prompt=SEG_PROMPT, system_prompt=SYSTEM))
         + "\n"
     )
     state.refresh()
-    assert json.loads(state.data)["calls"][0]["verdict"] == "unavailable"
+    assert unpack_page(state.data).calls[0].verdict == "unavailable"
     with transcript.open("a") as stream:
         print(
             json.dumps(
@@ -414,7 +488,7 @@ def test_live_result_with_missing_transcript_has_no_accepted_answer(tmp_path: Pa
             file=stream,
         )
     state.refresh()
-    assert json.loads(state.data)["calls"][0]["verdict"] == "accepted"
+    assert unpack_page(state.data).calls[0].verdict == "accepted"
 
 
 def test_segmentation_compression_belongs_to_its_speech_offset(tmp_path: Path) -> None:
@@ -427,9 +501,9 @@ def test_segmentation_compression_belongs_to_its_speech_offset(tmp_path: Path) -
     log.write(start_event("s", directory, subject=first.subject))
     state = Snapshots(directory, directory / "replay.html")
     state.refresh()
-    page = json.loads(state.data)
-    assert [(c["stage"], c["subject"]) for c in page["calls"]] == [("SEG", first.subject)] * 2
-    assert len([j for j in page["jobs"] if j["id"] == first.subject]) == 1
+    page = unpack_page(state.data)
+    assert [(c.stage, c.subject) for c in page.calls] == [("SEG", first.subject)] * 2
+    assert len([j for j in page.jobs if j.id == first.subject]) == 1
 
 
 def test_complete_journal_event_without_newline_survives_resume(tmp_path: Path) -> None:

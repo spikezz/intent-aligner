@@ -20,6 +20,7 @@
 /scripts/*
 !/scripts/llm-chat.sh
 !/scripts/privacy_check.py
+!/scripts/replay_scale.py
 
 # Local inputs, transcripts, results and experiment notebooks stay on disk.
 /corpus/

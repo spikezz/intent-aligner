@@ -20,8 +20,9 @@ import shlex
 import signal
 import tempfile
 import time
+from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from itertools import pairwise
@@ -46,6 +47,7 @@ from intent_aligner.llm import (
     producer_identity,
     qwen_tokens,
 )
+from intent_aligner.packing import Chunk, pack
 from intent_aligner.parts import PART_FILE, Part, initial_standing, next_part_dir, unit_start
 from intent_aligner.saved_run import (
     CUT_FILE,
@@ -82,15 +84,13 @@ from intent_aligner.units import (
 from intent_aligner.window import Digests, load_digests, round_entry
 
 TEMPLATE = Path(__file__).with_name("replay.html")
-# Inlined in this order so the page works offline; cytoscape-dagre needs both libraries before it.
+# Inlined so the page works offline.
 GRAPH_LIBRARIES = [
-    *(
-        Path(__file__).with_name("vendor") / name
-        for name in ("cytoscape.min.js", "dagre.min.js", "cytoscape-dagre.js")
-    ),
+    *(Path(__file__).with_name("vendor") / name for name in ("cytoscape.min.js", "dagre.min.js")),
     Path(__file__).with_name("graph_layout.js"),
     Path(__file__).with_name("undo.js"),
 ]
+REPLAY_LIBRARIES = [*GRAPH_LIBRARIES, Path(__file__).with_name("packed_page.js")]
 
 # The first stage of segmentation; its prompt is segmentation's and so is its subject.
 SEGMENTING = frozenset({"segment", "rule_segment", "expand_SEG"})
@@ -577,8 +577,8 @@ class Attempt(BaseModel):
     `aggregate` names the tool aggregate being judged by an outcome call.
     A question groups the answer, its checks and all retries. Only a changed answer
     replaces the accepted reply. Attempts restart at one within each round.
-    `feedback_at` marks retry feedback and `fixed` gives the [start, end)
-    ranges of the prompt that are string literals of the source (see literal_texts).
+    The page slices the endpoint's exact prompt with JavaScript string offsets, so
+    header bounds and the trailing feedback length both count UTF-16 code units.
     `window_seen` are the opening uuids of the earlier rounds the prompt's window really
     holds, oldest first, or None for a prompt without a window; `window_limit` is how
     many it could have held, the run's window size or the rounds that exist if fewer.
@@ -609,11 +609,9 @@ class Attempt(BaseModel):
     transcript: str
     request: dict[str, Any]
     prompt: str
-    wire_prompt: str | None = None
     header_range: tuple[int, int] | None = None
     request_overrides: dict[str, Any] = Field(default_factory=dict)
-    fixed: list[tuple[int, int]]
-    feedback_at: int | None
+    feedback_length: int
     window_seen: list[str] | None
     window_limit: int
     reply: str | None
@@ -626,6 +624,9 @@ class Attempt(BaseModel):
     thinking_capped: bool
     answer_conforms: bool | None
     superseded: bool
+    graph_size: int | None
+    expansion_round: int | None
+    problem_count: int
 
 
 def _lifecycle_reason(state: str) -> str:
@@ -660,7 +661,7 @@ def _round_verdicts(question: Sequence[Call], rerun: bool) -> list[tuple[str, st
 
 
 def _verdicts(
-    question: Sequence[Call], rerun: bool, conversation: Conversation
+    question: Sequence[Call], rerun: bool, conversation: Conversation, first_id: str | None
 ) -> list[tuple[str, str]]:
     """Older journals have no turn numbers and record rejections through the next prompt."""
     if question[0].turn is not None:
@@ -676,7 +677,7 @@ def _verdicts(
         else:
             verdicts.append(("rejected", later.exchange.prompt[len(base) :].strip()))
     last = question[-1]
-    gave_up = _gave_up(last, conversation, base)
+    gave_up = _gave_up(last, conversation, base, first_id)
     if last.lifecycle:
         verdicts.append((last.lifecycle, _lifecycle_reason(last.lifecycle)))
     elif last.error is not None and not _capped(last):
@@ -698,9 +699,8 @@ def _expansion_gave_up(
     expand.expand files it among the capped reviews of the unit, or of the segment the
     call was placing, not as the review reason, because the task goes on without it.
     """
-    rounds = list(_EXPANSION_ROUND.finditer(call.exchange.prompt if base is None else base))
-    found = rounds[-1] if rounds else None
-    if found is None:
+    number = _expansion_round(call.exchange.prompt if base is None else base)
+    if number is None:
         return None
     if call.stage == "SEG":
         uuid, offset = call.subject.removeprefix("message:").rsplit(":", 1)
@@ -712,27 +712,18 @@ def _expansion_gave_up(
             return None
         reviews = conversation.assignments[position].capped_reviews
     letter = call.ask.removeprefix("expand_")
-    gave_up = f"call {letter} expansion round {found[1]} gave no valid answer"
+    gave_up = f"call {letter} expansion round {number} gave no valid answer"
     return next((r for r in reviews if r.startswith(gave_up)), None)
 
 
-def _question_key(call: Call) -> tuple[str, str, str]:
+def _question_key(call: Call, header: _Header) -> tuple[str, str, str]:
     """The same task survives a window cut. Batches, chunks and aggregates are distinct."""
     ask, prompt = call.ask, call.exchange.prompt
     # Older journals record each expansion round as a separate question.
     if ask in ("round", "result") or (call.turn is None and ask.startswith("expand_")):
         return ask, call.subject, prompt
     role = "SEG" if ask == "segment" else LETTERS.get(ask, ask.removeprefix("expand_"))
-    part = ""
-    if role in ("B", "L", "S", "D") and (match := _header_match(prompt)):
-        header = json.loads(match[1])
-        if role == "S":
-            part = ",".join(header.get("standing", {}).get("nodes", {}))
-        elif role == "D":
-            part = header.get("aggregate", "")
-        elif role == "L" or "current_topic" not in header:
-            part = ",".join(header.get("candidates", []))
-    return role, call.subject, part
+    return role, call.subject, header.part
 
 
 def _abandoned(questions: Sequence[list[Call]], keys: Sequence[tuple[str, str, str]]) -> set[int]:
@@ -781,10 +772,12 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
             question = [call]
             questions.append(question)
             open_question[job] = question
-    keys = [_question_key(q[0]) for q in questions]
+    headers = [_header(q[0]) for q in questions]
+    keys = [_question_key(q[0], h) for q, h in zip(questions, headers, strict=True)]
     abandoned = _abandoned(questions, keys)
     verdicts = [
-        _verdicts(question, n in abandoned, conversation) for n, question in enumerate(questions)
+        _verdicts(question, n in abandoned, conversation, headers[n].first_id)
+        for n, question in enumerate(questions)
     ]
     # The pipeline can keep an earlier capped answer even if the final attempt was invalid.
     reviews = [review for a in conversation.assignments for review in a.capped_reviews]
@@ -823,7 +816,7 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
         if any(v == "accepted" for v, _ in outcomes)
     }
     defaults = {c.ask: c.exchange for c in calls}
-    literals = literal_texts()
+    windows = _WindowIndex.from_items(conversation.items)
     # Segmentation precedes assignment at the same offset. A live call can be
     # one step beyond the last record, including when its segment is still pending.
     positions = {f"unit:{n}": n for n in range(len(conversation.assigned))}
@@ -845,13 +838,8 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
                 overrides["system"] = exchange.system
             if defaults_for_call.schema != exchange.schema:
                 overrides["schema"] = exchange.schema
-            role = call.ask.removeprefix("review_")
-            graph_call = role in LETTERS or role == "segment" or role.startswith("expand_")
             turn = call.turn
-            if turn is not None:
-                base = exchange.prompt[: len(exchange.prompt) - turn.tail_length]
-            match = _header_match(base) if graph_call else None
-            display = readable(base) + exchange.prompt[len(base) :] if match else exchange.prompt
+            header = _header(call) if turn and k else headers[number - 1]
             feedback = (
                 turn.feedback_length if turn else (len(exchange.prompt) - len(base) if k else 0)
             )
@@ -863,8 +851,7 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
                     problems = [problem.line() for problem in review.problems]
                 except ValueError:
                     pass
-            header_range = match.span(1) if match else None
-            window_seen, window_limit = _window_seen(call, conversation)
+            window_seen, window_limit = _window_seen(call, conversation, windows)
             tokens, budget = _tokens(exchange), _thinking_budget(exchange.request)
             judged.append(
                 Attempt(
@@ -874,9 +861,12 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
                     committed_before=0
                     if call.stage == "L1"
                     else positions.get(call.subject, len(conversation.assigned)),
-                    aggregate=json.loads(match[1]).get("aggregate")
-                    if match and LETTERS.get(role) == "D"
+                    aggregate=header.aggregate,
+                    graph_size=header.graph_size,
+                    expansion_round=_expansion_round(exchange.prompt, feedback)
+                    if call.ask.startswith("expand_")
                     else None,
+                    problem_count=len(problems),
                     question=number,
                     review_round=review_round,
                     problems=problems,
@@ -887,12 +877,10 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
                     ended=exchange.ended,
                     transcript=str(exchange.path),
                     request=exchange.request,
-                    prompt=display,
-                    header_range=header_range,
-                    wire_prompt=exchange.prompt if match else None,
+                    prompt=exchange.prompt,
+                    header_range=header.span,
                     request_overrides=overrides,
-                    fixed=literal_ranges(display, literals),
-                    feedback_at=len(display) - feedback if feedback else None,
+                    feedback_length=_utf16_length(exchange.prompt[-feedback:]) if feedback else 0,
                     window_seen=window_seen,
                     window_limit=window_limit,
                     reply=exchange.reply,
@@ -985,43 +973,116 @@ def _header_match(prompt: str) -> re.Match[str] | None:
     return HEADER.match(prompt, start + 2) if start >= 0 else None
 
 
-def readable(prompt: str) -> str:
-    """The prompt with its header indented for people; the model got the compact layout."""
+def _utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _graph_size(value: object) -> int:
+    if isinstance(value, list):
+        return sum(map(_graph_size, value))
+    if not isinstance(value, dict):
+        return 0
+    if isinstance(value.get("nodes"), dict) and isinstance(value.get("edges"), list):
+        return len(value["nodes"]) + len(value["edges"])
+    return sum(map(_graph_size, value.values()))
+
+
+@attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
+class _Header:
+    """Keep only the fields needed across the two passes, since graphs grow with the run."""
+
+    span: tuple[int, int] | None = None
+    graph_size: int | None = None
+    aggregate: str | None = None
+    part: str = ""
+    first_id: str | None = None
+
+
+def _header(call: Call) -> _Header:
+    role = call.ask.removeprefix("review_")
+    if role not in LETTERS and role != "segment" and not role.startswith("expand_"):
+        return _Header()
+    prompt = call.exchange.prompt
+    if call.turn and call.turn.tail_length:
+        prompt = prompt[: -call.turn.tail_length]
     match = _header_match(prompt)
-    if match is None:
-        return prompt
-    body = json.dumps(json.loads(match[1]), ensure_ascii=False, indent=2)
-    return prompt[: match.start(1)] + body + prompt[match.end(1) :]
+    if not match:
+        return _Header()
+    body = match[1]
+    header = json.loads(body)
+    start = _utf16_length(prompt[: match.start(1)])
+    size = None
+    if {"graph", "graphs", "standing"}.intersection(header):
+        size = sum(
+            _graph_size(header.get(k)) for k in ("graph", "graphs", "other_graphs", "standing")
+        )
+        size += len(header.get("system_messages") or {})
+    letter = LETTERS.get(call.ask, call.ask.removeprefix("expand_"))
+    standing = header.get("standing", {}).get("nodes", {})
+    candidates = header.get("candidates", [])
+    part = ""
+    if letter == "S":
+        part = ",".join(standing)
+    elif letter == "D":
+        part = header.get("aggregate", "")
+    elif letter == "L" or (letter == "B" and "current_topic" not in header):
+        part = ",".join(candidates)
+    return _Header(
+        span=(start, start + _utf16_length(body)),
+        graph_size=size,
+        aggregate=header.get("aggregate") if LETTERS.get(role) == "D" else None,
+        part=part,
+        first_id=next(iter(standing or candidates), None),
+    )
 
 
-def _window_seen(call: Call, conversation: Conversation) -> tuple[list[str] | None, int]:
+@attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
+class _WindowIndex:
+    speeches: list[int]
+    messages: dict[str, int]
+
+    @classmethod
+    def from_items(cls, items: Sequence[Item]) -> _WindowIndex:
+        """A message can cover several items, but its window starts at the first one."""
+        speeches = []
+        messages: dict[str, int] = {}
+        for i, item in enumerate(items):
+            if isinstance(item, Speech):
+                speeches.append(i)
+            if isinstance(item, Segmentable):
+                messages.setdefault(item.source.uuid, i)
+        return cls(speeches=speeches, messages=messages)
+
+
+def _window_seen(
+    call: Call, conversation: Conversation, windows: _WindowIndex
+) -> tuple[list[str] | None, int]:
     """Which earlier rounds the call's window holds, and how many it could have held.
 
     The window drops whole rounds when it does not fit, so the earlier speeches still
     quoted in it, counted back from the current round, are the rounds it kept.
     """
-    opened = call.exchange.prompt.split("<此前的对话>\n", 1)
+    prompt = call.exchange.prompt
+    tag = "<此前的对话>\n"
+    start = prompt.find(tag)
     kind, _, rest = call.subject.partition(":")
-    if len(opened) < 2 or kind not in ("unit", "message"):
+    if start < 0 or kind not in ("unit", "message"):
         return None, 0
     items = conversation.items
-    speeches = [i for i, item in enumerate(items) if isinstance(item, Speech)]
     if kind == "unit":
         if int(rest) >= len(conversation.steps):
             return None, 0
         index = conversation.steps[int(rest)].index
     else:
         uuid = rest.rsplit(":", 1)[0]
-        index = next(
-            i
-            for i, item in enumerate(items)
-            if isinstance(item, Segmentable) and item.source.uuid == uuid
-        )
+        index = windows.messages[uuid]
     if isinstance(items[index], SystemRules):
         return None, 0
-    opening = max((i for i in speeches if i <= index), default=-1)
-    earlier = [i for i in speeches if i < opening][-conversation.window_rounds :]
-    block = opened[1].split("\n</此前的对话>", 1)[0]
+    opening = max(0, bisect_right(windows.speeches, index) - 1)
+    earlier = windows.speeches[max(0, opening - conversation.window_rounds) : opening]
+    start += len(tag)
+    end = prompt.find("\n</此前的对话>", start)
+    block = prompt[start : end if end >= 0 else None]
     seen: list[str] = []
     for i in reversed(earlier):
         if round_entry(items[i], conversation.digests) not in block:
@@ -1032,6 +1093,11 @@ def _window_seen(call: Call, conversation: Conversation) -> tuple[list[str] | No
 
 # The round an expansion prompt names in its last lines.
 _EXPANSION_ROUND = re.compile(r"^这是第 (\d+) 轮。上一轮展开的编号：", re.M)
+
+
+def _expansion_round(prompt: str, feedback: int = 0) -> int | None:
+    rounds = _EXPANSION_ROUND.findall(prompt, 0, len(prompt) - feedback)
+    return int(rounds[-1]) if rounds else None
 
 
 def _answer_conforms(exchange: Exchange) -> bool | None:
@@ -1057,7 +1123,7 @@ def _capped(call: Call) -> bool:
     )
 
 
-def _gave_up(call: Call, conversation: Conversation, base: str) -> str | None:
+def _gave_up(call: Call, conversation: Conversation, base: str, first_id: str | None) -> str | None:
     """The record's review reason when it says this call's ask never got a valid answer."""
     if call.ask.startswith("expand_"):
         return _expansion_gave_up(call, conversation, base)
@@ -1078,11 +1144,8 @@ def _gave_up(call: Call, conversation: Conversation, base: str) -> str | None:
         return None
     reason = conversation.assignments[position].review_reason or ""
     prefix = f"call {LETTERS[call.ask]} gave no valid answer"
-    if call.ask in ("standing", "registry", "rule_registry") and (match := _header_match(base)):
-        header = json.loads(match[1])
-        ids = header.get("standing", {}).get("nodes") or header.get("candidates")
-        if ids:
-            prefix += f" in {extract.CALL_ATTEMPTS} attempts ({next(iter(ids))})"
+    if call.ask in ("standing", "registry", "rule_registry") and first_id:
+        prefix += f" in {extract.CALL_ATTEMPTS} attempts ({first_id})"
     return reason if any(line.startswith(prefix) for line in reason.splitlines()) else None
 
 
@@ -1118,32 +1181,6 @@ def literal_texts() -> list[str]:
             ):
                 found.add(node.value)
     return sorted(found, key=len, reverse=True)
-
-
-def literal_ranges(prompt: str, literals: Sequence[str]) -> list[tuple[int, int]]:
-    """Where `literals` occur in `prompt`, longest first and without overlaps, merged.
-
-    Examples:
-        >>> literal_ranges("<a>\\nx\\n</a>", ["\\n</a>", "<a>\\n"])
-        [(0, 4), (5, 10)]
-    """
-    taken = bytearray(len(prompt))
-    for literal in literals:
-        at = prompt.find(literal)
-        while at >= 0:
-            end = at + len(literal)
-            if not any(taken[at:end]):
-                taken[at:end] = b"\x01" * len(literal)
-            at = prompt.find(literal, at + 1)
-    ranges: list[tuple[int, int]] = []
-    start: int | None = None
-    for i, flag in enumerate([*taken, 0]):
-        if flag and start is None:
-            start = i
-        elif not flag and start is not None:
-            ranges.append((start, i))
-            start = None
-    return ranges
 
 
 class Rule(BaseModel):
@@ -1716,6 +1753,7 @@ class Page(BaseModel):
     window: list[str]
     window_rounds: int
     calls: list[Attempt]
+    literals: list[str] = Field(default_factory=literal_texts)
     jobs: list[Job]
     log: list[LogLine]
     timeline: list[TimelineEntry]
@@ -1848,29 +1886,35 @@ def build_page(run: Run) -> Page:
     )
 
 
-def render(page: Page, refresh_seconds: int | None) -> str:
-    """The template with the page data inlined; a page with `refresh_seconds` reloads itself."""
-    data = page.model_dump_json().replace("</", "<\\/")
-    refresh = "null" if refresh_seconds is None else str(refresh_seconds)
-    libraries = "\n".join(path.read_text(encoding="utf-8") for path in GRAPH_LIBRARIES)
-    template = TEMPLATE.read_text(encoding="utf-8").replace("/*GRAPH_LIBRARIES*/", libraries, 1)
-    return template.replace("/*PAGE_DATA*/null", data, 1).replace(
-        "/*REFRESH_SECONDS*/null", refresh, 1
-    )
+def render(chunks: Sequence[Chunk], refresh_seconds: int | None) -> Iterator[str]:
+    """Stream the self-contained page so publication needs no second copy of the payload."""
+    template = TEMPLATE.read_text(encoding="utf-8")
+    head, tail = template.split("/*PACKED_CHUNKS*/")
+    before, after = head.split("/*REPLAY_LIBRARIES*/")
+    total = sum(len(data) for _, data in chunks)
+    yield before.replace("/*CHUNK_TOTALS*/null", json.dumps([len(chunks), total]))
+    for path in REPLAY_LIBRARIES:
+        yield path.read_text(encoding="utf-8")
+        yield "\n"
+    yield after
+    for kind, data in chunks:
+        yield f'<script>packed("{kind}","{data}")</script>\n'
+    yield tail.replace("/*REFRESH_SECONDS*/null", json.dumps(refresh_seconds))
 
 
-def write_atomic(path: Path, html: str) -> None:
+def write_atomic(path: Path, html: Iterable[str]) -> None:
     """Publish a full snapshot with one rename, including with concurrent publishers."""
     with tempfile.TemporaryDirectory(dir=path.parent) as directory:
         pending = Path(directory) / path.name
-        pending.write_text(html, encoding="utf-8")
+        with pending.open("w", encoding="utf-8") as output:
+            output.writelines((html,) if isinstance(html, str) else html)
         pending.replace(path)
 
 
 def _publish(args: argparse.Namespace) -> None:
     """Replace the page in one step, so a reload never reads a half-written file."""
     page = build_page(parse_run(args.run.resolve()))
-    write_atomic(args.out, render(page, args.watch))
+    write_atomic(args.out, render(pack(page), args.watch))
     stages: dict[str, int] = defaultdict(int)
     for call in page.calls:
         stages[call.stage] += 1

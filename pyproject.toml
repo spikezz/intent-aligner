@@ -41,6 +41,7 @@ intent_aligner = [
     "replay.html",
     "join.html",
     "graph_layout.js",
+    "packed_page.js",
     "undo.js",
     "vendor/*.js",
 ]

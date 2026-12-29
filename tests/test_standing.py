@@ -45,7 +45,7 @@ from tests.test_extract import (
     _unchanged_outcomes,
     _unit_intents,
 )
-from tests.test_live import check_browser, make_run
+from tests.test_live import check_browser, make_run, rendered, unpack_page
 from tests.test_replay import _call, _empty
 from tests.test_segment import _confirm, _Script
 from tests.test_units import _attachment, _claude_user, _write
@@ -692,7 +692,7 @@ def test_cut_carries_self_contained_rules_and_join_links_both_sides(cut_run: Pat
     assert len(replay.build_page(run).standing.nodes) == 3
     live = Snapshots(later, later / "page.html")
     live.refresh()
-    assert len(json.loads(live.data)["standing"]["nodes"]) == 3
+    assert len(unpack_page(live.data).standing.nodes) == 3
 
 
 def test_browser_join_draws_shared_rules_once(cut_run: Path, tmp_path: Path) -> None:
@@ -793,7 +793,7 @@ def test_browser_replay_connects_on_s_and_keeps_rules_on_a_silent_commit(
 ) -> None:
     check_browser(
         tmp_path,
-        replay.render(frames, None),
+        rendered(frames),
         """<script>
     try {
       const bench=document.getElementById("bench"), title=document.getElementById("gtitle");
@@ -836,7 +836,7 @@ def test_browser_live_replay_starts_collecting_links_again_at_c(
     pending = frames.model_copy(update={"graphs": frames.graphs[:3], "jobs": jobs})
     check_browser(
         tmp_path,
-        replay.render(pending, None),
+        rendered(pending),
         """<script>
     try {
       const show=i=>document.querySelector('#dag rect[data-call="'+i+'"]').dispatchEvent(new MouseEvent("click",{bubbles:true}));

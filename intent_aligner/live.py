@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import threading
 from collections.abc import Iterator
@@ -10,9 +11,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from intent_aligner.llm import CALLS_FILE, producer_identity
+from intent_aligner.packing import pack
 from intent_aligner.parts import INITIAL_STANDING
 from intent_aligner.replay import (
-    GRAPH_LIBRARIES,
+    REPLAY_LIBRARIES,
     TEMPLATE,
     Run,
     build_page,
@@ -41,7 +43,7 @@ def inputs(run: Run) -> Iterator[Path]:
     yield run.extract / CALLS_FILE
     yield run.segments.parent / "extract" / CALLS_FILE
     yield TEMPLATE
-    yield from GRAPH_LIBRARIES
+    yield from REPLAY_LIBRARIES
 
 
 def stamp(path: Path) -> tuple[int, int, int] | None:
@@ -92,10 +94,11 @@ class Snapshots:
             if call.verdict == "unavailable":
                 transcript = Path(call.transcript)
                 stamps.setdefault(transcript, initial_transcripts.get(transcript))
-        html = render(page, None)
+        chunks = pack(page)
+        html = "".join(render(chunks, None))
         write_atomic(self.out, html)
         with self.condition:
-            self.data = page.model_dump_json().encode()
+            self.data = json.dumps(chunks, separators=(",", ":")).encode()
             self.html = html.replace(
                 '<html lang="zh">', '<html lang="zh" data-replay-live>', 1
             ).encode()
