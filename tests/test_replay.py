@@ -707,6 +707,86 @@ def test_browser_join_has_a_separate_system_box_per_block(system_run: Path, tmp_
     )
 
 
+def test_browser_replay_and_join_draw_only_connected_system_messages(
+    system_run: Path, tmp_path: Path
+) -> None:
+    from intent_aligner.join import render as render_join
+
+    replay = build_page(parse_run(system_run))
+    bare = [g.model_copy(update={"edges": []}) for g in replay.graphs]
+    joined = build_join(system_run, _other_session(system_run, tmp_path))
+    topics = {k: g.model_copy(update={"edges": []}) for k, g in joined.earlier.topics.items()}
+    earlier = joined.earlier.model_copy(update={"topics": topics})
+    check = """<script>
+    try {
+      const byId = id => document.getElementById(id), cy = byId("bench")._cyreg.cy;
+      byId("slider").value = byId("slider").max; byId("slider").dispatchEvent(new Event("input"));
+      const drawn = cy.nodes().filter(n => n.data("kind") === "M").map(n => n.id()).join();
+      const boxes = cy.nodes().filter(n => n.data("label") === "系统消息").length;
+      const listed = [...byId("messages").children].map(x => x.textContent.split(" · ").at(-1)).join();
+      const got = [drawn, boxes, listed, byId("gtitle").textContent.includes("1 条系统消息没有连接")].join("|");
+      document.body.dataset.testResult = got === "EXPECTED" ? "ok" : got;
+    } catch(e) { document.body.dataset.testResult=String(e); }
+    </script>"""
+    check_browser(
+        tmp_path,
+        rendered(replay.model_copy(update={"graphs": bare})),
+        check.replace("EXPECTED", "|0|未连接|true"),
+    )
+    check_browser(
+        tmp_path,
+        render_join(joined.model_copy(update={"earlier": earlier})),
+        check.replace("EXPECTED", "later:O001|1|未连接,已连接|true"),
+    )
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_browser_checkboxes_hide_and_restore_rules_and_messages(
+    system_run: Path, tmp_path: Path, joined: bool
+) -> None:
+    from intent_aligner.join import render as render_join
+
+    page = build_page(parse_run(system_run))
+    link = {"from": "I001", "to": "R001", "relation": "serves", "quote": "Go."}
+    last = page.graphs[-1]
+    linked = last.model_copy(update={"edges": [*last.edges, link]})
+    page = page.model_copy(update={"graphs": [*page.graphs[:-1], linked]})
+    pair = build_join(system_run, _other_session(system_run, tmp_path))
+    topic = pair.earlier.topics["T001"]
+    topics = {"T001": topic.model_copy(update={"edges": [*topic.edges, link]})}
+    pair = pair.model_copy(update={"earlier": pair.earlier.model_copy(update={"topics": topics})})
+    check_browser(
+        tmp_path,
+        render_join(pair) if joined else rendered(page),
+        """<script>
+    try {
+      const byId = id => document.getElementById(id), cy = byId("bench")._cyreg.cy;
+      byId("slider").value = byId("slider").max; byId("slider").dispatchEvent(new Event("input"));
+      const drawn = kind => cy.nodes().filter(n => n.data("kind") === kind).length;
+      const edges = () => cy.edges().length;
+      const all = edges(), messages = drawn("M"), title = byId("gtitle").textContent;
+      const listed = byId("standing").children.length;
+      if (drawn("S") !== 1 || !messages) throw Error("start " + drawn("S") + " " + messages);
+      byId("show-standing").click();
+      if (drawn("S") || drawn("M") !== messages || edges() !== all - 1) throw Error("rules");
+      byId("show-messages").click();
+      if (drawn("M") || edges() >= all - 1 || !drawn("I")) throw Error("messages");
+      if (byId("gtitle").textContent === title || byId("standing").children.length !== listed) throw Error("title");
+      if (document.activeElement.type === "checkbox") throw Error("focus");
+      const place = () => JSON.stringify(cy.nodes().filter(n => n.data("kind")).map(n => [n.id(), n.position()]).sort());
+      byId("relayout").click();
+      byId("show-standing").click(); byId("show-messages").click();
+      const restored = place();
+      byId("relayout").click();
+      if (place() !== restored) throw Error("place");
+      if (drawn("S") !== 1 || drawn("M") !== messages || edges() !== all) throw Error("restore");
+      if (byId("gtitle").textContent !== title) throw Error("title restore");
+      document.body.dataset.testResult = "ok";
+    } catch(e) { document.body.dataset.testResult=String(e); }
+    </script>""",
+    )
+
+
 def test_relay_envelope_is_available_separately_on_segment_and_loop_jobs(tmp_path: Path) -> None:
     directory = make_run(tmp_path / "relay")
     tag = '<channel source="telegram" user="Kai" chat_id="private">'

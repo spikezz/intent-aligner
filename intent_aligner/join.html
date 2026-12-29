@@ -35,6 +35,7 @@ header h1 { font-size: 17px; margin: 0 0 4px; }
 #fnote { color: var(--muted); font-size: 13px; margin-top: 4px; max-width: 120ch; }
 #bench { height: 75vh; min-height: 320px; margin-top: 6px; border: 1px solid var(--line); border-radius: 4px; resize: vertical; overflow: hidden; }
 #gnote { font-size: 12px; color: var(--muted); margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.show { font-size: 12px; white-space: nowrap; }
 #seam[hidden] { display: none; }
 #seam h2 { font-size: 14px; margin: 0 0 8px; }
 .entry { border: 1px solid var(--line); border-radius: 4px; padding: 6px 10px; margin-top: 6px; }
@@ -56,8 +57,9 @@ header h1 { font-size: 17px; margin: 0 0 4px; }
 </div>
 <div class="wrap">
   <section class="box"><div id="ftitle"></div><div id="fnote"></div></section>
-  <section class="box"><strong id="gtitle"></strong><div id="bench"></div><div id="gnote"></div>
+  <section class="box"><strong id="gtitle"></strong> <label class="show"><input type="checkbox" id="show-standing" checked>显示常驻规则</label><label class="show"><input type="checkbox" id="show-messages" checked>显示系统消息</label><div id="bench"></div><div id="gnote"></div>
     <details><summary>全部常驻规则</summary><ul id="standing"></ul></details>
+    <details><summary>全部系统消息</summary><ul id="messages"></ul></details>
   </section>
   <section class="box" id="seam" hidden></section>
 </div>
@@ -100,8 +102,9 @@ function link(e, source, target, key) {
   return {group: "edges", data: {id: `${source}->${target}:${e.relation}`, source, target, label: e.relation,
     full: `${e.from} ${e.relation} ${e.to}${via}\n依据原文：${e.quote ?? ""}`}, classes: key};
 }
+let unconnected = [];
 function joinedElements() {
-  const elements = [], standing = {nodes: {}, edges: []}, links = [], ruleEdges = new Map();
+  const elements = [], standing = {nodes: {}, edges: []}, links = [], ruleEdges = new Map(), allMessages = {}, linkedMessages = new Set();
   for (const [key, name] of BLOCKS) {
     const block = PAGE[key], at = id => `${key}:${id}`, rules = {};
     for (const [id, n] of Object.entries(block.standing.nodes)) {
@@ -116,7 +119,10 @@ function joinedElements() {
       ruleEdges.set(item.data.id, item);
       standing.edges.push({from: rules[e.from], to: rules[e.to]});
     }
-    const messages = Object.entries(block.system_messages);
+    const starts = new Set(Object.values(block.topics).flatMap(g => g.edges).map(e => e.from));
+    const messages = Object.entries(block.system_messages).filter(([id]) => starts.has(id));
+    for (const [id, n] of Object.entries(block.system_messages)) allMessages[at(id)] = {...n, id: `${name}的 ${id}`};
+    for (const [id] of messages) linkedMessages.add(at(id));
     if (!Object.keys(block.topics).length && !messages.length) continue;
     elements.push({group: "nodes", data: {id: key, label: `${name} · 第 ${block.first_item}–${block.last_item} 项`}, classes: "block " + key});
     if (messages.length) {
@@ -149,8 +155,16 @@ function joinedElements() {
       elements.push(leaf(id, "standing", n.id, n, [n.id, n.label, n.name, n.heading].join("\n"), "standing"));
     for (const item of ruleEdges.values()) if (reached.has(item.data.source)) elements.push(item);
   }
-  $("gtitle").textContent = "图谱" + graphCounts(elements, showStanding(standing, reached));
+  unconnected = [listConnected("standing", standing.nodes, reached), listConnected("messages", allMessages, linkedMessages)];
   return elements;
+}
+/* Removed elements keep their positions, so the viewer's drags survive the switch. */
+let hiddenBoxes = null;
+function showBoxes() {
+  hiddenBoxes?.restore();
+  hiddenBoxes = cy.nodes().filter(n => n.id() === "standing" ? !$("show-standing").checked
+    : n.isParent() && n.data("label") === "系统消息" && !$("show-messages").checked).remove();
+  $("gtitle").textContent = "图谱" + graphCounts(cy.elements().jsons(), ...unconnected);
 }
 
 function graphStyle() {
@@ -199,6 +213,7 @@ cy.on("dbltap", "node.leaf", e => {
   layoutBlocks();
   cy.animate({center: {eles: n}}, {duration: reduced ? 0 : 400});
 });
+for (const id of ["show-standing", "show-messages"]) $(id).onchange = e => { e.target.blur(); showBoxes(); };
 $("relayout").onclick = () => {
   record();
   focus = {}; saveFocus();
@@ -237,6 +252,8 @@ function layoutBlock(key, left) {
   return cy.getElementById(key).length ? cy.getElementById(key).boundingBox().x2 : left - BLOCK_GAP;
 }
 function layoutBlocks() {
+  /* Hidden boxes keep their room, or they would come back on top of their neighbours. */
+  hiddenBoxes?.restore();
   const right = layoutBlock("later", layoutBlock("earlier", 0) + BLOCK_GAP);
   const kids = cy.getElementById("standing").children();
   if (kids.length) {
@@ -244,6 +261,7 @@ function layoutBlocks() {
     const b = kids.boundingBox();
     kids.shift({x: (right - b.w) / 2 - b.x1, y: -TOPIC_GAP - b.y2});
   }
+  showBoxes();
 }
 
 let current = 0, timer = null;
