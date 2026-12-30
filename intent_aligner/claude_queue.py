@@ -31,10 +31,13 @@ def canonical(piece: Part) -> str:
 def emitted_reminders(part: Part) -> list[str]:
     """Speech can retain a trailing reminder in raw after splitting it off."""
     if part.kind in SYSTEM_DELIVERIES or part.kind in ("reminder", "host"):
-        text = part.text_only or part.body
-        leading, _, trailing = split_reminders(text)
-        return [text[span] for span in leading + trailing]
+        return _edges(part.text_only or part.body)
     return []
+
+
+def _edges(text: str) -> list[str]:
+    leading, _, trailing = split_reminders(text)
+    return [text[span] for span in leading + trailing]
 
 
 def _whole(text: str) -> str:
@@ -121,6 +124,9 @@ def _reserve(entries: list[_Entry], deliveries: list[_Delivery]) -> dict[Positio
                 claim(entry, key)
             if entry.line not in reserved and entry.whole:
                 claim(entry, entry.whole)
+                if entry.line not in reserved:
+                    # The user can paste a notification.
+                    claim(entry, ("user", None, entry.whole))
     return reserved
 
 
@@ -270,8 +276,7 @@ class Ledger:
 
             if exit_row and not withdrawn and (copy := system_copy(entry, exit_row)) is not None:
                 consume(copy)
-                leading, _, trailing = split_reminders(entry.text)
-                notes = [entry.text[span] for span in leading + trailing]
+                notes = _edges(entry.text)
             else:
                 notes = []
                 identified: dict[Key, deque[int]] = defaultdict(deque)
@@ -283,9 +288,9 @@ class Ledger:
                         notes.append(piece.raw)
                         continue
                     found = None
+                    # The user can paste a notification. Only the delivery tells.
+                    pasted = piece.kind in SYSTEM_DELIVERIES
                     if not withdrawn:
-                        # The user can paste a notification. Only the delivery tells.
-                        pasted = piece.kind in SYSTEM_DELIVERIES
                         key = ("user", None, entry.whole) if pasted else _key(piece)
                         if identified[key]:
                             found = identified[key].popleft()
@@ -295,6 +300,8 @@ class Ledger:
                         self.fallback.setdefault(line, []).append((piece, removed))
                     else:
                         consume(found)
+                        if pasted:
+                            notes.extend(_edges(piece.raw))
 
             # A batch shares the record's reminder parts across all of its senders.
             needed = Counter(notes)
@@ -317,19 +324,23 @@ class Ledger:
         pending: OrderedDict[Position, _Entry] = OrderedDict()
         unnamed: list[Position] = []
         texts: dict[str, OrderedDict[Position, None]] = defaultdict(OrderedDict)
-        waiting: dict[Key | str, OrderedDict[Position, None]] = defaultdict(OrderedDict)
+        waiting: dict[Key | str, list[Position]] = defaultdict(list)
 
-        def oldest_unnamed() -> Position | None:
-            while unnamed and (unnamed[0] not in pending or unnamed[0] in leaves_by_name):
-                heappop(unnamed)
-            return unnamed[0] if unnamed else None
+        def head(heap: list[Position]) -> Position | None:
+            while heap and heap[0] not in pending:
+                heappop(heap)
+            return heap[0] if heap else None
 
         def next_position(exit_row: _Entry, oldest: Position) -> Position:
             if matches := reserved.get(exit_row.line):
                 delivery = deliveries[matches[0]]
-                for key in delivery.wholes or (delivery.key,):
-                    if waiting[key]:
-                        return next(iter(waiting[key]))
+                keys: list[Key | str] = [*delivery.wholes] or [delivery.key]
+                if delivery.key[0] == "user":
+                    # The copy of a pasted notification waits under its words.
+                    keys.append(delivery.key[2])
+                for words in keys:
+                    if position := head(waiting[words]):
+                        return position
                 return oldest
 
             # Only the oldest entry competes on words alone. The heap covers
@@ -340,37 +351,38 @@ class Ledger:
             while group.ready and group.ready[0] < best[0]:
                 i = heappop(group.ready)
                 key = deliveries[i].key
-                if not waiting[key]:
+                if not (position := head(waiting[key])):
                     sleeping[key].append(group)
                     continue
                 candidate = front(group.queues[key], exit_row.line)
                 if candidate < end:
                     heappush(group.ready, candidate)
                 if candidate == i:
-                    best = i, next(iter(waiting[key]))
+                    best = i, position
                     break
             return best[1]
+
+        def offer(item: _Entry) -> None:
+            """Exits without text can take only the entries that no later exit names."""
+            heappush(unnamed, item.line)
+            heappush(waiting[item.whole], item.line)
+            for key in item.keys:
+                heappush(waiting[key], item.line)
+                for group in sleeping.pop(key, ()):
+                    if queue := group.queues[key]:
+                        heappush(group.ready, queue[0])
 
         def take(position: Position) -> _Entry:
             item = pending.pop(position)
             del texts[item.text][position]
-            del waiting[item.whole][position]
-            for key in set(item.keys):
-                del waiting[key][position]
             return item
 
         for e in self._entries:
             if e.operation == "enqueue":
                 pending[e.line] = e
-                if e.line not in leaves_by_name:
-                    heappush(unnamed, e.line)
                 texts[e.text][e.line] = None
-                waiting[e.whole][e.line] = None
-                for key in e.keys:
-                    waiting[key][e.line] = None
-                    for group in sleeping.pop(key, ()):
-                        if queue := group.queues[key]:
-                            heappush(group.ready, queue[0])
+                if e.line not in leaves_by_name:
+                    offer(e)
                 continue
             if e.operation == "popAll" and not e.text:
                 while pending:
@@ -386,13 +398,16 @@ class Ledger:
                     elif position not in leaves_by_name:
                         # The oldest of equal entries leaves first. The other one stays queued.
                         leaves_by_name.discard(partner)
-                        heappush(unnamed, partner)
+                        offer(pending[partner])
                 q = take(position) if same else e
             elif pending:
                 # An entry that a later exit names is still in the queue now.
-                position = next_position(e, oldest_unnamed() or next(iter(pending)))
+                oldest = head(unnamed)
+                if oldest is None:
+                    continue
+                position = next_position(e, oldest)
                 if e.operation == "dequeue" and e.line not in reserved:
-                    while (stale := oldest_unnamed()) and stale < position:
+                    while (stale := head(unnamed)) and stale < position:
                         finish(take(stale), withdrawn=True)
                 q = take(position)
             else:

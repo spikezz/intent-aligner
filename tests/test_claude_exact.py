@@ -1742,6 +1742,33 @@ _META = {"isMeta": True}
         ),
         pytest.param(
             [
+                *(_enqueue(words) for words in ("b", "b", "b\n")),
+                _queue("remove", "b"),
+                user("one", "b"),
+                _queue("dequeue"),
+                user("two", "b"),
+                _queue("dequeue"),
+                user("three", "b"),
+            ],
+            [("user_message", "b")] * 3,
+            id="entries-that-differ-in-whitespace-leave-in-order",
+        ),
+        pytest.param(
+            [
+                _enqueue("a"),
+                _enqueue(_NOTE),
+                _queue("remove") | {"commandUuid": "c"},
+                _attachment(
+                    "queued_command", prompt=_NOTE, origin={"kind": "human"}, source_uuid="c"
+                ),
+                _queue("remove"),
+                user("u", "a"),
+            ],
+            [("user_message", _NOTE), ("user_message", "a")],
+            id="an-identifier-finds-a-later-pasted-notification",
+        ),
+        pytest.param(
+            [
                 _enqueue(_NOTE),
                 _enqueue(_NOTE),
                 _queue("dequeue"),
@@ -1761,12 +1788,63 @@ _META = {"isMeta": True}
             [("user_message", "a")],
             id="a-delivery-can-lack-one-identifier",
         ),
+        *(
+            pytest.param(
+                [
+                    _enqueue(_REM + words),
+                    _queue("remove", _REM + words),
+                    _attachment("queued_command", prompt=words, origin={"kind": "human"}),
+                ],
+                [("observation", _REM), ("user_message", words)],
+                id=f"a-reminder-only-in-the-copy-of-a-pasted-{name}-stays",
+            )
+            for name, words in (("notification", _NOTE), ("peer-message", _PEER))
+        ),
     ],
 )
 def test_queue_copy_and_delivery_agree_on_the_author(
     tmp_path: Path, rows: list[Row], expected: list[tuple[str, str]]
 ) -> None:
     assert _texts(list(claude_units(_write(tmp_path, *rows)))) == expected
+
+
+@pytest.mark.parametrize("words", [_NOTE, _PEER])
+@pytest.mark.parametrize(
+    ("exit_ids", "delivery_ids"),
+    [
+        ({"commandUuid": "c"}, {"source_uuid": "c"}),
+        ({"deliveryId": "d"}, {"delivery_id": "d"}),
+        ({"commandUuid": "c", "deliveryId": "d"}, {"source_uuid": "c", "delivery_id": "d"}),
+    ],
+)
+def test_identified_paste_is_only_the_users(
+    tmp_path: Path, words: str, exit_ids: Row, delivery_ids: Row
+) -> None:
+    rows = [
+        _enqueue(words),
+        _queue("remove", words) | exit_ids,
+        _attachment("queued_command", prompt=words, origin={"kind": "human"}, **delivery_ids),
+    ]
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == [("user_message", words)]
+
+
+@pytest.mark.parametrize("first", ["dequeue", "remove"])
+@pytest.mark.parametrize("second", ["dequeue", "remove"])
+def test_exit_without_text_leaves_the_entry_that_a_later_exit_names(
+    tmp_path: Path, first: str, second: str
+) -> None:
+    """The first words have no delivery. The second words arrive once."""
+    rows = [_enqueue("a"), _enqueue("b"), _queue(first), _queue(second, "b"), user("u", "b")]
+    items = claude_units(_write(tmp_path, *rows))
+    assert sorted((i.body, i.delivered) for i in items if i.kind == "user_message") == [
+        ("a", first == "remove"),
+        ("b", True),
+    ]
+
+
+def test_exit_without_text_cannot_take_only_named_entries(tmp_path: Path) -> None:
+    rows = [_enqueue("a"), _queue("dequeue"), _queue("remove", "a"), user("u", "a")]
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == [("user_message", "a")]
 
 
 def test_cached_reminder_is_compared_without_line_breaks(tmp_path: Path) -> None:
@@ -1781,6 +1859,13 @@ def test_short_prompt_with_an_ellipsis_is_not_a_preview(tmp_path: Path, cut: str
     cache = {"type": "last-prompt", "sessionId": "s", "lastPrompt": cut + "…"}
     items = list(claude_units(_write(tmp_path, user("u", "a\n" + _REM), cache)))
     assert ("user_message", cut + "…") in _texts(items)
+
+
+def test_unknown_long_prompt_can_end_with_an_angle_bracket(tmp_path: Path) -> None:
+    prompt = "x" * 193 + "<…"
+    cache = {"type": "last-prompt", "sessionId": "s", "lastPrompt": prompt}
+    items = list(claude_units(_write(tmp_path, user("u", "a\n" + _REM), cache)))
+    assert ("user_message", prompt) in _texts(items)
 
 
 def test_clipped_preview_keeps_its_unknown_complete_reminder(tmp_path: Path) -> None:
