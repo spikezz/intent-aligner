@@ -1,8 +1,8 @@
 """Replay the join of two consecutive blocks of one session on one page.
 
-The later block's graph is added to the earlier block's graph, and each join step is one
-frame of the page, so playing the frames shows the two graphs merging. Item numbers on
-the page are the session's, so the two blocks' numbers can be compared directly.
+Each block keeps its own graph and node ids. Intent match candidates across
+blocks share the same actor. The seam shows conversation rounds without rule
+text. Item numbers on the page are the session's.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import attrs
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, computed_field
 
 from intent_aligner.extract import walk_so_far
 from intent_aligner.parts import part_of
@@ -26,7 +26,7 @@ from intent_aligner.replay import (
     parse_run,
     write_atomic,
 )
-from intent_aligner.units import Speech, conversation_units
+from intent_aligner.units import Actor, Speech, SystemRules, conversation_units
 from intent_aligner.window import round_entry, round_start
 
 TEMPLATE = Path(__file__).with_name("join.html")
@@ -58,6 +58,17 @@ class Block(BaseModel):
     last_item: int
     session_last_item: int
     topics: dict[str, TopicGraph]
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def intent_candidates(self) -> dict[Actor, list[str]]:
+        """The ids a matching intent from the other block may refer to, by actor."""
+        candidates: dict[Actor, list[str]] = {"user": [], "ai": [], "system": []}
+        for graph in self.topics.values():
+            for node_id, node in graph.nodes.items():
+                if node["type"] == "intent":
+                    candidates[node["actor"]].append(node_id)
+        return candidates
 
     @property
     def starts_session(self) -> bool:
@@ -126,8 +137,12 @@ def _session_span(merged: Path, conversation: Conversation) -> tuple[int, int]:
     session, and the index of the session's last item."""
     part = part_of(merged)
     session = list(conversation_units(Path(part.source) if part is not None else merged))
-    first = conversation.items[0].source.uuid
-    offset = next(i for i, item in enumerate(session) if item.source.uuid == first)
+    first = conversation.items[0]
+    offset = next(
+        i
+        for i, item in enumerate(session)
+        if item.source == first.source and item.kind == first.kind
+    )
     return offset, len(session) - 1
 
 
@@ -146,10 +161,9 @@ def load_block(directory: Path) -> _Loaded:
     nodes: dict[str, dict[str, Any]] = {}
     edges: dict[str, dict[str, Any]] = {}
     for change in graph_changes(run, conversation):
-        if change.topic is None:
-            continue
-        topic_nodes = nodes.setdefault(change.topic, {})
-        topic_edges = edges.setdefault(change.topic, {})
+        key = change.topic or "unassigned"
+        topic_nodes = nodes.setdefault(key, {})
+        topic_edges = edges.setdefault(key, {})
         topic_nodes.update(change.nodes)
         for node in change.removed:
             del topic_nodes[node]
@@ -158,6 +172,7 @@ def load_block(directory: Path) -> _Loaded:
         for edge in change.edges:
             topic_edges[_edge_key(edge)] = edge
     titles = {a.topic: a.new_title for a in conversation.assignments if a.topic and a.new_title}
+    titles["unassigned"] = "未归属"
     block = Block(
         directory=str(directory),
         session=run.merged.stem,
@@ -195,6 +210,7 @@ def _seam_entries(
             text=round_entry(conversation.items[index], conversation.digests),
         )
         for index in range(low, high)
+        if not isinstance(conversation.items[index], SystemRules)
     ]
 
 
@@ -206,9 +222,10 @@ def seam_window(earlier: _Loaded, later: _Loaded) -> list[SeamEntry]:
     last_round = round_start(first, end - 1)
     second = later.conversation.items
     start = later.conversation.start
-    next_round = next(
-        (i for i in range(start + 1, len(second)) if isinstance(second[i], Speech)), len(second)
-    )
+    openings = (i for i in range(start, len(second)) if isinstance(second[i], Speech))
+    # A session can start with rules and pushes before its first round.
+    next(openings, None)
+    next_round = next(openings, len(second))
     return [
         *_seam_entries(earlier, "earlier", last_round, end),
         *_seam_entries(later, "later", start, next_round),
@@ -288,22 +305,16 @@ def build_join(earlier: Path, later: Path) -> JoinPage:
                     f"有 {len(second.topics)} 个 topic：{_topic_list(second)}。每个 topic 一个框。"
                     "拼接要判断右边的每个 topic 接到左边的哪些 topic 上，可以接到几个，也可以一个都不接。"
                     "每一块都是从空图谱开始抽取的，所以 topic 编号和节点编号在每一块里都从头数起："
-                    "两边相同的编号指的不是同一个 topic 或节点。"
+                    "两边的编号各自独立。点击意图可以查看另一块中同一发出者的匹配候选。"
                 ),
             ),
             Frame(
                 title="接点窗口",
                 note=(
-                    "图下面列出的是拼接时要给模型看的原始对话。"
-                    + _cut_sentence(first, second)
-                    + "只看两边的图谱，判断不了右边的 topic 和左边的是不是同一件事，"
-                    "所以还要让模型看切点两侧发生了什么："
-                    f"切点前的最后一轮（{first.session} 的第 {seam[0].item} 到 {first.last_item} 项）"
-                    f"和切点后的第一轮（{second.session} 的第 {second.first_item} 到 {seam[-1].item} 项），"
-                    f"一共 {len(seam)} 项。"
-                    "一轮是从一次发言（用户的消息，或者 AI 对用户说的话）开始，到下一次发言之前的全部内容。"
-                    "每一项上面的标签写着它在切点前还是切点后、属于哪个 topic。"
-                    "用户和 AI 说的话显示原文；工具调用和工具结果原文太长，显示的是抽取时已经为它写好的一句话概括。"
+                    _cut_sentence(first, second)
+                    + f"接点窗口显示切点前的最后一轮和切点后的第一轮，共 {len(seam)} 项。"
+                    "用户或 AI 的一次发言开启一轮。系统规则只在图谱中显示。"
+                    "窗口显示发言原文、工具调用和观测的第一级概括。"
                 ),
                 seam=seam,
             ),

@@ -2,10 +2,10 @@
 
 Usage: python -m intent_aligner.replay RUN_DIR [--out PAGE.html] [--watch S | --serve [PORT]]
 
-RUN_DIR holds a run.sh that runs intent_aligner.extract (and usually .compress and
-.segment before it); run.sh names the conversation, the model and every file the run
-wrote. Every endpoint call appears with its request and reply exactly as its
-transcript in llm-home holds them, found through the run's calls.jsonl.
+RUN_DIR holds a run.sh naming the conversation, model, digests and extraction
+outputs. Rule sections have segmentation jobs within the current round. Pushed
+observations have their own digest jobs and graph nodes. Each call appears with
+its request and reply from the transcript named in the run's calls.jsonl.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ from intent_aligner import compress, expand, extract, llm, segment, window
 from intent_aligner.corpus import TOOL_ROOT
 from intent_aligner.extract import (
     Assignment,
-    SpeechSegment,
+    TextSegment,
     Unit,
     into_stores,
     load_assignments,
@@ -62,7 +62,9 @@ from intent_aligner.units import (
     SPEAKER_NAMES,
     Item,
     Observation,
+    Segmentable,
     Speech,
+    SystemRules,
     ToolCall,
     conversation_units,
 )
@@ -402,7 +404,7 @@ def _unit_block(unit: Unit, digests: Digests) -> str:
 class Call:
     """One endpoint call placed in the run.
 
-    `subject` is the job it served: "tool:<id>", "round:<uuid>",
+    `subject` is the job it served: "tool:<id>", "push:<uuid>",
     "message:<uuid>:<start>" or "unit:<position>". `started` is known only from calls.jsonl.
     `origin` is the run directory that made the call when it is another run's: results
     copied from there come with their calls.jsonl lines.
@@ -659,7 +661,7 @@ def _expansion_gave_up(
     if found is None:
         return None
     if call.stage == "SEG":
-        _, uuid, offset = call.subject.split(":")
+        uuid, offset = call.subject.removeprefix("message:").rsplit(":", 1)
         segments = conversation.segments.get(uuid, [])
         reviews = [r for s in segments if str(s.start) == offset for r in s.capped_reviews]
     else:
@@ -705,7 +707,11 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
     )
     reviews.extend(
         d.review_reason
-        for digests in (conversation.digests.calls, conversation.digests.results)
+        for digests in (
+            conversation.digests.calls,
+            conversation.digests.results,
+            conversation.digests.pushed,
+        )
         for d in digests.values()
         if d.review_reason
     )
@@ -895,7 +901,13 @@ def _window_seen(call: Call, conversation: Conversation) -> tuple[list[str] | No
         index = conversation.unit_items[int(rest)]
     else:
         uuid = rest.rsplit(":", 1)[0]
-        index = next(i for i in speeches if items[i].source.uuid == uuid)
+        index = next(
+            i
+            for i, item in enumerate(items)
+            if isinstance(item, Segmentable) and item.source.uuid == uuid
+        )
+    if isinstance(items[index], SystemRules):
+        return None, 0
     opening = max((i for i in speeches if i <= index), default=-1)
     earlier = [i for i in speeches if i < opening][-conversation.window_rounds :]
     block = opened[1].split("\n</此前的对话>", 1)[0]
@@ -939,7 +951,7 @@ def _gave_up(call: Call, conversation: Conversation, base: str) -> str | None:
     if call.ask.startswith("expand_"):
         return _expansion_gave_up(call, conversation, base)
     if call.ask == "segment":
-        _, uuid, offset = call.subject.split(":")
+        uuid, offset = call.subject.removeprefix("message:").rsplit(":", 1)
         if any(
             str(s.start) == offset and s.needs_review for s in conversation.segments.get(uuid, [])
         ):
@@ -1163,6 +1175,7 @@ def window_rules(window_rounds: int) -> list[str]:
         f"window.PROMPT_BUDGET = {window.PROMPT_BUDGET:,} token（提示词的上限，header 里的图谱全部计入；"
         f"单槽 {window.SLOT_TOKENS:,} 扣掉思考预算 {llm.HIVE_THINKING_BUDGET:,} 和留给回答的 "
         f"{window.ANSWER_ROOM:,}）",
+        "系统规则不计轮次，也不占用对话窗口。推送观测使用第一级概括。",
         f"--window-rounds = {window_rounds}（这次运行的值。放不下时先压缩最旧的工具记录，"
         "固定内容已超预算或压缩后仍放不下时逐轮减少，1 轮也放不下时这个单元标记 needs_review）",
         f"window.COMPRESSION_BATCH = {window.COMPRESSION_BATCH:,}（一次压缩至少累积这么多 token 的工具记录）",
@@ -1189,8 +1202,7 @@ class Job(BaseModel):
     """A node of the page's DAG: one job of the run and the record it wrote.
 
     `column` is the round it belongs to (0 before the first speech); `after`
-    lists the jobs whose output it reads. `speaker` names who made the speech a
-    SEG job works from. `route` is set on an extract unit marked needs_review: the letters
+    lists the jobs whose output it reads. `speaker` identifies the source of a SEG job. `route` is set on an extract unit marked needs_review: the letters
     of the calls its path goes through, so the page can show the ones that were never sent;
     a letter ending in ? runs only if a model answer the unit did not get asks for it.
     `text` is what the job works on when its
@@ -1224,15 +1236,22 @@ def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> l
     """
     items, digests = conversation.items, conversation.digests
     made: list[Job] = []
-    rounds: list[str] = []
+    column = 0
     columns: list[int] = []
-    bodies: dict[str, str] = {}
-    speakers: dict[str, str] = {}
     for item in items:
         if isinstance(item, Speech):
-            rounds.append(item.source.uuid)
-            bodies[item.source.uuid] = item.body
-            speakers[item.source.uuid] = SPEAKER_NAMES[item.speaker]
+            column += 1
+        elif isinstance(item, Observation) and item.tool_use_id is None:
+            made.append(
+                Job(
+                    id=f"push:{item.source.uuid}",
+                    stage="L1",
+                    label="系统观测" if item.origin == "system" else "任务通知",
+                    column=column,
+                    after=[],
+                    record={"result": _dump(digests.pushed.get(item.source.uuid))},
+                )
+            )
         elif isinstance(item, ToolCall):
             record = {
                 "call": _dump(digests.calls.get(item.tool_use_id)),
@@ -1243,13 +1262,16 @@ def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> l
                     id=f"tool:{item.tool_use_id}",
                     stage="L1",
                     label=item.name,
-                    column=len(rounds),
+                    column=column,
                     after=[],
                     record=record,
                 )
             )
-        columns.append(len(rounds))
-    for n, uuid in enumerate(rounds):
+        columns.append(column)
+    for index, item in enumerate(items):
+        if not isinstance(item, Segmentable):
+            continue
+        uuid = item.source.uuid
         previous: list[str] = []
         for part in conversation.segments.get(uuid, []):
             job_id = f"message:{uuid}:{part.start}"
@@ -1258,10 +1280,10 @@ def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> l
                     id=job_id,
                     stage="SEG",
                     label=f"{part.start}–{part.end}",
-                    column=n + 1,
+                    column=columns[index],
                     after=previous,
-                    speaker=speakers[uuid],
-                    text=bodies[uuid],
+                    speaker=SPEAKER_NAMES[item.speaker],
+                    text=item.body,
                     record=part.model_dump(mode="json"),
                 )
             )
@@ -1319,18 +1341,27 @@ def _route(unit: Unit, record: Assignment, stores: Stores) -> list[str]:
     if isinstance(unit, ToolCall):
         may_match = record.topic is None or (store is not None and store.meta.tool_intents)
         return ["T", "G", *(["L?"] if may_match else []), "C"]
-    if isinstance(unit, SpeechSegment) and not unit.segment.intents:
-        return ["T"]
-    actor = unit.speech.speaker if isinstance(unit, SpeechSegment) else "user"
+    topic = (
+        []
+        if isinstance(unit, TextSegment)
+        and isinstance(unit.item, SystemRules)
+        and unit.segment.start
+        else ["T"]
+    )
+    if isinstance(unit, TextSegment) and not unit.segment.intents:
+        return topic
+    actor = unit.item.speaker if isinstance(unit, TextSegment) else "user"
     known = record.topic is not None
     done = set() if store is None else completed(store.meta.graph)
     has_candidates = store is not None and any(
         isinstance(node, IntentNode) and node.actor == actor and node_id not in done
         for node_id, node in store.meta.graph.nodes.items()
     )
-    if isinstance(unit, SpeechSegment):
+    if isinstance(unit, TextSegment):
         registry = ["B"] if has_candidates else [] if known else ["B?"]
-        return ["T", *registry, "C"]
+        if isinstance(unit.item, SystemRules):
+            return [*topic, *registry]
+        return [*topic, *registry, "C"]
     registry = ["B?"] if has_candidates or not known else []
     return ["T", "A", *registry, "C?"]
 
@@ -1473,23 +1504,28 @@ def build_page(run: Run) -> Page:
         conversation, run.extract, Stores(merged_file=str(run.merged), items=conversation.items)
     )
     known_jobs = {j.id for j in jobs}
-    speeches = [item for item in conversation.items if isinstance(item, Speech)]
-    positions = {item.source.uuid: i for i, item in enumerate(speeches)}
+    positions: dict[str, tuple[Segmentable, int]] = {}
+    column = 0
+    for item in conversation.items:
+        if isinstance(item, Speech):
+            column += 1
+        if isinstance(item, Segmentable):
+            positions[item.source.uuid] = (item, column)
     for c in calls:
         if c.stage == "SEG" and c.subject not in known_jobs:
-            _, uuid, offset = c.subject.split(":")
+            uuid, offset = c.subject.removeprefix("message:").rsplit(":", 1)
             if uuid not in positions:
                 continue
-            i = positions[uuid]
+            message, column = positions[uuid]
             jobs.append(
                 Job(
                     id=c.subject,
                     stage="SEG",
-                    column=i + 1,
+                    column=column,
                     label=offset + "–…",
                     after=[],
-                    speaker=SPEAKER_NAMES[speeches[i].speaker],
-                    text=speeches[i].body,
+                    speaker=SPEAKER_NAMES[message.speaker],
+                    text=message.body,
                     record={"start": int(offset) if offset.isdecimal() else None, "end": None},
                 )
             )

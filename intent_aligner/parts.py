@@ -10,11 +10,13 @@ context for the window and not units of the part.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
+from intent_aligner.jsonl import Record, read_jsonl
 from intent_aligner.units import Item, Speech
 
 PART_FILE = "part.json"
@@ -50,10 +52,17 @@ def unit_start(merged: Path, items: Sequence[Item]) -> int:
     part = part_of(merged)
     if part is None or part.first_unit is None:
         return 0
-    start = next(i for i, item in enumerate(items) if item.source.uuid == part.first_unit)
-    if not isinstance(items[start], Speech):
+    start = next(
+        (
+            i
+            for i, item in enumerate(items)
+            if isinstance(item, Speech) and item.source.uuid == part.first_unit
+        ),
+        None,
+    )
+    if start is None:
         raise ValueError(
-            f"The part {merged.parent} starts at item {start}, a {type(items[start]).__name__}, "
+            f"The part {merged.parent} starts at {part.first_unit}, "
             "but a part must start where a round starts, at a speech; cut it again."
         )
     return start
@@ -61,10 +70,10 @@ def unit_start(merged: Path, items: Sequence[Item]) -> int:
 
 def record_line(merged: Path, uuid: str) -> int:
     """The 0-based line of the Claude record `uuid` in `merged`."""
-    marker = f'"uuid": "{uuid}"'
-    for number, line in enumerate(merged.read_text(encoding="utf-8").splitlines()):
-        if marker in line:
-            return number
+    record = re.sub(r"#(?:rule|push)-\d+$", "", uuid)
+    for entry in read_jsonl(merged):
+        if isinstance(entry, Record) and entry.data.get("uuid") == record:
+            return entry.line
     raise ValueError(f"No record {uuid} in {merged}; the items were read from another file.")
 
 

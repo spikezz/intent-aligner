@@ -10,6 +10,7 @@ import pytest
 
 from intent_aligner.corpus import TOOL_ROOT
 from intent_aligner.extract import header_block, into_stores, walk
+from intent_aligner.join import load_block, seam_window
 from intent_aligner.llm import LLM_HOME
 from intent_aligner.replay import (
     RULE_SOURCES,
@@ -27,8 +28,14 @@ from intent_aligner.replay import (
     read_exchange,
     readable,
 )
+from intent_aligner.segment import MessageSegments, Segment
 from intent_aligner.store import Stores
-from intent_aligner.window import Digests
+from intent_aligner.units import claude_units
+from intent_aligner.window import Digests, PushedDigest
+from tests.test_extract import _assignments, _new_then_first, _rule_answer
+from tests.test_live import make_run
+from tests.test_segment import _Script
+from tests.test_units import _attachment, _claude_user, _system, _write
 
 SOL_RUN = Path(
     os.environ.get("INTENT_ALIGNER_CODEX_RUN", str(TOOL_ROOT / "corpus/results/demo-codex"))
@@ -426,3 +433,63 @@ def test_the_json_check_follows_the_reply_and_its_schema_not_the_verdict() -> No
         [_call("tool:a", "P", 0), _call("tool:a", "P\n\n你上一次的回答有问题", 1)], _empty()
     )
     assert (rejected[0].verdict, rejected[0].answer_conforms) == ("rejected", True), rejected[0]
+
+
+def test_replay_and_join_keep_rules_in_graphs_and_out_of_rounds(tmp_path: Path) -> None:
+    directory = make_run(tmp_path / "demo")
+    path = _write(
+        directory,
+        _attachment("instructions", "rules", files=[{"path": "Demo.md", "content": "Check."}]),
+        _claude_user("u", "Go."),
+        _attachment("invoked_skills", "skill", skills=[{"name": "demo", "content": "Run."}]),
+        _system("scheduled_task_fire", "push", content="ready"),
+        {
+            "type": "assistant",
+            "uuid": "a",
+            "sessionId": "s",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "message": {"model": "demo", "content": [{"type": "text", "text": "Done."}]},
+        },
+        name="claude-demo.jsonl",
+    )
+    items = list(claude_units(path))
+    push = PushedDigest(uuid="push", summaries=["ready"])
+    (directory / "digests.jsonl").write_text(push.model_dump_json() + "\n")
+    segments: dict[str, list[Segment]] = {}
+    records = _assignments(
+        items,
+        segments,
+        Digests(pushed={"push": push}),
+        _new_then_first([]),
+        segment=_Script(*map(_rule_answer, ["Check.", "Go.", "Run.", "Done."])),
+    )
+    (directory / "segments.jsonl").write_text(
+        "".join(
+            MessageSegments(uuid=k, segments=v).model_dump_json() + "\n"
+            for k, v in segments.items()
+            if v
+        )
+    )
+    (directory / "extract" / "assignments.jsonl").write_text(
+        "".join(a.model_dump_json() + "\n" for a in records)
+    )
+    page = build_page(parse_run(directory))
+    assert [(j.speaker, j.column) for j in page.jobs if j.stage == "SEG"] == [
+        ("系统", 0),
+        ("用户", 1),
+        ("系统", 1),
+        ("AI", 2),
+    ]
+    assert [j.id for j in page.jobs if j.stage == "L1"] == ["push:push"]
+    assert page.graphs[3].nodes["O001"]["origin"] == "system"
+    loaded = load_block(directory)
+    assert loaded.block.intent_candidates == {
+        "user": ["I002"],
+        "ai": ["I004"],
+        "system": ["I001", "I003"],
+    }
+    assert [e.text for e in seam_window(loaded, loaded)] == [
+        "【AI】\nDone.",
+        "【用户】\nGo.",
+        "【系统】\nready",
+    ]

@@ -1,4 +1,4 @@
-"""Cut a speech (a user message or what the AI said to the user) into segments with an LLM-driven pointer.
+"""Cut user or AI speech and standing system rules into segments with an LLM-driven pointer.
 
 The model never reports offsets: each call shows the whole message split at the
 pointer and asks for the intents of the next segment plus the segment's closing
@@ -8,10 +8,8 @@ excerpt code checks against the located segment, and whether the speaker said it
 the model inferred it, so the main loop takes speech segments' intents from here and
 does not ask call A for them.
 
-The prompt also carries the window before the message (intent_aligner.window) and
-the header of intent graphs built so far; the main loop asks for one segment at a
-time, so each sees the nodes the speech's earlier segments registered. The graphs
-are not charged to the prompt budget.
+Each segment sees the graphs built so far. Speech also sees the conversation
+window. A rule section has its own heading context and never opens a round.
 
 A segment the model cannot place, or a message whose window does not fit, becomes
 one `needs_review` segment running to the end of the body, so the segments of every
@@ -39,7 +37,7 @@ from intent_aligner.llm import (
     TruncatedReply,
     capped_review,
 )
-from intent_aligner.units import SPEAKER_NAMES, Item, Speech
+from intent_aligner.units import SPEAKER_NAMES, Item, Segmentable, SystemRules
 from intent_aligner.window import PROMPT_BUDGET, Count, Digests, ToolCompression, window_text
 
 MAX_ATTEMPTS = 4
@@ -50,7 +48,7 @@ FEEDBACK_ROOM = 2_000
 _SEG_TASK = "把对话里的一次发言按意图切成连续的段落"
 
 _SEG_INTRO = f"""\
-发言可能是用户说的，也可能是 AI 对用户说的，<说话的一方> 写明是谁。<header> 的 graphs 是到目前为止每个 topic 的意图图谱（键是 topic 编号），用它看清说话的一方在接着做哪件事，指代的是哪个已有意图。<此前的对话> 是这次发言之前的对话，其中每一轮的工具操作已经压缩成一段概括（【AI 的工具操作】）；它只用来理解说话的一方在回应什么、指的是什么，不切分它。要切的发言分成两部分：<已处理> 是前面已经切好的文本，<剩余> 是还没有切的文本。你只确定下一段，它从 <剩余> 的第一个字符开始，到哪里结束由你判断。{EVIDENCE_NOTE}"""
+发言可能是用户说的、AI 对用户说的，或系统给出的常驻规则，<说话的一方> 写明是谁。<header> 的 graphs 是到目前为止每个 topic 的意图图谱（键是 topic 编号），用它看清说话的一方在接着做哪件事，指代的是哪个已有意图。有 <此前的对话> 时，它是这次发言之前的对话，其中每一轮的工具操作已经压缩成一段概括（【AI 的工具操作】）；它只用来理解说话的一方在回应什么、指的是什么，不切分它。要切的发言分成两部分：<已处理> 是前面已经切好的文本，<剩余> 是还没有切的文本。你只确定下一段，它从 <剩余> 的第一个字符开始，到哪里结束由你判断。{EVIDENCE_NOTE}"""
 
 _SEG_CONTEXT = """\
 一段是一串连续的文本，其中表达的意图集合保持不变；意图集合一变，这一段就结束。一个句子可以被切成几段，几句话也可以是一段。本身没有意图的内容（客套话、粘贴进来的材料、日志、表格、图片标记 [Image #N]）归入用到它、说明它或回应它的那一段，不单独成段。"""
@@ -118,7 +116,7 @@ class Segment(BaseModel):
 
 
 class MessageSegments(BaseModel):
-    """One line of the segments file: the segments of a speech made since its last line."""
+    """One line of the segments file: the next segments of a speech or rule section."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -182,10 +180,12 @@ def _around(rest: str, i: int, length: int) -> str:
     )
 
 
-def build_prompt(header: str, window: str, message: Speech, start: int, feedback: str) -> str:
+def build_prompt(header: str, window: str, message: Segmentable, start: int, feedback: str) -> str:
     """The header, the window, the speaker, the speech split at the pointer, its images, and any retry feedback."""
     parts = [
-        f"<此前的对话>\n{window}\n</此前的对话>",
+        f"<规则来源>\n{message.name}\n{message.heading}\n</规则来源>"
+        if isinstance(message, SystemRules)
+        else f"<此前的对话>\n{window}\n</此前的对话>",
         f"<说话的一方>\n{SPEAKER_NAMES[message.speaker]}\n</说话的一方>",
         f"<已处理>\n{message.body[:start]}\n</已处理>",
         f"<剩余>\n{message.body[start:]}\n</剩余>",
@@ -198,7 +198,7 @@ def build_prompt(header: str, window: str, message: Speech, start: int, feedback
     return "\n\n".join(parts)
 
 
-def next_segment(header: str, window: str, message: Speech, start: int, ask: Ask) -> Segment:
+def next_segment(header: str, window: str, message: Segmentable, start: int, ask: Ask) -> Segment:
     """The segment at the pointer `start`; `ask` sends one prompt and returns the reply text.
 
     A reply whose thinking reached the cap is judged like any other; one that places a
@@ -242,7 +242,10 @@ def next_segment(header: str, window: str, message: Speech, start: int, ask: Ask
                 "并且按原文的先后顺序排列。"
             )
             continue
-        segment = Segment(start=start, end=end, text=text, intents=answer.intents, attempts=attempt)
+        intents = answer.intents
+        if isinstance(message, SystemRules):
+            intents = [i.model_copy(update={"done_when_said": False}) for i in intents]
+        segment = Segment(start=start, end=end, text=text, intents=intents, attempts=attempt)
         if capped is None:
             return segment
         return segment.model_copy(update={"capped_reviews": [capped_review(capped)]})
@@ -255,7 +258,7 @@ def next_segment(header: str, window: str, message: Speech, start: int, ask: Ask
     return review_segment(message, start, attempt)
 
 
-def review_segment(message: Speech, start: int, attempts: int) -> Segment:
+def review_segment(message: Segmentable, start: int, attempts: int) -> Segment:
     """The rest of the body from `start` as one segment for a human to look at."""
     return Segment(
         start=start,
@@ -281,7 +284,7 @@ def message_window(
 ) -> str:
     """The window for segmenting items[index], sized so the longest prompt still fits."""
     message = items[index]
-    assert isinstance(message, Speech)
+    assert isinstance(message, Segmentable)
     base = build_prompt(header, "", message, start, "")
     rest = max(
         count(SYSTEM_PROMPT) + count(base),

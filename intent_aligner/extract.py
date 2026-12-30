@@ -1,23 +1,22 @@
 """The main loop of trajectory extraction: the pointer, call T, the intents and the stores.
 
-The pointer walks the units of a conversation in timeline order, each speech
-(a user message or an AI text) replaced by its segments (intent_aligner.segment).
-A tool result takes the topic of the call that produced it; every
-other unit goes to call T, which picks a registered topic or opens a new one.
+The pointer visits user and AI speech and standing system rules one segment at
+a time. Call T picks a topic for each unit except tool results, which inherit
+their call's topic, and later segments of a rule, which inherit the section's
+first assignment even after a restart.
 
-A unit on the intent path then gets its intents: a speech segment's from segmentation,
+A unit on the intent path then gets its intents: a text segment's from segmentation,
 a tool call's from level-1 compression, a user signal's from call A. Call B matches
 intents against the registry entries of the same actor; call G files each tool-call intent under
 an aggregate, the only form tool calls take in the graph, and call L matches it
 against that aggregate's tool-call intents, so a repeated one keeps its id. The code gives new nodes
 global ids, and the unit's span goes into the topic's store (intent_aligner.store).
-Call C then links the unit's intents to the topic's nodes. An observation goes to call
+Call C links the acting unit's intents to the topic's nodes. Rules skip C. An observation goes to call
 D. A tool result is paired with its call outside the graph and updates the observation
-node of the call's aggregate, one node per aggregate. A pushed observation that neither
-satisfies nor blocks an intent stays pending: call C is offered its raw text as a
-triggers candidate, inside the window or not, and it gets a node only when C picks it.
+node of the call's aggregate, one node per aggregate. Every pushed observation gets a node, with or without edges.
+Call D judges outcomes only for non-standing intents and aggregates.
 
-Tool work enters the window as level-1 digests, one per tool call and result. When a
+Tool work and pushed observations enter the window as level-1 digests. When a
 prompt would not fit, the oldest tool records of the window become one passage, batch by
 batch until it fits, so the newer records stay one by one. Call G alone also sees what
 follows its unit (window.render_following), because an aggregate names what a run of
@@ -30,7 +29,7 @@ A run writes these files under --out:
     tool_compressions.jsonl  one line per passage that replaced tool records of the window
     topics.yaml            the topic list (format in docs/public/storage.md)
     topics/<id>.yaml       one store per topic; topics/unassigned.yaml for units without one
-    run.log                new topics, intentless speeches and needs_review units
+    run.log                new topics, intentless speeches or rule sections and needs_review units
 
 topics.yaml and the stores are rebuilt from assignments.jsonl, the only record of
 what the models decided, so they always agree with it.
@@ -39,7 +38,7 @@ Usage: python -m intent_aligner.extract MERGED.jsonl --digests DIGESTS.jsonl
            --segments SEGMENTS.jsonl --backend codex --model gpt-6.1-sol
            [--window-rounds 2] --out DIR
 The digests (intent_aligner.compress) must cover the whole conversation. The main loop
-cuts each speech when it reaches it, with the graphs built so far, and appends to --segments.
+cuts each speech or rule section when it reaches it, with the graphs built so far, and appends to --segments.
 
 When the graph leaves no room for even one round, the rest of the session becomes a new
 part (intent_aligner.parts) whose graph starts empty: it is written next to the --out
@@ -122,7 +121,6 @@ from intent_aligner.store import (
     IntentNode,
     ObservationNode,
     ObservationSource,
-    PendingObservation,
     SpanIntent,
     Stores,
     completed,
@@ -132,9 +130,12 @@ from intent_aligner.store import (
 )
 from intent_aligner.units import (
     SPEAKER_NAMES,
+    Actor,
     Item,
     Observation,
+    Segmentable,
     Speech,
+    SystemRules,
     ToolCall,
     UserSignal,
     conversation_units,
@@ -177,9 +178,9 @@ _T_INTRO = """\
 topic 是对话里一件独立的事情。一个 session 里可以穿插几件互不相干的事，一件事也可以延续好几个 session。"""
 
 _T_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表（编号和标题）；graphs 是每个 topic 的意图图谱，键是 topic 编号，nodes 是已经登记的意图、聚合和观测，edges 是它们之间的依赖；unit 是当前单元的类型、发出者和时间，发言段落还有它在发言正文里的字符区间 chars。发言段落的 unit_intents 列出切分时提取的意图，尚未分配图谱节点编号。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表（编号和标题）；graphs 是每个 topic 的意图图谱，键是 topic 编号，nodes 是已经登记的意图、聚合和观测，edges 是它们之间的依赖；unit 是当前单元的类型、发出者和时间，发言段落还有它在发言正文里的字符区间 chars。发言段落的 unit_intents 列出切分时提取的意图，尚未分配图谱节点编号。系统规则按整节判断，name 和 heading 标明来源和标题路径。{EVIDENCE_NOTE}
 
-<此前的对话> 是当前单元之前的对话。更早的轮次里，AI 的工具操作压成了每轮一段概括（【AI 的工具操作】）；当前这一轮已经发生的工具调用和工具结果逐条列出，每条是一句概括（【AI 的工具调用】【工具结果】）。
+有 <此前的对话> 时，它是当前单元之前的对话。更早的轮次里，AI 的工具操作压成了每轮一段概括（【AI 的工具操作】）；当前这一轮已经发生的工具调用和工具结果逐条列出，每条是一句概括（【AI 的工具调用】【工具结果】）。
 
 <当前单元> 是要判断的单元。发言段落给出整次发言，用 <当前段落> 和 </当前段落> 标出要判断的那一段；工具调用给出它的意图和操作对象的概括。"""
 
@@ -243,9 +244,9 @@ _B_TASK = "判断对话里一个单元的每个意图是这个 topic 已经登�
 _B_INTRO = ""
 
 _B_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个单元所属的 topic；unit 是这个单元的类型、发出者和时间；graph 是这个 topic 的意图图谱，nodes 是已经登记的意图（编号、发出者、标准文本），也就是注册表，edges 是它们之间的关系；candidates 是可以回答的已有编号，只包含和这个单元同一发出者、状态为待完成的意图，因为用户的意图只和用户的意图比较，AI 的意图只和 AI 的意图比较。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个单元所属的 topic；unit 是这个单元的类型、发出者和时间；graph 是这个 topic 的意图图谱，nodes 是已经登记的意图（编号、发出者、标准文本），也就是注册表，edges 是它们之间的关系；candidates 是可以回答的已有编号，只包含和这个单元同一发出者的待完成意图或常驻规则。{EVIDENCE_NOTE}
 
-<此前的对话> 是这个单元之前的对话。<当前单元> 是这个单元：发言段落给出整次发言，用 <当前段落> 和 </当前段落> 标出这一段；工具调用给出它的意图和操作对象的概括。<本单元的意图> 按顺序列出这个单元的每个意图：编号、文本和原文依据。"""
+有 <此前的对话> 时，它是这个单元之前的对话。<当前单元> 给出整次发言或整节系统规则，用 <当前段落> 和 </当前段落> 标出这一段。<本单元的意图> 按顺序列出这个单元的每个意图：编号、文本和原文依据。"""
 
 B_SYSTEM_PROMPT = answer_prompt(
     _B_TASK,
@@ -266,7 +267,7 @@ _G_INTRO = """\
 底层意图是具体操作，比如读某个文件的某几行；意图聚合说明一串操作合起来在做什么，它和发言的意图在同一个层级，比如“调查 example-project 的文档和目录结构”“搭建音频分析环境”。"""
 
 _G_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个工具调用所属的 topic；unit 是这个单元的类型和时间；graph 是这个 topic 的意图图谱，type 为 intent 的节点是用户或 AI 发言的意图（actor 说明是谁），type 为 aggregate 的节点是已有的意图聚合，label 是它们的标准文本；candidates 是可以回答的已有聚合编号，只包含待完成的聚合，可以是空列表。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个工具调用所属的 topic；unit 是这个单元的类型和时间；graph 是这个 topic 的意图图谱，type 为 intent 的节点是用户、AI 或系统的意图（actor 说明是谁），type 为 aggregate 的节点是已有的意图聚合，label 是它们的标准文本；candidates 是可以回答的已有聚合编号，只包含待完成的聚合，可以是空列表。{EVIDENCE_NOTE}
 
 <此前的对话> 是这个工具调用之前的对话。<当前单元> 是这个工具调用的意图和操作对象的概括。<本单元的意图> 按顺序列出这个调用的每个底层意图：编号、文本和原文依据。<此后的对话> 是这个工具调用之后接着发生的事，用来看清这个操作最终是为了做成什么；要回答的只有 <本单元的意图> 里的意图。"""
 
@@ -360,7 +361,7 @@ _C_TASK = "判断对话里一个单元的意图和这个 topic 的其他节点�
 _C_INTRO = ""
 
 _C_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个单元所属的 topic；unit 是这个单元的类型、发出者和时间；graph 是这个 topic 的意图图谱，nodes 是已有节点（intent 是用户或 AI 的意图，actor 说明是谁，aggregate 是工具操作的意图聚合，observation 是环境推送的观测，aggregate_observation 是一个聚合到目前为止的观测），edges 是已有的边；unit_intents 是这个单元的意图或聚合（编号和文本）；candidates 是可以连接的节点，其中字符串是图谱里的编号，带 id 和 text 的对象是还没有建节点的观测，text 是观测原文；relations 是可以使用的关系，from 和 to 说明两端的节点种类，intent 既指用户或 AI 的意图，也指聚合。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个单元所属的 topic；unit 是这个单元的类型、发出者和时间；graph 是这个 topic 的意图图谱，nodes 是已有节点（intent 是用户、AI 或系统的意图，actor 说明是谁，aggregate 是工具操作的意图聚合，observation 是环境推送的观测，aggregate_observation 是一个聚合到目前为止的观测），edges 是已有的边；unit_intents 是这个单元的意图或聚合（编号和文本）；candidates 是可以连接的图谱节点编号；relations 是可以使用的关系，from 和 to 说明两端的节点种类，intent 既指用户、AI 或系统的意图，也指聚合。{EVIDENCE_NOTE}
 
 <此前的对话> 是这个单元之前的对话。<当前单元> 是这个单元：发言段落给出整次发言，用 <当前段落> 和 </当前段落> 标出这一段；工具调用给出它的意图和操作对象的概括。"""
 
@@ -372,7 +373,7 @@ _C_ANSWER = answer_prompt(
 回答 edges：每条关系一项，没有关系时是空列表。每条边的两端必须有一端在 unit_intents 里，另一端在 candidates 里。每项回答四项：
 - from、to：起点和终点的编号。
 - relation：关系类型，含义见 relations。
-- evidence：这条关系的依据，从 <当前单元>、<此前的对话>、<展开的工具记录> 或 candidates 里新观测的 text 原样摘录。可以用 … 省略中间的部分，但被 … 分开的每个片段都必须原样出现，并且按原文的先后顺序排列。摘录须足以唯一定位出处；相同文字出现多次时多摘一些上下文。
+- evidence：这条关系的依据，从 <当前单元>、<此前的对话> 或 <展开的工具记录> 原样摘录。可以用 … 省略中间的部分，但被 … 分开的每个片段都必须原样出现，并且按原文的先后顺序排列。摘录须足以唯一定位出处；相同文字出现多次时多摘一些上下文。
 """,
 )
 
@@ -428,7 +429,7 @@ _D_TASK = "判断环境返回的一个观测对已有的意图有什么影响"
 _D_INTRO = ""
 
 _D_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个观测所属的 topic；unit 是这个观测的类型和时间；graph 是这个 topic 的意图图谱；candidates 是可以回答的意图或聚合编号；relations 是可以使用的关系。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个观测所属的 topic；unit 是这个观测的类型和时间；graph 是这个 topic 的意图图谱；candidates 是可以回答的意图或聚合编号，不含系统常驻规则；relations 是可以使用的关系。{EVIDENCE_NOTE}
 
 <此前的对话> 是这个观测之前的对话。<当前单元> 是这个观测。"""
 
@@ -496,18 +497,20 @@ D_SUMMARY_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-UnitKind = Literal["user_segment", "ai_segment", "user_signal", "tool_call", "observation"]
+UnitKind = Literal[
+    "user_segment", "ai_segment", "system_segment", "user_signal", "tool_call", "observation"
+]
 
 
 @attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
-class SpeechSegment:
-    """One segment of a speech; the pointer visits it in place of the whole speech."""
+class TextSegment:
+    """One segment of a speech or a section of standing rules."""
 
-    speech: Speech
+    item: Segmentable
     segment: Segment
 
 
-Unit = SpeechSegment | UserSignal | ToolCall | Observation
+Unit = TextSegment | UserSignal | ToolCall | Observation
 
 
 class UnitRef(BaseModel):
@@ -545,15 +548,12 @@ class UnitIntent(BaseModel):
 
 
 class NewObservation(BaseModel):
-    """An observation node this unit built; `item` is the observation's timeline index."""
+    """A standalone observation created at its source unit."""
 
     model_config = ConfigDict(frozen=True)
 
     id: str
-    item: int
     label: str
-    source: ObservationSource
-    needs_review: bool = False
 
 
 class NewAggregateObservation(BaseModel):
@@ -574,10 +574,10 @@ class Assignment(BaseModel):
     from although their thinking reached the cap, so a human checks a unit that went on.
     `attempts` counts call T's calls and is 0 when none was made.
     `edges` are the edges this unit set up, their spans filled in when the stores are
-    folded. `observations` are the nodes it built: its own, or those its triggers edges
-    pointed at. `aggregate_observations` update the nodes of a tool result's aggregates,
-    and `tool_result` is the text paired with its call. `pending_text` is call D's summary
-    of an observation left without a node, and `placeholder` marks a whole speech without intents.
+    folded. `observations` holds the standalone node for a push or failed result.
+    `aggregate_observations` update the nodes of a tool result's aggregates,
+    and `tool_result` is the text paired with its call. `placeholder` marks a whole
+    speech or rule section without intents.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -594,7 +594,6 @@ class Assignment(BaseModel):
     observations: list[NewObservation] = Field(default_factory=list)
     aggregate_observations: list[NewAggregateObservation] = Field(default_factory=list)
     tool_result: str | None = None
-    pending_text: str | None = None
     placeholder: bool = False
 
 
@@ -749,14 +748,11 @@ def walk(
             round_start = index
         if index < start:
             continue
-        if isinstance(item, Speech):
+        if isinstance(item, Segmentable):
             if item.source.uuid not in segments:
-                raise ValueError(
-                    f"Speech {item.source.uuid} has no segments; run "
-                    "intent_aligner.segment on the whole conversation first."
-                )
+                raise ValueError(f"Item {item.source.uuid} has no segments; run extraction first.")
             for segment in segments[item.source.uuid]:
-                unit = SpeechSegment(speech=item, segment=segment)
+                unit = TextSegment(item=item, segment=segment)
                 yield _Step(unit=unit, index=index, round_start=round_start)
         else:
             yield _Step(unit=item, index=index, round_start=round_start)
@@ -768,26 +764,25 @@ def walk_so_far(
     """The units a run has reached: those before the first one still lacking its segments or digest."""
     reached: list[Item] = list(items[:start])
     for item in items[start:]:
-        if isinstance(item, Speech) and item.source.uuid not in segments:
+        if isinstance(item, Segmentable) and item.source.uuid not in segments:
             break
         if isinstance(item, ToolCall) and item.tool_use_id not in digests.calls:
             break
-        if (
-            isinstance(item, Observation)
-            and item.tool_use_id is not None
-            and item.tool_use_id not in digests.results
-        ):
-            break
+        if isinstance(item, Observation):
+            available = digests.pushed if item.tool_use_id is None else digests.results
+            if item.digest_key not in available:
+                break
         reached.append(item)
     return list(walk(reached, segments, start))
 
 
 def unit_ref(unit: Unit) -> UnitRef:
     """The UnitRef of `unit`."""
-    if isinstance(unit, SpeechSegment):
+    if isinstance(unit, TextSegment):
         chars = (unit.segment.start, unit.segment.end)
-        speech_kind: UnitKind = "user_segment" if unit.speech.speaker == "user" else "ai_segment"
-        return UnitRef(kind=speech_kind, uuid=unit.speech.source.uuid, chars=chars)
+        return UnitRef.model_validate(
+            {"kind": f"{unit.item.speaker}_segment", "uuid": unit.item.source.uuid, "chars": chars}
+        )
     kind: UnitKind = (
         "user_signal"
         if isinstance(unit, UserSignal)
@@ -824,7 +819,7 @@ def extract_units(
     Units start at items[start] (parts.unit_start); the items before it are only window context.
 
     The units run one at a time because each call sees the graphs built before it, so
-    a speech is cut right before its segments run: every segment missing from
+    a text item is cut right before its segments run: every segment missing from
     `segments` is yielded when made, and added to it. `stores` takes every record, the
     `done` ones replayed first, so it holds the stores as of the last record yielded. A
     compression is yielded before the record whose prompt needed it.
@@ -844,6 +839,7 @@ def extract_units(
         start=start,
     )
     call_topics: dict[str, str | None] = {}
+    section_topics: dict[str, str | None] = {}
     position = 0
 
     def process(step: _Step) -> Iterator[Assignment | ToolCompression]:
@@ -859,10 +855,16 @@ def extract_units(
             into_stores(stores, step, record)
         else:
             window = _Round(in_force=compressions, ask=asks.round)
-            if isinstance(step.unit, SpeechSegment):
+            if isinstance(step.unit, TextSegment):
                 window.capped_reviews.extend(step.unit.segment.capped_reviews)
             CALL_SUBJECT.set(f"unit:{position}")
-            record = _assign(step, ref, context, window, call_topics, asks.topic)
+            if ref.kind == "system_segment" and ref.uuid in section_topics:
+                topic = section_topics[ref.uuid]
+                record = Assignment(unit=ref, topic=topic, attempts=0)
+                if topic is None:
+                    record = _review(record, "Call T could not assign this rule section.")
+            else:
+                record = _assign(step, ref, context, window, call_topics, asks.topic)
             if record.new_title is not None:
                 assert record.topic is not None
                 topics.append((record.topic, record.new_title))
@@ -870,7 +872,7 @@ def extract_units(
                 record = _observe(step, step.unit, record, context, window, asks, stores)
             else:
                 record = _with_intents(step, record, context, window, asks, stores)
-                if record.intents and not record.needs_review:
+                if ref.kind != "system_segment" and record.intents and not record.needs_review:
                     record = _relate(step, record, context, window, asks, stores)
             # A unit built from a capped answer is put up for review like a failed one, but
             # only a failed one has a review_reason.
@@ -884,6 +886,8 @@ def extract_units(
             into_stores(stores, step, record)
             yield from window.fresh
             yield record
+        if ref.kind == "system_segment":
+            section_topics[ref.uuid] = record.topic
         if isinstance(step.unit, ToolCall):
             call_topics[step.unit.tool_use_id] = record.topic
         position += 1
@@ -894,10 +898,10 @@ def extract_units(
             round_start = index
         if index < start:
             continue
-        if isinstance(item, Speech):
-            for made in _speech_segments(index, item, segments, compressions, context, asks):
+        if isinstance(item, Segmentable):
+            for made in _text_segments(index, item, segments, compressions, context, asks):
                 if isinstance(made, Segment):
-                    unit = SpeechSegment(speech=item, segment=made)
+                    unit = TextSegment(item=item, segment=made)
                     yield from process(_Step(unit=unit, index=index, round_start=round_start))
                 else:
                     yield made
@@ -977,7 +981,14 @@ class _ToolRecords:
                     else ""
                 )
                 entries.append(f"{which} 的原文（第 {number} 轮展开{where}）：\n{cut}{more}")
-                sources.append(SourceText(index, "r", cut, begin))
+                item = self.items[index]
+                # A verbatim push in both the window and an expansion has one address.
+                verbatim = (
+                    isinstance(item, Observation)
+                    and item.tool_use_id is None
+                    and self.digests.result(item).summaries == [text]
+                )
+                sources.append(SourceText(index, "d" if verbatim else "r", cut, begin))
         if not entries:
             return "", []
         return "<展开的工具记录>\n" + "\n\n".join(entries) + "\n</展开的工具记录>", sources
@@ -1055,16 +1066,16 @@ def _compact(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def _speech_segments(
+def _text_segments(
     index: int,
-    speech: Speech,
+    item: Segmentable,
     segments: dict[str, list[Segment]],
     compressions: list[ToolCompression],
     context: _Context,
     asks: Asks,
 ) -> Iterator[Segment | MessageSegments | ToolCompression]:
-    """The segments of `speech` in order, each made only when the one before has been processed."""
-    uuid, body = speech.source.uuid, speech.body
+    """The segments of `item` in order, each made only when the one before has been processed."""
+    uuid, body = item.source.uuid, item.body
     if uuid not in segments and not body:
         segments[uuid] = []
         yield MessageSegments(uuid=uuid, segments=[])
@@ -1079,7 +1090,7 @@ def _speech_segments(
         else:
             window = _Round(in_force=compressions, ask=asks.round)
             start = 0 if known is None else known[-1].end
-            segment = _make_segment(index, speech, start, context, window, asks.segment)
+            segment = _make_segment(index, item, start, context, window, asks.segment)
             reviews = [*window.capped_reviews, *segment.capped_reviews]
             segment = segment.model_copy(update={"capped_reviews": reviews})
             yield from window.fresh
@@ -1091,15 +1102,17 @@ def _speech_segments(
 
 
 def _make_segment(
-    index: int, speech: Speech, start: int, context: _Context, window: _Round, ask: Ask
+    index: int, item: Segmentable, start: int, context: _Context, window: _Round, ask: Ask
 ) -> Segment:
-    CALL_SUBJECT.set(f"message:{speech.source.uuid}:{start}")
+    CALL_SUBJECT.set(f"message:{item.source.uuid}:{start}")
     header = text = ""
-    records = _tool_records(index, context)
+    records = _tool_records(index, context) if isinstance(item, Speech) else None
 
     def render(expanded: Mapping[str, int], note: str) -> str:
         nonlocal header, text
-        header = _with_records(_graphs_block(context.stores, expanded), records.shown(expanded)[0])
+        header = _graphs_block(context.stores, expanded)
+        if records is not None:
+            header = _with_records(header, records.shown(expanded)[0])
 
         def fitted(rounds: int) -> str:
             return message_window(
@@ -1115,16 +1128,16 @@ def _make_segment(
             )
 
         text = _within_budget(index, index, context, window, fitted)
-        return build_prompt(header, text, speech, start, "")
+        return build_prompt(header, text, item, start, "")
 
     try:
-        known = _visible_evidence(context.stores) | records.ids
+        known = set() if records is None else _visible_evidence(context.stores) | records.ids
         _, reviews, _ = expand(context.expand["SEG"], render, known)
     except WindowError as error:
         print(f"needs_review: {error}", file=sys.stderr, flush=True)
-        return review_segment(speech, start, 0)
+        return review_segment(item, start, 0)
     window.capped_reviews.extend(f"call SEG {review}" for review in reviews)
-    return next_segment(header, text, speech, start, ask)
+    return next_segment(header, text, item, start, ask)
 
 
 @attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
@@ -1143,7 +1156,7 @@ class _Context:
 
 def _round_low(step: _Step) -> int:
     """Where the round shown before `step` starts; a speech segment opens its round, so none is."""
-    if isinstance(step.unit, SpeechSegment):
+    if isinstance(step.unit, TextSegment):
         return step.index
     return step.round_start or 0
 
@@ -1243,16 +1256,15 @@ def _fitted_prompt(
     system: str,
     head: str,
     window: _Round,
-    tail: str = "",
+    current: str,
 ) -> str:
     """The prompt of one call, compressing tool records first when it would not fit otherwise.
 
-    A tool result calls nothing, so the records it adds are checked at the next unit
-    that does. Raises WindowError when the prompt does not fit even after compressing.
+    Raises WindowError when the prompt does not fit even after compressing.
     """
 
     def fitted(rounds: int) -> str:
-        fitted_prompt = _prompt(step, context, system, head, window.in_force, tail, rounds)
+        fitted_prompt = _prompt(step, context, system, head, window.in_force, current, rounds)
         window.visible_from = window_start(context.items, _round_low(step), rounds)
         return fitted_prompt
 
@@ -1277,11 +1289,19 @@ def _two_stage(
     """
     longer = max(system, EXPANSION_PROMPTS[call], key=context.count)
     records = _tool_records(step.index, context)
+    item = context.items[step.index]
+    if call == "T" and isinstance(item, SystemRules):
+        text = f"【系统】\n{item.body}"
+    else:
+        text = render_unit(step.unit, context.digests)
+    current = f"<当前单元>\n{text}\n</当前单元>"
+    if tail:
+        current = f"{current}\n\n{tail}"
 
     def render(expanded: Mapping[str, int], note: str) -> str:
         budgeted = f"{longer}\n\n{note}"
         shown = _with_records(head(expanded), records.shown(expanded)[0])
-        return _fitted_prompt(step, context, budgeted, shown, window, tail)
+        return _fitted_prompt(step, context, budgeted, shown, window, current)
 
     known = _visible_evidence(context.stores) | records.ids
     expanded, reviews, prompt = expand(context.expand[call], render, known)
@@ -1309,10 +1329,11 @@ def _assign(
                 "graphs": _graphs(context.stores, expanded),
                 "unit_intents": (
                     [intent.model_dump() for intent in unit.segment.intents]
-                    if isinstance(unit, SpeechSegment)
+                    if isinstance(unit, TextSegment) and isinstance(unit.item, Speech)
                     else None
                 ),
             },
+            for_topic=True,
         )
 
     try:
@@ -1413,7 +1434,7 @@ def _with_intents(
         return record
     if record.new_title is not None:
         stores.open_topic(topic)
-    if isinstance(unit, SpeechSegment):
+    if isinstance(unit, TextSegment):
         intents = unit.segment.intents
     elif isinstance(unit, ToolCall):
         digest = context.digests.calls[unit.tool_use_id]
@@ -1456,9 +1477,15 @@ def _with_intents(
             )
         intents = answered
     if not intents:
+        if (
+            isinstance(unit, TextSegment)
+            and isinstance(unit.item, SystemRules)
+            and unit.segment.needs_review
+        ):
+            return _review(record, "Could not locate the end of this rule segment.")
         whole = (
-            isinstance(unit, SpeechSegment)
-            and (unit.segment.start, unit.segment.end) == (0, len(unit.speech.body))
+            isinstance(unit, TextSegment)
+            and (unit.segment.start, unit.segment.end) == (0, len(unit.item.body))
             and not unit.segment.needs_review
         )
         return record.model_copy(update={"placeholder": whole})
@@ -1687,6 +1714,8 @@ def _match_intents(
     new = 0
     for intent, matched in zip(intents, matches, strict=True):
         found = intent.model_dump(exclude={"text"})
+        if actor == "system":
+            found["done_when_said"] = False
         found["evidence"] = locate_quote(intent.evidence, [_intent_source(step)], unique=False)
         if matched.match != NEW and matched.complete:
             if all(r.id != matched.match for r in resolved):
@@ -1699,9 +1728,9 @@ def _match_intents(
     return record.model_copy(update={"intents": resolved})
 
 
-def _actor(unit: Unit) -> Literal["user", "ai"]:
+def _actor(unit: Unit) -> Actor:
     """Who stated the intents of a unit on the intent path outside call G."""
-    return unit.speech.speaker if isinstance(unit, SpeechSegment) else "user"
+    return unit.item.speaker if isinstance(unit, TextSegment) else "user"
 
 
 def _unit_nodes(record: Assignment, topic: str, stores: Stores) -> dict[str, dict[str, str]]:
@@ -1717,9 +1746,9 @@ def _unit_nodes(record: Assignment, topic: str, stores: Stores) -> dict[str, dic
 
 def _intent_source(step: _Step) -> SourceText:
     unit = step.unit
-    if isinstance(unit, SpeechSegment):
+    if isinstance(unit, TextSegment):
         start, end = unit.segment.start, unit.segment.end
-        return SourceText(step.index, "r", unit.speech.body[start:end], start)
+        return SourceText(step.index, "r", unit.item.body[start:end], start)
     return SourceText(step.index, "r", raw_text(unit))
 
 
@@ -1731,8 +1760,8 @@ def _relation_sources(step: _Step, context: _Context, window: _Round) -> list[So
         )
     ]
     unit = step.unit
-    if isinstance(unit, SpeechSegment):
-        text = raw_text(unit.speech)
+    if isinstance(unit, TextSegment):
+        text = raw_text(unit.item)
         a, b = unit.segment.start, unit.segment.end
         # The prompt inserts tags at the two boundaries; each shown piece keeps its own offset.
         sources.extend(
@@ -1753,7 +1782,7 @@ def _relate(
     asks: Asks,
     stores: Stores,
 ) -> Assignment:
-    """Call C: the edges of this unit's intents, and a node for each observation they name.
+    """Call C: connect this unit to the other nodes in its topic.
 
     A tool call filed under an aggregate that already has a node is asked only for what
     this step adds (C_STEP_SYSTEM_PROMPT).
@@ -1777,8 +1806,8 @@ def _relate(
     ]
 
     same_speech = set(unit_nodes)
-    if isinstance(step.unit, SpeechSegment):
-        uuid = step.unit.speech.source.uuid
+    if isinstance(step.unit, TextSegment):
+        uuid = step.unit.item.source.uuid
         same_speech |= {
             i.id
             for span in stores.stores[topic].spans
@@ -1786,25 +1815,13 @@ def _relate(
             for i in span.intents
         }
     linkable = [i for i in known if i not in same_speech]
-    pending = {
-        f"P{index}": p
-        for index, p in stores.pending.items()
-        if p.topic == topic and index < step.index
-    }
-    shown_pending = {
-        handle: displayed_source(int(handle[1:]), context.items[int(handle[1:])], context.digests)[
-            1
-        ]
-        for handle in pending
-    }
-    offered = [{"id": handle, "text": shown.text} for handle, shown in shown_pending.items()]
     more: dict[str, object] = {
         "relations": relations,
         "unit_intents": list(unit_nodes.values()),
     }
 
     def head(expanded: Mapping[str, int]) -> str:
-        return _graph_header(step, context, topic, stores, expanded, [*linkable, *offered], more)
+        return _graph_header(step, context, topic, stores, expanded, linkable, more)
 
     try:
         prompt, expanded_records = _two_stage("C", step, context, window, system, head)
@@ -1813,29 +1830,20 @@ def _relate(
     own_aggregate = {
         i: node.aggregate for i, node in known.items() if isinstance(node, AggregateObservationNode)
     }
-    observations = {i for i, n in known.items() if isinstance(n, _OBSERVATION_NODES)} | set(pending)
-    allowed = {*linkable, *pending}
+    observations = {i for i, n in known.items() if isinstance(n, _OBSERVATION_NODES)}
+    allowed = set(linkable)
     # An aggregate is the AI's side too: acting on what the user said is a way of answering it.
-    speakers: dict[str, Literal["user", "ai"]] = {
+    speakers: dict[str, Actor] = {
         i: n.actor if isinstance(n, IntentNode) else "ai"
         for i, n in known.items()
         if isinstance(n, IntentNode | AggregateNode)
     }
-    unit_actor = _actor(step.unit) if isinstance(step.unit, SpeechSegment | UserSignal) else "ai"
+    unit_actor = _actor(step.unit) if isinstance(step.unit, TextSegment | UserSignal) else "ai"
     speakers |= {i: unit_actor for i in unit_nodes if i not in speakers}
     sources = _relation_sources(step, context, window)
-    # A pending observation that has left the window is quoted from its candidate text.
-    shown_items = {(s.item, s.source) for s in sources}
     # The prompt shows expanded records after the current unit, but an excerpt's pieces follow
     # the conversation's order, so an expanded record must not count as later than the unit.
-    sources = sorted(
-        [
-            *(s for s in shown_pending.values() if (s.item, s.source) not in shown_items),
-            *sources,
-            *expanded_records,
-        ],
-        key=lambda s: (s.item, s.offset),
-    )
+    sources = sorted(dict.fromkeys([*sources, *expanded_records]), key=lambda s: (s.item, s.offset))
 
     def parse(reply: str) -> list[Edge]:
         got = [
@@ -1852,6 +1860,11 @@ def _relate(
             kinds = tuple("observation" if e in observations else "intent" for e in ends)
             if kinds != (start, end):
                 raise ValueError(f"{edge.relation} 的方向必须是 {start} -> {end}，{ends!r} 不是。")
+            if edge.relation == "responds" and "system" in (
+                speakers[edge.from_],
+                speakers[edge.to],
+            ):
+                raise ValueError(f"responds 只连用户和 AI 之间的相互回应，{ends!r} 中有系统规则。")
             if edge.relation == "responds" and speakers[edge.from_] == speakers[edge.to]:
                 raise ValueError(
                     f"responds 只连用户和 AI 之间的相互回应，{ends!r} 两端都是"
@@ -1869,20 +1882,7 @@ def _relate(
         return _review(
             record, f"call C gave no valid answer in {CALL_ATTEMPTS} attempts: {feedback}"
         )
-    named: dict[str, str] = {}
-    built: list[NewObservation] = []
-    for handle in dict.fromkeys(e.from_ for e in answered if e.from_ in pending):
-        named[handle] = stores.next_observation_id(len(built))
-        built.append(
-            NewObservation(
-                id=named[handle],
-                item=int(handle[1:]),
-                label=pending[handle].text,
-                source=pending[handle].source,
-            )
-        )
-    edges = [e.model_copy(update={"from_": named.get(e.from_, e.from_)}) for e in answered]
-    return record.model_copy(update={"edges": edges, "observations": built})
+    return record.model_copy(update={"edges": answered})
 
 
 def _parse_outcomes(reply: str, candidates: Sequence[str], needs_summary: bool) -> _DAnswer:
@@ -1906,7 +1906,7 @@ def _outcome_edges(
 ) -> list[Edge]:
     """Edges of the answer; one `earlier` already holds keeps the evidence it was first given.
 
-    The address points at the representation D saw, either the pushed observation or its digest.
+    The address points at the representation D saw, the level-1 digest.
     """
     return [
         Edge.model_validate(
@@ -1933,10 +1933,9 @@ def _observe(
     """Call D: which intents the observation shows done or blocked, and where its text goes.
 
     A tool result updates its aggregates' observation nodes, whatever the outcomes. A
-    pushed observation gets a node only with outcomes, else it stays pending. One that
-    cannot be judged still gets a needs_review node, so it is not silently lost.
+    pushed observation always gets a standalone node. A failure keeps the digest on
+    a standalone node marked for review.
     """
-    source = ObservationSource(uuid=unit.source.uuid, tool_use_id=unit.tool_use_id)
     shown = displayed_source(step.index, unit, context.digests)[1]
     known_text = shown.text
     evidence = (Address(step.index, shown.source, 0, len(known_text)),)
@@ -1947,24 +1946,24 @@ def _observe(
     def failed(reason: str) -> Assignment:
         built = NewObservation(
             id=stores.next_observation_id(),
-            item=step.index,
             label=known_text,
-            source=source,
-            needs_review=True,
         )
         return _review(record, reason).model_copy(update={"observations": [built]})
 
-    if unit.tool_use_id is not None:
-        review = context.digests.results[unit.tool_use_id].review_reason
-        if review is not None:
-            window.capped_reviews.append(f"level-1 compression: {review}")
+    review = context.digests.result(unit).review_reason
+    if review is not None:
+        window.capped_reviews.append(f"level-1 compression: {review}")
     topic = record.topic
     if topic is None:
         return failed(record.review_reason or "The tool call that produced this has no topic.")
     if record.new_title is not None:
         stores.open_topic(topic)
+    if not known_text.strip():
+        return failed("The observation has no text to cite.")
     candidates = [
-        i for i, n in stores.topic_nodes(topic).items() if isinstance(n, IntentNode | AggregateNode)
+        i
+        for i, n in stores.topic_nodes(topic).items()
+        if isinstance(n, AggregateNode) or (isinstance(n, IntentNode) and n.actor != "system")
     ]
 
     def judge(
@@ -2005,10 +2004,8 @@ def _observe(
         if isinstance(judged, str):
             return failed(judged)
         text = judged.summary.strip()
-        if not judged.outcomes:
-            return record.model_copy(update={"pending_text": text})
         node_id = stores.next_observation_id()
-        built = NewObservation(id=node_id, item=step.index, label=text, source=source)
+        built = NewObservation(id=node_id, label=text)
         edges = _outcome_edges(node_id, judged, evidence, {})
         return record.model_copy(update={"edges": edges, "observations": [built]})
 
@@ -2053,7 +2050,6 @@ def _review(record: Assignment, reason: str) -> Assignment:
 def into_stores(stores: Stores, step: _Step, record: Assignment) -> None:
     """Register the record's new intents and put the unit's span in its store.
 
-    An observation goes on a node, or waits as a triggers candidate.
     A unit marked needs_review puts its span and new observation nodes up for review.
     """
     unit, topic = step.unit, record.topic
@@ -2061,7 +2057,12 @@ def into_stores(stores: Stores, step: _Step, record: Assignment) -> None:
     if topic is not None and topic not in stores.stores:
         stores.open_topic(topic)
     if isinstance(unit, Observation):
-        _add_observations(stores, topic, record, review)
+        for observation in record.observations:
+            source = ObservationSource(uuid=unit.source.uuid, tool_use_id=unit.tool_use_id)
+            origin = "system" if unit.origin == "tool_result" else unit.origin
+            stores.add_observation(
+                topic, observation.id, observation.label, source, origin, review=review
+            )
         if record.tool_result is not None:
             assert topic is not None and unit.tool_use_id is not None
             stores.add_tool_pair(topic, unit.tool_use_id, record.tool_result)
@@ -2069,12 +2070,6 @@ def into_stores(stores: Stores, step: _Step, record: Assignment) -> None:
             assert topic is not None
             stores.set_aggregate_observation(topic, built.id, built.aggregate, built.label)
         stores.add_edges(topic, record.edges)
-        if record.pending_text is not None:
-            assert topic is not None
-            source = ObservationSource(uuid=unit.source.uuid, tool_use_id=unit.tool_use_id)
-            stores.pending[step.index] = PendingObservation(
-                topic=topic, text=record.pending_text, source=source
-            )
         return
     had_node = set(stores.topic_nodes(topic)) if topic is not None else set()
     aggregates: set[str] = set()
@@ -2095,16 +2090,15 @@ def into_stores(stores: Stores, step: _Step, record: Assignment) -> None:
         SpanIntent(id=i.id, evidence=i.evidence, explicit=i.explicit, note=i.note or None)
         for i in record.intents
     ]
-    if isinstance(unit, SpeechSegment):
+    if isinstance(unit, TextSegment):
         segment = unit.segment
-        span = stores.add_speech_text(
-            topic, unit.speech, (segment.start, segment.end), spans, review or segment.needs_review
+        span = stores.add_segment(
+            topic, unit.item, (segment.start, segment.end), spans, review or segment.needs_review
         )
     elif isinstance(unit, UserSignal):
         span = stores.add_user_signal(topic, unit, spans, review)
     else:
         span = stores.add_tool_call(topic, unit, step.index, spans, frozenset(aggregates), review)
-    _add_observations(stores, topic, record, review)
     details = [
         Edge.model_validate(
             {"from": i.id, "to": i.details_of, "relation": "serves", "evidence": i.evidence}
@@ -2129,21 +2123,13 @@ def _via(edge: Edge, record: Assignment, stepped: set[str]) -> list[str] | None:
     return None
 
 
-def _add_observations(stores: Stores, topic: str | None, record: Assignment, review: bool) -> None:
-    for built in record.observations:
-        stores.add_observation(
-            topic, built.id, built.label, built.source, review=review or built.needs_review
-        )
-        stores.pending.pop(built.item, None)
-
-
 def _graph_header(
     step: _Step,
     context: _Context,
     topic: str,
     stores: Stores,
     expanded: Mapping[str, int],
-    candidates: Sequence[object] | None = None,
+    candidates: Sequence[str] | None = None,
     more: dict[str, object] | None = None,
 ) -> str:
     """The current graph and candidates, with other topics visible for context."""
@@ -2163,35 +2149,43 @@ def _prompt(
     system: str,
     head: str,
     in_force: Sequence[ToolCompression],
-    tail: str,
+    current: str,
     rounds: int,
 ) -> str:
     """The prompt of one call for `step`; raises WindowError when the window does not fit.
 
-    The window ends right before this unit, so the unit sees what led to it but not how
-    its round ended. `tail` follows the current unit; `system` only counts against the
-    budget.
+    A rule has no window. Other units see the conversation up to this unit.
+    `system` only counts against the budget.
     """
     items, digests, count = context.items, context.digests, context.count
-    current = f"<当前单元>\n{render_unit(step.unit, digests)}\n</当前单元>"
-    if tail:
-        current = f"{current}\n\n{tail}"
+    item = items[step.index]
     room = PROMPT_BUDGET - count(system) - count(head) - count(current) - FEEDBACK_ROOM
     window = window_text(
         items, _round_low(step), step.index, digests, in_force, room, count, rounds
     )
+    if isinstance(item, SystemRules):
+        return f"{current}\n\n{head}"
     return f"<此前的对话>\n{window}\n</此前的对话>\n\n{current}\n\n{head}"
 
 
-def _header(unit: Unit, topics: Sequence[tuple[str, str]], extra: dict[str, object]) -> str:
+def _header(
+    unit: Unit,
+    topics: Sequence[tuple[str, str]],
+    extra: dict[str, object],
+    *,
+    for_topic: bool = False,
+) -> str:
     ref = unit_ref(unit)
-    source = unit.speech.source if isinstance(unit, SpeechSegment) else unit.source
+    source = unit.item.source if isinstance(unit, TextSegment) else unit.source
     actor = {
         "user_segment": "user",
         "ai_segment": "ai",
+        "system_segment": "system",
         "user_signal": "user",
         "tool_call": "ai",
     }.get(ref.kind, "environment")
+    if isinstance(unit, Observation) and unit.origin == "system":
+        actor = "system"
     described: dict[str, object] = {
         "kind": ref.kind,
         "actor": actor,
@@ -2200,6 +2194,10 @@ def _header(unit: Unit, topics: Sequence[tuple[str, str]], extra: dict[str, obje
     }
     if ref.chars is not None:
         described["chars"] = list(ref.chars)
+    if isinstance(unit, TextSegment) and isinstance(unit.item, SystemRules):
+        described.update(name=unit.item.name, heading=unit.item.heading)
+        if for_topic:
+            described["chars"] = [0, len(unit.item.body)]
     header: dict[str, object] = {
         "topics": [{"id": topic_id, "title": title} for topic_id, title in topics],
         "unit": described,
@@ -2210,15 +2208,15 @@ def _header(unit: Unit, topics: Sequence[tuple[str, str]], extra: dict[str, obje
 
 def render_unit(unit: Unit, digests: Digests) -> str:
     """The unit as the <当前单元> block shows it; a speech segment is marked inside its speech."""
-    if not isinstance(unit, SpeechSegment):
+    if not isinstance(unit, TextSegment):
         return round_entry(unit, digests)
-    body, segment = unit.speech.body, unit.segment
+    body, segment = unit.item.body, unit.segment
     marked = (
         f"{body[: segment.start]}<当前段落>{body[segment.start : segment.end]}"
         f"</当前段落>{body[segment.end :]}"
     )
-    images = "".join(f"\n[图片] {path}" for path in unit.speech.images)
-    return f"【{SPEAKER_NAMES[unit.speech.speaker]}】\n{marked}{images}"
+    images = "".join(f"\n[图片] {path}" for path in unit.item.images)
+    return f"【{SPEAKER_NAMES[unit.item.speaker]}】\n{marked}{images}"
 
 
 def write_topic_files(out: Path, topics: Sequence[TopicEntry], stores: Stores) -> None:
@@ -2250,7 +2248,7 @@ def load_compressions(path: Path, *, snapshot: bool = False) -> list[ToolCompres
 
 
 def load_segments(path: Path, *, snapshot: bool = False) -> dict[str, list[Segment]]:
-    """The segments file, by speech uuid; a speech can span lines, or have none yet."""
+    """Segments by item key. A speech or rule section may span multiple checkpoint lines."""
     segments: dict[str, list[Segment]] = {}
     if not path.exists():
         return segments
@@ -2270,7 +2268,8 @@ def log_lines(assignment: Assignment) -> list[str]:
     if assignment.new_title is not None:
         lines.append(f"new topic {assignment.topic}: {assignment.new_title} (opened by {where})")
     if assignment.placeholder:
-        lines.append(f"whole speech has no intent, placeholder span: {where}")
+        source = "rule section" if unit.kind == "system_segment" else "speech"
+        lines.append(f"whole {source} has no intent, placeholder span: {where}")
     place = assignment.topic or "unassigned"
     if assignment.review_reason is not None:
         lines.append(f"needs_review in {place}: {where}: {assignment.review_reason}")
@@ -2301,7 +2300,11 @@ def main() -> None:
     while (cut := _run_part(args, merged, out, segments)) is not None:
         directory = next_part_dir(out.parent)
         items = list(conversation_units(merged))
-        cut_index = next(i for i, item in enumerate(items) if item.source.uuid == cut)
+        cut_index = next(
+            i
+            for i, item in enumerate(items)
+            if isinstance(item, Speech) and item.source.uuid == cut
+        )
         lead = items[window_reach(items, cut_index, args.window_rounds)].source.uuid
         merged = write_part(
             merged,

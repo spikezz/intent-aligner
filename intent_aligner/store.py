@@ -3,7 +3,8 @@
 The YAML shape is the one docs/public/storage.md defines; the models below are
 that shape, and the synthetic examples/topic.yaml load through them. The builder
 is a pure fold over the units and their records, so a resumed run rebuilds the same
-stores by replaying assignments.jsonl.
+stores by replaying assignments.jsonl. System intents are standing rules. Every
+pushed observation has a node, including pushes with no edges.
 """
 
 from __future__ import annotations
@@ -14,10 +15,18 @@ from typing import Annotated, Literal
 
 import attrs
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from intent_aligner.evidence import Pointers
-from intent_aligner.units import Item, Speech, ToolCall, UserSignal
+from intent_aligner.units import (
+    Actor,
+    Item,
+    PushedOrigin,
+    Segmentable,
+    SystemRules,
+    ToolCall,
+    UserSignal,
+)
 from intent_aligner.window import Digests, ToolCompression, resolve_address
 
 STORE_HEADER = "# 结构和填写规则见 docs/public/storage.md（路径相对于工具根目录）\n"
@@ -36,7 +45,7 @@ class IntentNode(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     type: Literal["intent"] = "intent"
-    actor: Literal["user", "ai"] = "user"
+    actor: Actor = "user"
     label: str = Field(min_length=1)
     done_when_said: Literal[True] | None = None
 
@@ -74,14 +83,21 @@ class AggregateObservationNode(BaseModel):
 
 
 class ObservationNode(BaseModel):
-    """A pushed observation that moved the trajectory, or one whose extraction failed."""
+    """A system push, a task notification or a tool result that needs review."""
 
     model_config = ConfigDict(frozen=True)
 
     type: Literal["observation"] = "observation"
-    label: str = Field(min_length=1)
+    origin: PushedOrigin
+    label: str
     source: ObservationSource
     needs_review: Literal[True] | None = None
+
+    @model_validator(mode="after")
+    def _label_or_review(self) -> ObservationNode:
+        if not self.label and not self.needs_review:
+            raise ValueError("An empty observation digest requires review.")
+        return self
 
 
 Node = Annotated[
@@ -148,8 +164,8 @@ class Meta(BaseModel):
 class SpanSource(BaseModel):
     """Where a span's content is in the merged conversation.
 
-    A user text or user signal span names its record by `uuid`; a tool call span names
-    its calls by `tool_use_ids`; a rejection also names the rejected call.
+    Text and signals use UUID keys. A rule carries its name and heading path.
+    Tool spans name their calls by id and a rejection names the rejected call.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -157,6 +173,8 @@ class SpanSource(BaseModel):
     merged_file: str
     session: str
     uuid: str | None = None
+    name: str | None = None
+    heading: str | None = None
     tool_use_ids: list[str] | None = None
     tool_use_id: str | None = None
     timestamp: str
@@ -179,7 +197,7 @@ class Span(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str
-    kind: Literal["user_text", "ai_text", "tool_calls", "user_signal"]
+    kind: Literal["user_text", "ai_text", "system_text", "tool_calls", "user_signal"]
     source: SpanSource
     chars: tuple[int, int] | None = None
     text: str
@@ -204,12 +222,17 @@ def load_store(path: Path) -> TopicStore:
 
 def completed(graph: Graph) -> set[str]:
     """The intents done when said and what a satisfies edge points at, which the header shows as done."""
-    said = {
+    satisfied = {edge.to for edge in graph.edges if edge.relation == "satisfies"}
+    return {
         node_id
         for node_id, node in graph.nodes.items()
-        if isinstance(node, IntentNode) and node.done_when_said
+        if (isinstance(node, AggregateNode) and node_id in satisfied)
+        or (
+            isinstance(node, IntentNode)
+            and node.actor != "system"
+            and (node.done_when_said or node_id in satisfied)
+        )
     }
-    return said | {e.to for e in graph.edges if e.relation == "satisfies"}
 
 
 def graph_with_status(
@@ -230,7 +253,9 @@ def graph_with_status(
         by_alias=True, exclude_none=True, exclude={"edges": {"__all__": {"via"}}}
     )
     for node_id, node in data["nodes"].items():
-        if node["type"] in ("intent", "aggregate"):
+        if node.get("actor") == "system":
+            node["status"] = "常驻"
+        elif node["type"] in ("intent", "aggregate"):
             node["status"] = "已完成" if node_id in done else "待完成"
     for edge, original in zip(data["edges"], graph.edges, strict=True):
         evidence_id = evidence_ids[original.evidence]
@@ -293,18 +318,6 @@ class _Call:
     aggregates: frozenset[str]
 
 
-@attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
-class PendingObservation:
-    """A pushed observation without a node, a candidate for a later triggers edge.
-
-    `text` is call D's summary, which becomes the node's label once an edge names it.
-    """
-
-    topic: str
-    text: str
-    source: ObservationSource
-
-
 @attrs.define(slots=True, kw_only=True)
 class Stores:
     """Every store of one run, filled unit by unit; ids are global across topics.
@@ -324,7 +337,6 @@ class Stores:
     digests: Digests = attrs.field(factory=Digests)
     compressions: Sequence[ToolCompression] = attrs.field(factory=tuple)
     evidence_ids: dict[Pointers, str] = attrs.field(factory=dict)
-    pending: dict[int, PendingObservation] = attrs.field(factory=dict)
     _calls: dict[str, _Call] = attrs.field(factory=dict)
     _open_tool_span: _OpenToolSpan | None = None
 
@@ -408,6 +420,7 @@ class Stores:
         node_id: str,
         label: str,
         source: ObservationSource,
+        origin: PushedOrigin,
         *,
         review: bool,
     ) -> None:
@@ -416,7 +429,9 @@ class Stores:
             raise AssertionError(
                 f"Registering {node_id} when the next id is {self.next_observation_id()}."
             )
-        node = ObservationNode(label=label, source=source, needs_review=True if review else None)
+        node = ObservationNode(
+            label=label, source=source, origin=origin, needs_review=True if review else None
+        )
         self._add_node(topic, node_id, node)
         self.observations += 1
 
@@ -450,7 +465,7 @@ class Stores:
         topic: str,
         node_id: str,
         label: str,
-        actor: Literal["user", "ai"],
+        actor: Actor,
         done_when_said: bool,
     ) -> None:
         """Add speech or signal intent `node_id` to `topic`'s registry; it must be the next global id."""
@@ -458,7 +473,11 @@ class Stores:
             raise AssertionError(
                 f"Registering {node_id} when the next id is {self.next_intent_id()}."
             )
-        node = IntentNode(label=label, actor=actor, done_when_said=done_when_said or None)
+        node = IntentNode(
+            label=label,
+            actor=actor,
+            done_when_said=True if done_when_said and actor != "system" else None,
+        )
         self._add_node(topic, node_id, node)
         self.intents += 1
 
@@ -496,19 +515,22 @@ class Stores:
             update={"meta": store.meta.model_copy(update={"graph": graph})}
         )
 
-    def add_speech_text(
+    def add_segment(
         self,
         topic: str | None,
-        message: Speech,
+        message: Segmentable,
         chars: tuple[int, int],
         intents: list[SpanIntent],
         needs_review: bool,
     ) -> str:
-        """A span for one speech segment, returning its id; the last segment of a speech triggers its coverage check."""
+        """Store one segment, checking full coverage at the end of the item."""
         source = self._source(message.source.session, message.source.timestamp.isoformat())
+        source = source.model_copy(update={"uuid": message.source.uuid})
+        if isinstance(message, SystemRules):
+            source = source.model_copy(update={"name": message.name, "heading": message.heading})
         span = self._span(
-            kind="user_text" if message.speaker == "user" else "ai_text",
-            source=source.model_copy(update={"uuid": message.source.uuid}),
+            kind=f"{message.speaker}_text",
+            source=source,
             chars=chars,
             text=message.body[chars[0] : chars[1]],
             intents=intents,
@@ -595,13 +617,13 @@ class Stores:
         self._calls[call.tool_use_id] = _Call(text=call.text, aggregates=aggregates)
         return span.id
 
-    def check_coverage(self, message: Speech) -> None:
+    def check_coverage(self, message: Segmentable) -> None:
         """Raise when the message's spans across all stores do not tile its body exactly."""
         chars = sorted(
             span.chars
             for store in self.stores.values()
             for span in store.spans
-            if span.kind in ("user_text", "ai_text")
+            if span.kind in ("user_text", "ai_text", "system_text")
             and span.source.uuid == message.source.uuid
             and span.chars is not None
         )
@@ -614,9 +636,9 @@ class Stores:
             )
 
     def _adjacent(self, before: int, after: int) -> bool:
-        """No speech or user signal lies between the two timeline items."""
+        """No speech, rule or user signal lies between the two timeline items."""
         return not any(
-            isinstance(item, Speech | UserSignal) for item in self.items[before + 1 : after]
+            isinstance(item, Segmentable | UserSignal) for item in self.items[before + 1 : after]
         )
 
     def _source(self, session: str, timestamp: str) -> SpanSource:

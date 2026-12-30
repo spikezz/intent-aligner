@@ -7,17 +7,17 @@
 <style>
 :root {
   --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #d9d9d4; --signal: #0b6e8a;
-  --I: #4656b8; --A: #0f7d6b; --G: #a86a00; --O: #b3322a; --earlier: #eef2fb; --later: #fbf1e6;
+  --I: #4656b8; --A: #0f7d6b; --S: #9136a6; --G: #a86a00; --O: #b3322a; --earlier: #eef2fb; --later: #fbf1e6;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f98; --line: #3a3a36; --signal: #4dbcd8;
-    --I: #99a6f2; --A: #5fd0b5; --G: #e6ac4b; --O: #ef7f75; --earlier: #1d2433; --later: #33281b;
+    --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75; --earlier: #1d2433; --later: #33281b;
   }
 }
 :root[data-theme="dark"] {
   --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f98; --line: #3a3a36; --signal: #4dbcd8;
-  --I: #99a6f2; --A: #5fd0b5; --G: #e6ac4b; --O: #ef7f75; --earlier: #1d2433; --later: #33281b;
+  --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75; --earlier: #1d2433; --later: #33281b;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 system-ui, "Noto Sans CJK SC", sans-serif; }
@@ -88,9 +88,6 @@ function clip(text) {
   if (lines.length > LINES) { lines.length = LINES; lines[LINES - 1] = lines[LINES - 1].slice(0, -1) + "…"; }
   return lines;
 }
-const kindOf = n => n.type === "intent" ? (n.actor === "ai" ? "A" : "I") : n.type === "aggregate" ? "G" : "O";
-const KIND_NAMES = {I: "用户意图", A: "AI 意图", G: "聚合", O: "观测"};
-
 function blockElements(key, name) {
   const block = PAGE[key], at = id => `${key}:${id}`, elements = [];
   elements.push({group: "nodes", data: {id: key, label: `${name} · 第 ${block.first_item}–${block.last_item} 项`}, classes: "block " + key});
@@ -98,10 +95,13 @@ function blockElements(key, name) {
     const box = at("topic:" + topic);
     elements.push({group: "nodes", data: {id: box, parent: key, label: `${topic} ${g.title}`, full: `${name}的 ${topic}：${g.title}`}, classes: "topic " + key});
     for (const [id, n] of Object.entries(g.nodes)) {
-      const kind = kindOf(n), lines = clip(n.label ?? "");
+      const kind = kindOf(n), title = nodeKindName(n), lines = clip(n.label ?? "");
+      const other = key === "earlier" ? PAGE.later : PAGE.earlier;
+      const candidates = n.type === "intent" ? other.intent_candidates[n.actor] : null;
+      const matches = candidates ? "\n另一块的同角色候选 " + (candidates.join("、") || "无") : "";
       elements.push({group: "nodes", data: {id: at(id), parent: box, kind, color: cssVar("--" + kind),
-        label: `${id} · ${KIND_NAMES[kind]}\n${lines.join("\n")}`, h: 2 * PAD + LINE_PX * (lines.length + 1),
-        full: `${name}的 ${id}（${KIND_NAMES[kind]}）\n${n.label ?? ""}`}, classes: "leaf " + key});
+        label: `${id} · ${title}\n${lines.join("\n")}`, h: 2 * PAD + LINE_PX * (lines.length + 1),
+        full: `${name}的 ${id}（${title}）\n${n.label ?? ""}` + matches}, classes: "leaf " + key});
     }
     for (const e of g.edges)
       elements.push({group: "edges", data: {id: at(`${e.from}->${e.to}:${e.relation}`), source: at(e.from), target: at(e.to), label: e.relation,
@@ -161,7 +161,10 @@ $("relayout").onclick = () => {
   layoutBlocks();
   cy.fit(undefined, 30);
 };
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => cy.style(graphStyle()));
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+  cy.style(graphStyle());
+  cy.nodes(".leaf").forEach(n => n.data("color", cssVar("--" + n.data("kind"))));
+});
 
 /* Each topic is laid out on its own, around its focus when it has one, else in order of appearance as on the run
    replay; a block's topics stack top to bottom and the later block stands right of the earlier one, so the graph

@@ -12,15 +12,18 @@ import pytest
 
 from intent_aligner import units
 from intent_aligner.corpus import TOOL_ROOT
+from intent_aligner.parts import record_line, unit_start, write_part
 from intent_aligner.turns import human_prompts
 from intent_aligner.units import (
     Observation,
+    SystemRules,
     ToolCall,
     UserMessage,
     UserSignal,
     claude_units,
     codex_units,
     conversation_units,
+    rule_sections,
 )
 
 MERGED = sorted((TOOL_ROOT / "corpus" / "merged").glob("claude-*.jsonl"))
@@ -305,12 +308,14 @@ def _system(subtype: str | None, uuid: str = "s1", **fields: Any) -> dict[str, A
 
 def _texts(items: list[units.Item]) -> list[tuple[str, str]]:
     return [
-        (item.kind, item.body if isinstance(item, UserMessage) else item.text) for item in items
+        (item.kind, item.body if isinstance(item, units.Segmentable) else item.text)
+        for item in items
     ]
 
 
 def test_every_attachment_and_subtype_is_classified_once() -> None:
     attachment_classes = [
+        set(units._RULE_ATTACHMENTS),
         units._SETTING_ATTACHMENTS,
         units._EVENT_ATTACHMENTS,
         units._NUDGE_ATTACHMENTS,
@@ -371,7 +376,7 @@ def test_a_deferred_tools_record_without_entries_is_not_a_change(tmp_path: Path)
     ]
 
 
-def test_an_event_is_an_observation_and_a_nudge_is_counted(tmp_path: Path) -> None:
+def test_first_nudge_is_kept_and_repetitions_are_counted(tmp_path: Path) -> None:
     path = _write(
         tmp_path,
         _attachment("todo_reminder", "a1", content=[], itemCount=0),
@@ -383,8 +388,39 @@ def test_an_event_is_an_observation_and_a_nudge_is_counted(tmp_path: Path) -> No
 
     items = list(claude_units(path, nudges))
 
-    assert _texts(items) == [("observation", "critical_system_reminder:\ncontent: stay in scope")]
-    assert nudges == Counter(todo_reminder=2), nudges
+    assert _texts(items) == [
+        ("observation", "todo_reminder:\nitemCount: 0"),
+        ("observation", "critical_system_reminder:\ncontent: stay in scope"),
+    ]
+    assert nudges == Counter(todo_reminder=1), nudges
+
+
+def test_nudges_ignore_changing_counts_but_keep_the_first_of_each_kind_and_session(
+    tmp_path: Path,
+) -> None:
+    merged = _write(
+        tmp_path,
+        _attachment("total_tokens_reminder", "a", tokens=10),
+        _attachment("total_tokens_reminder", "b", tokens=20),
+        _attachment("todo_reminder", "c", itemCount=2),
+        _attachment("total_tokens_reminder", "d", tokens=30),
+        _attachment("todo_reminder", "e", itemCount=3),
+        _attachment("total_tokens_reminder", "f", tokens=40) | {"sessionId": "other"},
+        _attachment("total_tokens_reminder", "g", tokens=50),
+    )
+    nudges: Counter[str] = Counter()
+    items = list(claude_units(merged, nudges))
+    assert _texts(items) == [
+        ("observation", "total_tokens_reminder:\ntokens: 10"),
+        ("observation", "todo_reminder:\nitemCount: 2"),
+        ("observation", "total_tokens_reminder:\ntokens: 40"),
+    ]
+    assert nudges == Counter(total_tokens_reminder=3, todo_reminder=1)
+
+    part = write_part(merged, 2, None, None, tmp_path / "part", None, "test")
+    repeated: Counter[str] = Counter()
+    assert list(claude_units(part, repeated)) == items[1:]
+    assert repeated == Counter(total_tokens_reminder=2, todo_reminder=1)
 
 
 def test_attachments_between_a_message_and_its_image_source_keep_the_image(
@@ -736,3 +772,169 @@ def test_codex_every_message_call_and_output_appears_once(path: Path) -> None:
     kinds = Counter(type(item).__name__ for item in codex_units(path))
 
     assert kinds == expected, f"{kinds!r} vs {expected!r}"
+
+
+def test_rule_sections_keep_the_text_and_ignore_fenced_headings() -> None:
+    intro = "Intro\r\n"
+    section = "# Parent\r\n\r\n## Child ##\r\nRead.\n"
+    section += "````md\n# inside\n```\n## still inside\n````\n"
+    section += "~~~\nTitle\n---\n~~~\n"
+    sibling = "Sibling\n-------\nWrite.\n"
+    text = intro + section + sibling + "# End"
+    assert list(rule_sections(text)) == [
+        ("", intro),
+        ("Parent / Child", section),
+        ("Parent / Sibling", sibling + "# End"),
+    ]
+
+
+def test_empty_rule_sections_join_the_next_body_or_the_last_one_at_eof() -> None:
+    first = "\r\n---\r\n# First\r\nCheck.\r\n"
+    second = "## Group\n\n* * *\n### Next\nRead.\n"
+    tail = "## End\n___\n\nLast\n====\n  - - -\n"
+    text = first + second + tail
+    sections = list(rule_sections(text))
+    assert sections == [("First", first), ("First / Group / Next", second + tail)]
+    assert "".join(body for _, body in sections) == text
+
+
+@pytest.mark.parametrize(
+    "text", ["", "  \r\n\t", "# Only", "Title\n---", "***\n\n___\n", "# A\n---\n## B\n"]
+)
+def test_a_rule_text_without_any_body_yields_nothing(text: str) -> None:
+    assert list(rule_sections(text)) == []
+
+
+def test_long_sections_keep_their_heading_and_prefer_blank_lines() -> None:
+    first = "# Rule\n\n" + "a" * 4000 + "\n \n"
+    rest = "b" * 6001
+    assert list(rule_sections(first + rest)) == [
+        ("Rule", first),
+        ("Rule", rest[:6000]),
+        ("Rule", "b"),
+    ]
+
+
+@pytest.mark.parametrize("tail", ["# End", "***\n", "   \n"])
+def test_splitting_a_long_section_keeps_trailing_markup_with_text(tail: str) -> None:
+    first = "# Rule\n" + "a" * 4_000 + "\n\n"
+    last = "b" * (6_000 - len(first) - 2) + "\n\n" + tail
+    assert list(rule_sections(first + last)) == [("Rule", first), ("Rule", last)]
+
+
+def test_a_separator_after_a_hard_cut_stays_with_the_following_text() -> None:
+    first = "a" * 6_000
+    rest = "\n\n---\n\n" + "b" * 7_000
+    assert list(rule_sections(first + rest)) == [("", first), ("", rest[:6000]), ("", rest[6000:])]
+
+
+def test_a_whole_chunk_of_whitespace_never_becomes_a_rule() -> None:
+    first = "a" * 6_000
+    rest = "\n" * 6_000 + "Read."
+    assert list(rule_sections(first + rest)) == [("", first), ("", rest)]
+
+
+def test_rule_keys_and_deduplication_survive_part_boundaries(tmp_path: Path) -> None:
+    def files(uuid: str, second: str) -> dict[str, Any]:
+        return _attachment(
+            "instructions",
+            uuid,
+            files=[
+                {"path": "A.md", "content": "# First\na\n# Second\n" + second},
+                {"path": "B.md", "content": "# First\na\n"},
+            ],
+        )
+
+    merged = _write(
+        tmp_path,
+        files("a", "b"),
+        files("b", "b"),
+        files("c", "c"),
+        files("d", "b"),
+        files("e", "b") | {"sessionId": "other"},
+        name="claude-demo.jsonl",
+    )
+    items = list(claude_units(merged))
+    assert [(i.name, i.heading) for i in items if isinstance(i, SystemRules)] == [
+        ("A.md", "First"),
+        ("A.md", "Second"),
+        ("B.md", "First"),
+        ("A.md", "Second"),
+        ("A.md", "First"),
+        ("A.md", "Second"),
+        ("B.md", "First"),
+    ]
+    assert len({i.source.uuid for i in items}) == len(items) == 7
+    assert [record_line(merged, i.source.uuid) for i in items] == [0, 0, 0, 2, 4, 4, 4]
+    part = write_part(merged, 1, None, None, tmp_path / "part", None, "test")
+    assert list(claude_units(part)) == items[3:]
+
+
+def test_part_starts_at_the_speech_sharing_a_reminders_record(tmp_path: Path) -> None:
+    merged = _write(tmp_path, _claude_user("u", "<system-reminder>Check</system-reminder>Hi"))
+    part = write_part(merged, 0, None, "u", tmp_path / "part", None, "test")
+    assert unit_start(part, list(claude_units(part))) == 1
+
+
+@pytest.mark.parametrize(
+    ("attachment", "name"),
+    [
+        (
+            _attachment(
+                "instructions",
+                files=[{"path": "A.md", "content": "Rule", "displayPath": "A.md", "changed": True}],
+            ),
+            "A.md",
+        ),
+        (
+            _attachment(
+                "nested_memory",
+                path="B.md",
+                content={"content": "Rule", "type": "Project", "contentDiffersFromDisk": True},
+                parent="A.md",
+            ),
+            "B.md",
+        ),
+        (
+            _attachment(
+                "output_style_instructions",
+                style={"name": "short", "prompt": "Rule", "enabled": False},
+            ),
+            "short",
+        ),
+        (
+            _attachment(
+                "invoked_skills",
+                skills=[{"name": "demo", "content": "Rule", "path": "S.md"}],
+                reason="start",
+            ),
+            "demo",
+        ),
+    ],
+)
+def test_rule_attachments_only_yield_the_rule_text(
+    tmp_path: Path, attachment: dict[str, Any], name: str
+) -> None:
+    path = _write(tmp_path, attachment, attachment | {"uuid": "again"})
+    (section,) = claude_units(path)
+    assert isinstance(section, SystemRules) and section.name == name and section.body == "Rule"
+    assert section.speaker == "system" and section.images == ()
+
+
+def test_rule_entries_without_text_produce_neither_sections_nor_observations(
+    tmp_path: Path,
+) -> None:
+    path = _write(
+        tmp_path,
+        _attachment(
+            "instructions",
+            "a",
+            files=[{"path": "A.md", "content": ""}, {"path": "B.md", "content": "Read."}],
+        ),
+        _attachment("nested_memory", "b", path="C.md", content={"type": "Project"}),
+        _attachment("output_style_instructions", "c", style={"name": "short", "prompt": None}),
+        _attachment("invoked_skills", "d", skills=[{"name": "demo", "content": "  \n"}]),
+    )
+    (section,) = claude_units(path)
+    assert isinstance(section, SystemRules)
+    assert (section.source.uuid, section.name, section.body) == ("a#rule-1", "B.md", "Read.")

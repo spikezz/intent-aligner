@@ -1,9 +1,9 @@
 """The conversation window an LLM call sees around the unit it judges.
 
-Tool calls and results enter the window as their level-1 digests (intent_aligner.compress),
+Tool calls, results and pushed observations enter the window as their level-1 digests (intent_aligner.compress),
 each in its place on the timeline. When a prompt would not fit, the main loop replaces
-the oldest of them by a passage (ToolCompression), so the newer ones stay one by one.
-A round is one speech, by the user or the AI, and everything up to the next speech.
+the oldest tool records by a passage (ToolCompression). Pushes keep their own digests.
+Only user and AI speech open rounds. Standing rules stay out of both windows.
 """
 
 from __future__ import annotations
@@ -21,12 +21,13 @@ from intent_aligner.intent import Intent
 from intent_aligner.jsonl import checkpoint_lines
 from intent_aligner.llm import HIVE_THINKING_BUDGET
 from intent_aligner.units import (
-    AIText,
+    SPEAKER_NAMES,
     Item,
     Observation,
+    Segmentable,
     Speech,
+    SystemRules,
     ToolCall,
-    UserMessage,
     UserSignal,
 )
 
@@ -54,9 +55,8 @@ class CallDigest(BaseModel):
     """A tool call compressed to what it is for and the concrete things it acts on.
 
     `intents` are the call's intents for the main loop as well, so each carries its
-    evidence in the rendered call text. `review_reason` is set when every attempt hit the
-    thinking cap: the digest is the last capped answer, which the main loop uses and
-    puts up for review.
+    evidence in the rendered call text. A valid capped answer carries a
+    `review_reason` into the main loop.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -76,7 +76,7 @@ class CallDigest(BaseModel):
 class ResultDigest(BaseModel):
     """A tool result compressed to one sentence per chunk it was cut into.
 
-    `review_reason` is set as on CallDigest, when some chunk hit the thinking cap on every attempt.
+    `review_reason` is set as on CallDigest, when a chunk used a capped answer.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -87,23 +87,43 @@ class ResultDigest(BaseModel):
     review_reason: str | None = None
 
 
-Digest = Annotated[CallDigest | ResultDigest, Field(discriminator="kind")]
+class PushedDigest(BaseModel):
+    """A system observation or notification, verbatim when short and summarized otherwise."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["pushed"] = "pushed"
+    uuid: str
+    summaries: list[str]
+    review_reason: str | None = None
+
+
+Digest = Annotated[CallDigest | ResultDigest | PushedDigest, Field(discriminator="kind")]
 DIGEST_ADAPTER: TypeAdapter[Digest] = TypeAdapter(Digest)
 
 
 @attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
 class Digests:
-    """The level-1 digests of one conversation, by tool_use_id."""
+    """Level-1 digests keyed by tool id for tool work and by UUID for pushes."""
 
     calls: dict[str, CallDigest] = attrs.field(factory=dict)
     results: dict[str, ResultDigest] = attrs.field(factory=dict)
+    pushed: dict[str, PushedDigest] = attrs.field(factory=dict)
+
+    def result(self, item: Observation) -> ResultDigest | PushedDigest:
+        """Look up the representation used by the window, evidence and call D."""
+        if item.tool_use_id is None:
+            return self.pushed[item.source.uuid]
+        return self.results[item.tool_use_id]
 
     def add(self, digest: Digest) -> None:
         """File `digest` under its kind."""
         if isinstance(digest, CallDigest):
             self.calls[digest.tool_use_id] = digest
-        else:
+        elif isinstance(digest, ResultDigest):
             self.results[digest.tool_use_id] = digest
+        else:
+            self.pushed[digest.uuid] = digest
 
 
 def window_rounds(text: str) -> int:
@@ -157,7 +177,7 @@ def render_items(
     *,
     omit_compressible: bool = False,
 ) -> str:
-    """items[low:index] as window text, each tool call and result as its level-1 digest.
+    """Render the window without rules, with calls and observations as level-1 digests.
 
     The tool records a compression covers are replaced by its passage, put where the
     first of them shows; everything else keeps its place.
@@ -183,6 +203,8 @@ def window_sources(
     placed: set[int] = set()
     for n in range(low, index):
         item = items[n]
+        if isinstance(item, SystemRules):
+            continue
         if is_tool_record(item):
             passage = covering(n, compressions)
             if passage is not None:
@@ -201,30 +223,24 @@ def window_sources(
 
 def raw_text(item: Item) -> str:
     """The item's own text, which `r` evidence ranges index; a speech's image paths follow it."""
-    if isinstance(item, Speech):
+    if isinstance(item, Segmentable):
         return item.body + "".join(f"\n[图片] {path}" for path in item.images)
     return item.text
 
 
 def displayed_source(index: int, item: Item, digests: Digests) -> tuple[str, SourceText]:
-    """The window label and text of items[index]: tool records as `d` digests, the rest `r`."""
+    """The window label and text of items[index]: calls and observations as `d` digests, the rest `r`."""
     if isinstance(item, ToolCall):
         call = digests.calls[item.tool_use_id]
         return "AI 的工具调用", SourceText(
             index, "d", f"{item.name} 意图：{call.purpose} 对象：{call.targets}"
         )
-    if isinstance(item, Observation) and item.tool_use_id is not None:
-        return "工具结果", SourceText(
-            index, "d", " ".join(digests.results[item.tool_use_id].summaries)
-        )
-    if isinstance(item, UserMessage):
-        label = "用户"
-    elif isinstance(item, AIText):
-        label = "AI"
-    elif isinstance(item, UserSignal):
-        label = "用户信号"
-    else:
-        label = "任务通知" if item.origin == "task_notification" else "系统"
+    if isinstance(item, Observation):
+        label = {"tool_result": "工具结果", "task_notification": "任务通知", "system": "系统"}[
+            item.origin
+        ]
+        return label, SourceText(index, "d", " ".join(digests.result(item).summaries))
+    label = "用户信号" if isinstance(item, UserSignal) else SPEAKER_NAMES[item.speaker]
     return label, SourceText(index, "r", raw_text(item))
 
 
@@ -241,7 +257,7 @@ def resolve_address(
     if basis == "r":
         text = raw_text(items[index])
     elif basis == "d":
-        if not is_tool_record(items[index]):
+        if not isinstance(items[index], ToolCall | Observation):
             raise ValueError(f"item {index} has no level-1 digest")
         text = displayed_source(index, items[index], digests)[1].text
     else:
@@ -267,12 +283,17 @@ def render_following(items: Sequence[Item], index: int, digests: Digests, count:
     """
     entries: list[str] = []
     used = 0
-    for item in items[index + 1 : index + 1 + FOLLOWING_ITEMS]:
+    for n in range(index + 1, len(items)):
+        item = items[n]
+        if isinstance(item, SystemRules):
+            continue
         entry = round_entry(item, digests)
         used += count(entry)
         if used > FOLLOWING_BUDGET:
             break
         entries.append(entry)
+        if len(entries) == FOLLOWING_ITEMS:
+            break
     return "\n\n".join(entries)
 
 
@@ -312,14 +333,16 @@ def window_text(
     rounds: int,
 ) -> str:
     """`rounds` rounds before items[low], then items[low:index]; WindowError over `room` tokens."""
-    start = window_start(items, low, rounds)
+    rule = index < len(items) and isinstance(items[index], SystemRules)
+    start = index if rule else window_start(items, low, rounds)
     text = render_items(items, start, index, digests, compressions)
     needed = count(text)
     if needed > room:
         fixed = render_items(items, start, index, digests, compressions, omit_compressible=True)
         error = FixedWindowError if room < 0 or count(fixed) > room else WindowError
+        uuid = items[index].source.uuid if index < len(items) else "end"
         raise error(
-            f"The {rounds}-round window before item {index} ({items[index].source.uuid}) "
+            f"The {rounds}-round window before item {index} ({uuid}) "
             f"needs {needed:,} tokens but only {room:,} are left; mark it needs_review."
         )
     return text

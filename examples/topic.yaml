@@ -5,12 +5,27 @@ meta:
     nodes:
       I001:
         type: intent
+        actor: system
+        label: Always run the demo tests before delivery.
+      I002:
+        type: intent
         actor: user
         label: Run the demo tests.
+      I003:
+        type: intent
+        actor: ai
+        label: Report that the tests passed.
+        done_when_said: true
       G001:
         type: aggregate
         label: Execute the demo test suite.
       O001:
+        type: observation
+        origin: system
+        label: The demo environment is ready.
+        source:
+          uuid: demo-environment
+      O002:
         type: aggregate_observation
         aggregate: G001
         label: All demo tests passed.
@@ -18,12 +33,22 @@ meta:
       - from: G001
         to: I001
         relation: serves
-        span: S002
-        evidence: [[0, r, 0, 19]]
-      - from: O001
-        to: I001
+        span: S003
+        evidence: [[2, r, 0, 19]]
+      - from: G001
+        to: I002
+        relation: serves
+        span: S003
+        evidence: [[2, r, 0, 19]]
+      - from: O002
+        to: I002
         relation: satisfies
-        evidence: [[2, d, 0, 22]]
+        evidence: [[4, d, 0, 22]]
+      - from: I003
+        to: I002
+        relation: responds
+        span: S004
+        evidence: [[5, r, 0, 13]]
   tool_intents:
     G001:
       L001: Run pytest on the demo suite.
@@ -34,6 +59,23 @@ meta:
         result: All demo tests passed.
 spans:
   - id: S001
+    kind: system_text
+    source:
+      merged_file: corpus/merged/claude-demo.jsonl
+      session: demo-session
+      uuid: demo-config#rule-1
+      name: CLAUDE.md
+      heading: Tests
+      timestamp: '2000-01-01T11:58:00+00:00'
+    chars: [0, 50]
+    text: |-
+      # Tests
+      Always run the demo tests before delivery.
+    intents:
+      - id: I001
+        evidence: [[0, r, 8, 50]]
+        explicit: true
+  - id: S002
     kind: user_text
     source:
       merged_file: corpus/merged/claude-demo.jsonl
@@ -43,10 +85,10 @@ spans:
     chars: [0, 19]
     text: Run the demo tests.
     intents:
-      - id: I001
-        evidence: [[0, r, 0, 19]]
+      - id: I002
+        evidence: [[2, r, 0, 19]]
         explicit: true
-  - id: S002
+  - id: S003
     kind: tool_calls
     source:
       merged_file: corpus/merged/claude-demo.jsonl
@@ -56,5 +98,18 @@ spans:
     text: python -m pytest
     intents:
       - id: L001
-        evidence: [[1, r, 0, 16]]
+        evidence: [[3, r, 0, 16]]
+        explicit: true
+  - id: S004
+    kind: ai_text
+    source:
+      merged_file: corpus/merged/claude-demo.jsonl
+      session: demo-session
+      uuid: demo-report
+      timestamp: '2000-01-01T12:02:00+00:00'
+    chars: [0, 13]
+    text: Tests passed.
+    intents:
+      - id: I003
+        evidence: [[5, r, 0, 13]]
         explicit: true

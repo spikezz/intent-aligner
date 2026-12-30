@@ -1,9 +1,9 @@
-"""Compress each tool call and its result, before the main loop runs (level 1).
+"""Compress tool work and pushed observations before the main loop runs (level 1).
 
 The call becomes its intents and what it acts on, the result one sentence per chunk,
-read against the call's intents and full text. A reply whose thinking reached the cap is
-asked again; when no attempt gives an uncapped answer, the last capped answer is kept and
-the digest is marked for review. The call's intents, each with evidence
+read against the call's intents and full text. Each push is an independent job, kept
+verbatim through 600 characters and otherwise summarized by the same chunking pass.
+A valid capped answer is kept and its digest marked for review. The call's intents, each with evidence
 in the call text, are also the intents the main loop records for the call, so it does
 not ask for them again. A call and its result are one job; jobs read nothing of the
 conversation around them and run in parallel.
@@ -58,12 +58,14 @@ from intent_aligner.window import (
     Count,
     Digest,
     Digests,
+    PushedDigest,
     ResultDigest,
     WindowError,
     load_digests,
 )
 
 MAX_ATTEMPTS = 3
+VERBATIM_PUSH_CHARS = 600
 # Room kept free for the retry feedback a second attempt appends.
 FEEDBACK_ROOM = 1_000
 # Every chunk of a result repeats the call's full text, so a call must leave this much
@@ -88,7 +90,7 @@ CALL_SYSTEM_PROMPT = """\
 """
 
 RESULT_SYSTEM_PROMPT = """\
-你在压缩一次工具调用返回的结果，让后面读对话的人不看原文也知道结果说了什么。<调用> 是产生这个结果的那次调用，包括它的意图和原文。<结果> 是返回的原文；结果太长时，<结果> 只是其中一段，会注明是第几段。
+你在压缩工具结果、系统推送或任务通知，让后面读对话的人不看原文也知道它说了什么。工具结果前的 <调用> 是产生它的那次调用，包括意图和原文。<结果> 是观测的原文；结果太长时，<结果> 只是其中一段，会注明是第几段。
 
 回答 summary：<结果> 说了什么，一句话。只保留这个结论直接依据的具体信息，例如决定结论的数值、状态、报错的关键原文；其余细节归纳进结论，不逐项列出。
 """
@@ -143,6 +145,16 @@ class _SummaryAnswer(BaseModel):
     summary: str
 
 
+class _ResultAnswer(_SummaryAnswer):
+    """A result can become a graph label directly."""
+
+    @model_validator(mode="after")
+    def _nonempty(self) -> _ResultAnswer:
+        if not self.summary.strip():
+            raise ValueError("观测的 summary 不能为空。")
+        return self
+
+
 def compress_conversation(
     items: Sequence[Item],
     done: Digests,
@@ -162,7 +174,7 @@ def compress_conversation(
         if isinstance(item, Observation) and item.origin == "tool_result"
     }
     pending = results.keys() - done.results.keys()
-    jobs = [
+    jobs: list[Callable[[], list[Digest]]] = [
         partial(
             _compress_pair, item, results.get(item.tool_use_id), done, ask_call, ask_result, count
         )
@@ -170,6 +182,13 @@ def compress_conversation(
         if isinstance(item, ToolCall)
         and (item.tool_use_id not in done.calls or item.tool_use_id in pending)
     ]
+    jobs.extend(
+        partial(_compress_push, item, ask_result, count)
+        for item in items
+        if isinstance(item, Observation)
+        and item.tool_use_id is None
+        and item.source.uuid not in done.pushed
+    )
     yield from _run_jobs(jobs, done, workers)
 
 
@@ -211,7 +230,8 @@ def _compress_pair(
         digest = _compress_call(call, ask_call, count)
         made.append(digest)
     if result is not None and call.tool_use_id not in done.results:
-        made.append(_compress_result(result, call, digest, ask_result, count))
+        head = f"<调用>\n意图：{digest.purpose}\n原文：\n{call.text}\n</调用>\n\n"
+        made.append(_compress_result(result, head, ask_result, count))
     return made
 
 
@@ -232,15 +252,22 @@ def _compress_call(item: ToolCall, ask: Ask, count: Count) -> CallDigest:
     )
 
 
+def _compress_push(item: Observation, ask: Ask, count: Count) -> list[Digest]:
+    CALL_SUBJECT.set(f"push:{item.source.uuid}")
+    if len(item.text) <= VERBATIM_PUSH_CHARS:
+        return [PushedDigest(uuid=item.source.uuid, summaries=[item.text])]
+    label = "任务通知" if item.origin == "task_notification" else "系统"
+    return [_compress_result(item, f"【{label}】\n", ask, count)]
+
+
 def _compress_result(
-    item: Observation, call: ToolCall, digest: CallDigest, ask: Ask, count: Count
-) -> ResultDigest:
-    head = f"<调用>\n意图：{digest.purpose}\n原文：\n{call.text}\n</调用>\n\n"
+    item: Observation, head: str, ask: Ask, count: Count
+) -> ResultDigest | PushedDigest:
     room = PROMPT_BUDGET - count(RESULT_SYSTEM_PROMPT) - count(head) - FEEDBACK_ROOM - LABEL_ROOM
     if room < MIN_RESULT_ROOM:
         raise LLMError(
-            f"Tool call {call.tool_use_id} leaves {room:,} tokens for each chunk of its result, "
-            f"below {MIN_RESULT_ROOM:,}; check the call's input."
+            f"Observation {item.digest_key} leaves {room:,} tokens for each chunk of its result, "
+            f"below {MIN_RESULT_ROOM:,}; check the input."
         )
     parts = chunks(item.text, room, count)
     summaries = []
@@ -248,15 +275,14 @@ def _compress_result(
     for number, part in enumerate(parts, 1):
         label = f"（第 {number}/{len(parts)} 段）" if len(parts) > 1 else ""
         prompt = f"{head}<结果>{label}\n{part}\n</结果>"
-        answer, review = _ask_until_valid(ask, prompt, _SummaryAnswer, call.tool_use_id)
+        answer, review = _ask_until_valid(ask, prompt, _ResultAnswer, item.digest_key)
         summaries.append(answer.summary)
         if review is not None:
             reviews.append(f"chunk {number}/{len(parts)}: {review}")
-    return ResultDigest(
-        tool_use_id=call.tool_use_id,
-        summaries=summaries,
-        review_reason="; ".join(reviews) or None,
-    )
+    reason = "; ".join(reviews) or None
+    if item.tool_use_id is None:
+        return PushedDigest(uuid=item.source.uuid, summaries=summaries, review_reason=reason)
+    return ResultDigest(tool_use_id=item.tool_use_id, summaries=summaries, review_reason=reason)
 
 
 def summarize_trajectory(
@@ -342,7 +368,7 @@ def _longest_prefix(line: str, room: int, count: Count) -> int:
 
 
 def _ask_until_valid[Answer: BaseModel](
-    ask: Ask, prompt: str, schema: type[Answer], tool_use_id: str, context: str | None = None
+    ask: Ask, prompt: str, schema: type[Answer], key: str, context: str | None = None
 ) -> tuple[Answer, str | None]:
     """The first valid answer, and a review reason when its thinking reached the cap.
 
@@ -364,7 +390,7 @@ def _ask_until_valid[Answer: BaseModel](
             feedback = f"\n\n{TRUNCATED_FEEDBACK}"
         except ValidationError as error:
             feedback = f"\n\n你上一次的回答不符合要求，请重新回答：{error}"
-    raise LLMError(f"No valid digest for {tool_use_id} in {MAX_ATTEMPTS} attempts: {feedback}")
+    raise LLMError(f"No valid digest for {key} in {MAX_ATTEMPTS} attempts: {feedback}")
 
 
 def _until(items: list[Item], uuid: str | None) -> list[Item]:
@@ -382,7 +408,9 @@ def _until(items: list[Item], uuid: str | None) -> list[Item]:
 
 def main() -> None:
     """CLI entry point: compress one merged conversation, appending digests to --out."""
-    parser = argparse.ArgumentParser(description="Compress tool calls and results with an LLM.")
+    parser = argparse.ArgumentParser(
+        description="Compress tool calls and observations with an LLM."
+    )
     parser.add_argument("merged", type=Path)
     parser.add_argument("--backend", choices=["claude", "codex", "hive"], default="hive")
     parser.add_argument("--model", default="qwen38-27b-pool-medium")
