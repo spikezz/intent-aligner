@@ -173,7 +173,8 @@ function graphStyle() {
     {selector: "node", style: {label: "data(label)", "font-size": 11, color: ink, "font-family": 'system-ui, "Noto Sans CJK SC", sans-serif'}},
     {selector: "node.leaf", style: {shape: "round-rectangle", width: NODE_W, height: "data(h)", "background-color": panel, "border-width": 1.5, "border-color": "data(color)",
       "text-wrap": "wrap", "text-max-width": 2000, "text-valign": "center", "text-halign": "center", "text-justification": "left", "line-height": LINE_PX / 11}},
-    {selector: ":parent", style: {"text-valign": "top", "text-halign": "center", "text-margin-y": -6, "font-weight": "bold", padding: 24, "border-width": 1.2, "border-color": muted}},
+    /* A missing image would restyle the children on every paint in Cytoscape 3.30.2. */
+    {selector: ":parent", style: {"background-image": PARENT_IMAGE, "text-valign": "top", "text-halign": "center", "text-margin-y": -6, "font-weight": "bold", padding: 24, "border-width": 1.2, "border-color": muted}},
     {selector: "node.block", style: {"font-size": 15, padding: 40, "border-width": 0}},
     {selector: "node.block.earlier", style: {"background-color": cssVar("--earlier"), "background-opacity": 1}},
     {selector: "node.block.later", style: {"background-color": cssVar("--later"), "background-opacity": 1}},
@@ -224,6 +225,18 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
   cy.nodes(".leaf").forEach(n => n.data("color", cssVar("--" + n.data("kind"))));
 });
 
+function layoutTopic(kids, focusId) {
+  const nodes = kids.map(n => n.data()), edges = innerEdges(nodes, kids.connectedEdges().map(e => e.data()));
+  const {positions, bows} = topicLayout(nodes, edges, focusId);
+  kids.positions(n => positions.get(n.id()));
+  for (const e of edges) {
+    const bow = bows.get(e.id);
+    if (bow === e.bow) continue;
+    const edge = cy.getElementById(e.id);
+    if (bow === undefined) edge.removeData("bow").updateStyle();
+    else edge.data("bow", bow);
+  }
+}
 /* Each topic is laid out on its own, around its focus when it has one, else in order of appearance as on the run
    replay; a block's topics stack top to bottom and the later block stands right of the earlier one, so the graph
    it joins onto stays where it was. */
@@ -231,7 +244,7 @@ function layoutBlock(key, left) {
   let top = 0;
   for (const box of cy.nodes(`node.topic.${key}`)) {
     const kids = box.children();
-    if (!(focus[box.id()] !== undefined && fanLayout(cy, kids, focus[box.id()]))) orderLayout(cy, kids);
+    layoutTopic(kids, focus[box.id()]);
     const b = kids.boundingBox();
     kids.shift({x: left - b.x1, y: top - b.y1});
     top += b.h + TOPIC_GAP;
@@ -241,12 +254,10 @@ function layoutBlock(key, left) {
 function layoutBlocks() {
   /* Hidden boxes keep their room, or they would come back on top of their neighbours. */
   hiddenBoxes?.restore();
-  /* Removing data does not make Cytoscape restyle, so an edge that bowed under the last focus would keep its curve. */
-  cy.edges().removeData("bow").updateStyle();
   const right = layoutBlock("later", layoutBlock("earlier", 0) + BLOCK_GAP);
   const kids = cy.getElementById("standing").children();
   if (kids.length) {
-    if (!focus.standing || !fanLayout(cy, kids, focus.standing)) orderLayout(cy, kids);
+    layoutTopic(kids, focus.standing);
     const b = kids.boundingBox();
     kids.shift({x: (right - b.w) / 2 - b.x1, y: -TOPIC_GAP - b.y2});
   }

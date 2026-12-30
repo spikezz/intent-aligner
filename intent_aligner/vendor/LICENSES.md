@@ -1,12 +1,11 @@
 # 第三方库
 
-回放页面把这三个库原样内联进 HTML，这样页面不联网也能打开。三个库都使用 MIT 许可证。
+回放页面把这两个库原样内联进 HTML，这样页面不联网也能打开。两个库都使用 MIT 许可证。
 
 | 文件 | 库和版本 | 版权 |
 |---|---|---|
 | `cytoscape.min.js` | cytoscape 3.30.2 | Copyright (c) 2016-2024, The Cytoscape Consortium |
 | `dagre.min.js` | dagre 0.8.5 | Copyright (c) 2012-2014 Chris Pettitt |
-| `cytoscape-dagre.js` | cytoscape-dagre 2.5.0 | Copyright (c) 2016-2018, 2020, The Cytoscape Consortium |
 
 MIT License
 

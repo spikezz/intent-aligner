@@ -32,6 +32,7 @@ EXACT_FILES = {
     "docs/public/pitch/index.html",
     "scripts/llm-chat.sh",
     "scripts/privacy_check.py",
+    "scripts/replay_scale.py",
     "examples/sessions.example.yaml",
     "examples/standing.yaml",
     "examples/topic.yaml",
@@ -41,11 +42,13 @@ EXACT_FILES = {
     "cli_tracking/systemd/cli-tracking.timer",
     "intent_aligner/graph_layout.js",
     "intent_aligner/join.html",
+    "intent_aligner/packed_page.js",
     "intent_aligner/replay.html",
     "intent_aligner/undo.js",
     "intent_aligner/vendor/LICENSES.md",
-    "intent_aligner/vendor/cytoscape-dagre.js",
     "intent_aligner/vendor/cytoscape.min.js",
+    # Removed from the tree, but the history scan still meets it.
+    "intent_aligner/vendor/cytoscape-dagre.js",
     "intent_aligner/vendor/dagre.min.js",
 }
 PATTERNS = {

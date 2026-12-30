@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import shutil
+import zlib
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,6 +22,7 @@ from intent_aligner.intent import Intent
 from intent_aligner.join import build_join, load_block, seam_window
 from intent_aligner.live import Snapshots
 from intent_aligner.llm import LLM_HOME
+from intent_aligner.packing import CALL_BLOCK, LINE_CHUNK, pack
 from intent_aligner.replay import (
     RULE_SOURCES,
     Call,
@@ -32,13 +35,9 @@ from intent_aligner.replay import (
     graph_changes,
     graph_view,
     judge,
-    literal_ranges,
-    literal_texts,
     logged_calls,
     parse_run,
     read_exchange,
-    readable,
-    render,
 )
 from intent_aligner.saved_run import CUT_FILE, Cut, SavedRunMismatch
 from intent_aligner.segment import MessageSegments, Segment
@@ -56,7 +55,7 @@ from tests.test_claude_capture import _call as _tool_call
 from tests.test_claude_capture import _result as _tool_result
 from tests.test_compress import _explicit
 from tests.test_extract import _assignments, _new_then_first, _rule_answer
-from tests.test_live import check_browser, make_run
+from tests.test_live import check_browser, make_run, rendered, unpack_page
 from tests.test_segment import _answer, _reviewed, _Script
 from tests.test_units import _attachment, _claude_user, _system, _write
 
@@ -101,8 +100,11 @@ def _empty() -> Conversation:
 
 def test_retry_rejects_the_attempt_before_it_with_its_feedback() -> None:
     calls = [_call("tool:a", "P", 0), _call("tool:a", "P\n\n你上一次的回答不符合要求", 1)]
-    got = [(a.attempt, a.verdict, a.reason, a.feedback_at) for a in judge(calls, _empty())]
-    expected = [(1, "rejected", "你上一次的回答不符合要求", None), (2, "accepted", "", 1)]
+    got = [(a.attempt, a.verdict, a.reason, a.feedback_length) for a in judge(calls, _empty())]
+    expected = [
+        (1, "rejected", "你上一次的回答不符合要求", 0),
+        (2, "accepted", "", len("\n\n你上一次的回答不符合要求")),
+    ]
     assert got == expected, f"{got!r} vs {expected!r}"
 
 
@@ -119,6 +121,24 @@ def test_a_shorter_window_identifies_a_restart_in_older_journals() -> None:
         for i, prompt in enumerate(("longer window", "shorter window"))
     ]
     assert [a.verdict for a in judge(calls, _empty())] == ["failed", "accepted"]
+
+
+def test_window_counts_only_the_contiguous_rounds_before_a_message() -> None:
+    from intent_aligner.window import round_entry
+    from tests.test_window import _user
+
+    items = [_user(key, key) for key in ("first", "second", "third", "current")]
+    conversation = attrs.evolve(_empty(), items=items)
+    calls = []
+    for i, previous in enumerate((items[:3], items[2:3], items[:2])):
+        window = "\n".join(round_entry(item, conversation.digests) for item in previous)
+        call = _call("message:current:0", f"<此前的对话>\n{window}\n</此前的对话>", i)
+        calls.append(attrs.evolve(call, stage="SEG", ask="segment"))
+    assert [(a.window_seen, a.window_limit) for a in judge(calls, conversation)] == [
+        (["second", "third"], 2),
+        (["third"], 2),
+        ([], 2),
+    ]
 
 
 @pytest.mark.parametrize("cut", [False, True])
@@ -327,13 +347,6 @@ def test_codex_reasoning_summaries_are_read_from_the_transcript(tmp_path: Path) 
     assert exchange is not None and exchange.reasoning == "甲\n\n乙", exchange
 
 
-def test_prompt_literals_cover_the_tags_of_a_prompt() -> None:
-    prompt = "<此前的对话>\nhello\n</此前的对话>"
-    got = [prompt[a:b] for a, b in literal_ranges(prompt, literal_texts())]
-    assert "hello" not in "".join(got), got
-    assert any("<此前的对话>" in part for part in got), got
-
-
 @needs_sol
 def test_graph_changes_add_up_to_the_final_graphs() -> None:
     run = parse_run(SOL_RUN)
@@ -379,35 +392,6 @@ def test_graph_changes_add_up_to_the_final_graphs() -> None:
 
 def _flat(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-@needs_sol
-def test_the_page_shows_the_header_the_model_got_indented() -> None:
-    """Each graph node and edge is one line for the model; the page's indented copy parses equal."""
-    calls = [json.loads(line) for line in (SOL_RUN / "extract" / "calls.jsonl").open()]
-    shown = 0
-    for call in calls:
-        exchange = read_exchange(Path(call["transcript"]))
-        if exchange is None or "<header>" not in exchange.prompt:
-            continue
-        before, rest = exchange.prompt.split("<header>\n", 1)
-        old, after = rest.split("\n</header>", 1)
-        header = json.loads(old)
-        sent = before + header_block(header) + after
-        lines = sent.split("<header>\n", 1)[1].split("\n</header>", 1)[0].splitlines()
-        on_lines = {line.rstrip(",") for line in lines}
-        for graph in [header.get("graph"), *header.get("graphs", {}).values()]:
-            if graph is None:
-                continue
-            entries = [_flat(k) + ":" + _flat(v) for k, v in graph["nodes"].items()]
-            entries += [_flat(edge) for edge in graph["edges"]]
-            missing = [e for e in entries if e not in on_lines]
-            assert not missing, f"not one line each: {missing[:2]}"
-        page = readable(sent)
-        assert json.loads(page.split("<header>\n", 1)[1].split("\n</header>", 1)[0]) == header
-        assert page.startswith(before) and page.endswith(after), call["transcript"]
-        shown += 1
-    assert shown, "no extract prompt with a header in the run"
 
 
 QWEN_RUN = Path(
@@ -488,7 +472,9 @@ def test_gave_up_is_scoped_to_the_attempted_round_and_its_unit(subject: str, ask
             call.exchange, prompt=call.exchange.prompt + feedback, ended=T0 + timedelta(minutes=1)
         ),
     )
-    assert judge([call, retry], convo)[1].reason == reason
+    attempts = judge([call, retry], convo)
+    assert attempts[1].reason == reason
+    assert [a.expansion_round for a in attempts] == [2, 2]
 
     other = evolve(
         call, exchange=evolve(call.exchange, prompt="这是第 1 轮。上一轮展开的编号：无。")
@@ -500,7 +486,7 @@ def test_tool_output_quoting_a_header_is_preserved_verbatim() -> None:
     for quoted in ('{"graphs":{}}', "a note on the format"):
         prompt = "<结果>\ncommand output\n\n<header>\n" + quoted + "\n</header>\n</结果>"
         (attempt,) = judge([_call("tool:a", prompt, 0)], _empty())
-        assert attempt.wire_prompt is None
+        assert attempt.header_range is None and attempt.graph_size is None
         assert attempt.prompt == prompt
 
 
@@ -523,7 +509,7 @@ def test_capped_attempt_actually_adopted_by_pipeline() -> None:
         (2, "accepted", False),
         (3, "rejected", True),
     ]
-    assert all(a.feedback_at is None for a in got)
+    assert all(a.feedback_length == 0 for a in got)
 
 
 def _capped_call(subject: str, prompt: str, minute: int) -> Call:
@@ -669,7 +655,7 @@ def test_browser_system_message_closes_an_intent_across_boxes(
 ) -> None:
     check_browser(
         tmp_path,
-        render(build_page(parse_run(system_run)), None),
+        rendered(build_page(parse_run(system_run))),
         """<script>
     try {
       const byId = id => document.getElementById(id);
@@ -744,7 +730,7 @@ def test_browser_replay_and_join_draw_only_connected_system_messages(
     </script>"""
     check_browser(
         tmp_path,
-        render(replay.model_copy(update={"graphs": bare}), None),
+        rendered(replay.model_copy(update={"graphs": bare})),
         check.replace("EXPECTED", "|0|未连接|true"),
     )
     check_browser(
@@ -771,7 +757,7 @@ def test_browser_checkboxes_hide_and_restore_rules_and_messages(
     pair = pair.model_copy(update={"earlier": pair.earlier.model_copy(update={"topics": topics})})
     check_browser(
         tmp_path,
-        render_join(pair) if joined else render(page, None),
+        render_join(pair) if joined else rendered(page),
         """<script>
     try {
       const byId = id => document.getElementById(id), cy = byId("bench")._cyreg.cy;
@@ -1331,6 +1317,116 @@ def test_calls_use_committed_prefix_speaker_and_judged_aggregate(graph_frames: P
     ]
 
 
+def test_packed_prompts_preserve_lines_and_restart_copies_at_block_boundaries(
+    graph_frames: Page,
+) -> None:
+    shared = "a\rb\r\nc\u2028🦁\n"
+    prompts = [
+        shared + "end",
+        shared + "other",
+        "",
+        "no newline",
+        "x\n" * 17,
+        "".join(f"{i}\n" for i in range(LINE_CHUNK + 1)),
+        *[shared] * CALL_BLOCK,
+    ]
+    calls = [
+        graph_frames.calls[0].model_copy(update={"prompt": p, "header_range": None})
+        for p in prompts
+    ]
+    page = graph_frames.model_copy(update={"calls": calls})
+    chunks = pack(page)
+    assert [kind for kind, _ in chunks] == ["index", "lines", "lines", "details", "details"]
+    decoded = [json.loads(zlib.decompress(base64.b64decode(data), wbits=-15)) for _, data in chunks]
+    index, first, second, block, following = decoded
+    assert first + second == list(
+        dict.fromkeys(line for p in prompts for line in p.splitlines(keepends=True))
+    )
+    assert len(first) == index["line_chunk_size"] == LINE_CHUNK
+    assert len(block) == index["block_size"] == CALL_BLOCK
+    assert block[1]["prompt"][:2] == [-1, 4]
+    assert following[0]["prompt"] == [0, 4]
+    assert not ({"prompt", "problems", "reply", "header_range"} & index["calls"].keys())
+    assert {"graph_size", "expansion_round", "problem_count"} <= index["calls"].keys()
+    assert unpack_page(rendered(page)) == page
+    empty = page.model_copy(update={"calls": []})
+    assert unpack_page(rendered(empty)) == empty
+    assert pack(empty, calls=iter(calls)) == chunks
+
+
+def test_judged_header_and_feedback_use_javascript_offsets() -> None:
+    graph = {"nodes": {"I001": {"label": "🧪"}}, "edges": [{}, {}]}
+    header = header_block(
+        {
+            "graph": graph,
+            "other_graphs": {"T002": graph},
+            "standing": graph,
+            "system_messages": {"O001": {}},
+            "aggregate": "G001",
+        }
+    )
+    prefix = "🦁\n\n"
+    base = prefix + header
+    feedback = "\n\n重试🚀"
+    calls = [
+        attrs.evolve(_call("unit:0", p, i), stage="LOOP", ask="outcome")
+        for i, p in enumerate((base, base + feedback))
+    ]
+    first, retry = judge(calls, _empty())
+    assert first.feedback_length == 0 and retry.feedback_length == len(feedback) + 1
+    assert retry.graph_size == 10 and retry.aggregate == "G001"
+    assert retry.header_range is not None
+    a, b = retry.header_range
+    assert retry.prompt == base + feedback
+    body = header.removeprefix("<header>\n").removesuffix("\n</header>")
+    assert retry.prompt.encode("utf-16-le")[2 * a : 2 * b].decode("utf-16-le") == body
+
+
+def test_browser_formats_header_verbatim_and_highlights_utf16_feedback(
+    graph_frames: Page, tmp_path: Path
+) -> None:
+    header = {
+        "10": [1.0, 1e-7, 2**65, -0.0],
+        "1": {"🧪": ['"\\"{}[],:\n', True, None, {}, []]},
+        "graphs": {},
+    }
+    raw = json.dumps(header, ensure_ascii=False)
+    prefix = "<此前的对话>\n🦁\n</此前的对话>\n\n<header>\n"
+    suffix = "\n</header>"
+    prompt = prefix + raw + suffix
+    expected = prefix + json.dumps(json.loads(raw), ensure_ascii=False, indent=2) + suffix
+    feedback = "\n\n再试🚀"
+    calls = [
+        attrs.evolve(_call("unit:2", p, i), stage="LOOP", ask="topic")
+        for i, p in enumerate((prompt, prompt + feedback))
+    ]
+    attempts = judge(calls, _empty())
+    assert attempts[0].graph_size == 0
+    page = graph_frames.model_copy(update={"calls": attempts})
+    check_browser(
+        tmp_path,
+        rendered(page),
+        """<script>
+        try {
+          const c = PAGE.calls[1];
+          if (!document.getElementById("loading").hidden) throw Error("still loading");
+          const bar = document.querySelector("#loading progress");
+          if (bar.value !== bar.max || bar.max <= 1) throw Error("progress");
+          if (!Object.hasOwn(c,"graph_size") || Object.hasOwn(c,"prompt")) throw Error("eager prompt");
+          if (c.prompt !== EXPECTED || c.wire_prompt !== RAW) throw Error("header spelling");
+          if (c.prompt.slice(c.feedback_at) !== FEEDBACK) throw Error("feedback");
+          if (!c.fixed.some(([a,b]) => c.prompt.slice(a,b).includes("<此前的对话>"))) throw Error("literal");
+          document.getElementById("next").click();
+          if ([...document.querySelectorAll("#request mark")].map(e => e.textContent).join("") !== FEEDBACK)
+            throw Error("feedback highlight");
+          document.body.dataset.testResult = "ok";
+        } catch(e) { document.body.dataset.testResult = String(e); }
+        </script>""".replace("EXPECTED", json.dumps(expected + feedback))
+        .replace("RAW", json.dumps(prompt + feedback))
+        .replace("FEEDBACK", json.dumps(feedback)),
+    )
+
+
 def test_page_requires_the_last_assignment(graph_frames: Page) -> None:
     assert graph_frames.finished and graph_frames.next_part is None
     records = Path(graph_frames.files["LOOP"])
@@ -1354,12 +1450,12 @@ def moved_frames(graph_frames: Page) -> Page:
     records = Path(graph_frames.files["LOOP"])
     records.write_text("".join(records.read_text().splitlines(keepends=True)[:2]))
     state.refresh()
-    assert not json.loads(state.data)["finished"]
+    assert not unpack_page(state.data).finished
     cut = records.parent / CUT_FILE
     cut.parent.mkdir()
     cut.write_text(Cut(index=1, uuid="u").model_dump_json() + "\n")
     state.refresh()
-    return Page.model_validate_json(state.data)
+    return unpack_page(state.data)
 
 
 def test_cut_alone_finishes_the_live_snapshot(moved_frames: Page) -> None:
@@ -1371,7 +1467,7 @@ def test_browser_explains_moved_intents_and_the_cut(moved_frames: Page, tmp_path
     page = moved_frames.model_copy(update={"next_part": f"{moved_frames.next_part}/<part>&"})
     check_browser(
         tmp_path,
-        render(page, None),
+        rendered(page),
         """<script>
     try {
       const byId = id => document.getElementById(id);
@@ -1392,7 +1488,7 @@ def test_browser_explains_moved_intents_and_the_cut(moved_frames: Page, tmp_path
 
 def test_browser_final_frame_fits_the_committed_graph(graph_frames: Page, tmp_path: Path) -> None:
     # Chrome's virtual clock advances timers independently of screen refreshes.
-    page = render(graph_frames, None).replace(
+    page = rendered(graph_frames).replace(
         "<head>",
         "<head><script>window.requestAnimationFrame = f => setTimeout(() => f(performance.now()), 16);</script>",
         1,
@@ -1411,7 +1507,7 @@ def test_browser_final_frame_fits_the_committed_graph(graph_frames: Page, tmp_pa
         while (cy.animated()) await new Promise(resolve => setTimeout(resolve, 20));
         const view = cy.extent(), box = cy.elements().boundingBox();
         if (box.x1 < view.x1 || box.y1 < view.y1 || box.x2 > view.x2 || box.y2 > view.y2) throw Error("graph clipped");
-        if (cy.elements(".faded, .focus, .answer").length || cy.nodes().some(n => n.id().startsWith("group:"))) throw Error("call overlay");
+        if (cy.elements(".focus, .answer").length || cy.nodes().some(n => n.id().startsWith("group:"))) throw Error("call overlay");
       }
       cy.pan({x: -2000, y: -2000});
       byId("next").click();
@@ -1458,7 +1554,7 @@ def test_browser_final_frame_fits_the_committed_graph(graph_frames: Page, tmp_pa
 def test_browser_autoplay_stops_on_the_final_frame(graph_frames: Page, tmp_path: Path) -> None:
     check_browser(
         tmp_path,
-        render(graph_frames, None),
+        rendered(graph_frames),
         """<script>
     document.querySelector('#dag rect[data-call="3"]').dispatchEvent(new MouseEvent("click", {bubbles:true}));
     for (let i = 0; i < 3; i++) document.getElementById("speed").click();
@@ -1470,7 +1566,6 @@ def test_browser_autoplay_stops_on_the_final_frame(graph_frames: Page, tmp_path:
       document.body.dataset.testResult = ok ? "ok" : "stopped on wrong frame";
     }, {once: true});
     </script>""",
-        virtual_time_ms=2000,
     )
 
 
@@ -1479,7 +1574,7 @@ def test_browser_shows_silent_commit_quoted_tag_and_second_outcome(
 ) -> None:
     check_browser(
         tmp_path,
-        render(graph_frames, None),
+        rendered(graph_frames),
         """<script>
     try {
       function show(i) {
@@ -1575,9 +1670,9 @@ def test_review_with_retry_is_one_question_in_the_journal_and_page(
     assert topic[1].answer_conforms is False
     assert topic[2].answer_conforms is True
     assert topic[2].problems == ["value（错误）：应为二"]
-    assert topic[2].feedback_at and topic[2].prompt[topic[2].feedback_at :].startswith(
-        "<上一轮的回答>"
-    )
+    assert topic[2].problem_count == 1
+    assert topic[2].feedback_length > 0
+    assert topic[2].prompt[-topic[2].feedback_length :].startswith("<上一轮的回答>")
     assert old in topic[2].prompt and new in topic[3].prompt
     assert all(c.header_range for c in topic)
     assert sum(c.tokens.prompt for c in page.calls if c.tokens) == 80
@@ -1655,3 +1750,318 @@ def test_rule_seg_and_two_registry_batches_replay_their_checks(
     for request in sent[10:]:
         assert "One：R001\nThree：前面各批里没有相同的规则" in request.prompt
         assert matches("R001", "NEW") not in request.prompt
+
+
+def test_attempt_indexes_header_graphs_without_scanning_retry_feedback() -> None:
+    """Headers can mix a current graph, nested topic maps and standalone system messages."""
+    graph = {"nodes": {"u": {}, "v": {}}, "edges": [{"from": "u", "to": "v"}]}
+    header = {
+        "graph": graph,
+        "graphs": {"a": graph},
+        "other_graphs": {"b": graph},
+        "standing": graph,
+        "system_messages": {"s": {}},
+    }
+    prompt = header_block(header) + "\n这是第 3 轮。上一轮展开的编号：无。"
+    calls = [
+        attrs.evolve(_call("unit:0", prompt + tail, i), stage="LOOP", ask="expand_C")
+        for i, tail in enumerate(("", "\n\n这是第 9 轮。上一轮展开的编号：无。"))
+    ]
+    first, retry, plain = judge([*calls, _call("tool:a", "P", 2)], _empty())
+    assert first.graph_size == retry.graph_size == 13
+    assert first.expansion_round == retry.expansion_round == 3
+    assert plain.graph_size is plain.expansion_round is None
+    assert plain.problem_count == 0
+
+
+@pytest.fixture
+def many_calls(tmp_path: Path) -> Page:
+    """A long job chain with usage on every call exercises both SVGs and the token plots."""
+    from intent_aligner.replay import Job, TokenUse
+
+    page = build_page(parse_run(make_run(tmp_path / "long")))
+    (sample,) = judge([_call("unit:0", "p", 0)], _empty())
+    jobs = [
+        Job(
+            id=f"unit:{i}",
+            stage="LOOP",
+            column=1,
+            item=0,
+            label="Synthetic",
+            after=[f"unit:{i - 1}"] if i else [],
+            record={"assignment": None},
+        )
+        for i in range(5000)
+    ]
+    calls = [
+        sample.model_copy(
+            update={
+                "ask": "topic",
+                "stage": "LOOP",
+                "subject": job.id,
+                "question": i + 1,
+                "started": T0 + timedelta(seconds=i),
+                "ended": T0 + timedelta(seconds=i + 1),
+                "tokens": TokenUse(prompt=50, thinking=i, answer=10),
+            }
+        )
+        for i, job in enumerate(jobs)
+    ]
+    return page.model_copy(update={"jobs": jobs, "calls": calls})
+
+
+def test_browser_large_replay_keeps_dom_bounded(many_calls: Page, tmp_path: Path) -> None:
+    """The final overview must not materialize the skipped jobs or the entire timeline."""
+    check_browser(
+        tmp_path,
+        rendered(many_calls),
+        """<script>
+    try {
+      const byId = id => document.getElementById(id), slider = byId("slider");
+      function check(what) {
+        const size = document.querySelectorAll("*").length;
+        if (size >= 5000) throw Error(what + " DOM size " + size);
+        if (!document.querySelector("#strip path") || !document.querySelector("#tokScatter path.mark")
+          || !document.querySelector("#tokBars rect.mark") || !byId("tokAggregation").textContent)
+          throw Error("missing marks");
+      }
+      if (slider.max !== "5000" || slider.value !== "0") throw Error("initial frame");
+      check("first");
+      slider.value = slider.max;
+      slider.dispatchEvent(new Event("input"));
+      if (byId("badge").textContent !== "完成") throw Error("last frame");
+      check("last");
+      const bars = document.querySelectorAll("#tokBars rect.mark");
+      const last = bars[bars.length - 1];
+      last.dispatchEvent(new MouseEvent("mousemove", {bubbles: true}));
+      if (!byId("toktip").textContent.includes("代表 4 次调用")) throw Error("bar count");
+      last.dispatchEvent(new MouseEvent("click", {bubbles: true}));
+      if (slider.value !== "4999" || byId("ftitle").textContent.indexOf("unit:4999") < 0)
+        throw Error("tallest call");
+      document.querySelector('#tokTabs [data-tab="context"]').click();
+      if (document.querySelectorAll('#tokBars [data-column="1"]').length !== 3) throw Error("stack");
+      for (let i = 0; i < 10; i++) document.querySelector('#tokZoomBar [data-zoom="in"]').click();
+      if (byId("tokAggregation").textContent) throw Error("zoomed bars");
+      document.body.dataset.testResult = "ok";
+    } catch (e) { document.body.dataset.testResult = String(e); }
+    </script>""",
+    )
+
+
+def test_browser_dag_scroll_paints_the_current_prefix(many_calls: Page, tmp_path: Path) -> None:
+    """A manual scroll leaves the selected frame alone, even for newly materialized jobs."""
+    page = rendered(many_calls).replace(
+        "<head>",
+        "<head><script>window.requestAnimationFrame = f => setTimeout(() => f(performance.now()), 16);</script>",
+        1,
+    )
+    check_browser(
+        tmp_path,
+        page,
+        """<script>
+    (async () => {
+      const pane = document.getElementById("dag"), slider = document.getElementById("slider");
+      const job = i => pane.querySelector('rect.node[data-id="unit:' + i + '"]');
+      const bar = i => pane.querySelector('rect.bar[data-call="' + i + '"]');
+      if (!job(0) || job(4999)) throw Error("initial range");
+      slider.value = 2500;
+      slider.dispatchEvent(new Event("input"));
+      if (job(0) || bar(2500)?.getAttribute("stroke") !== "var(--active)" ||
+          pane.querySelector("tspan.cur")?.dataset.calls !== "2500") throw Error("auto scroll");
+      async function scroll(top, i, fill) {
+        pane.scrollTop = top;
+        pane.dispatchEvent(new Event("scroll"));
+        await new Promise(requestAnimationFrame);
+        if (slider.value !== "2500" || job(i)?.getAttribute("fill") !== fill ||
+            bar(i)?.getAttribute("fill") !== fill || pane.querySelector("tspan.cur"))
+          throw Error("wrong state for job " + i);
+      }
+      await scroll(pane.scrollHeight, 4999, "var(--pending)");
+      await scroll(0, 0, "var(--loop)");
+      job(0).dispatchEvent(new MouseEvent("click", {bubbles: true}));
+      if (slider.value !== "0") throw Error("job jump");
+      document.body.dataset.testResult = "ok";
+    })().catch(e => document.body.dataset.testResult = String(e));
+    </script>""",
+        virtual_time_ms=2000,
+    )
+
+
+def test_browser_graph_history_matches_prefix_replay(graph_frames: Page, tmp_path: Path) -> None:
+    """Jumps cross two checkpoints, including a replacement and a deletion at their boundaries."""
+    check_browser(
+        tmp_path,
+        rendered(graph_frames),
+        """<script>
+    try {
+      const a = {from:"a", to:"b", relation:"x"}, b = {...a, relation:"y"};
+      const page = {standing:{nodes:{r:{}}, edges:[]}, topics:{t:"T"}, graphs:[]};
+      for (let i = 0; i < 520; i++) {
+        const delta = {topic:"t", nodes:{}, removed:[], edges:[], removed_edges:[]};
+        if (i === 0 || i === 256 || i === 512) {
+          delta.nodes = {a:{label:i}, b:{}}; delta.edges = [a,b];
+        } else if (i === 255 || i === 511) {
+          delta.removed = ["a"]; delta.removed_edges = [a,b];
+        } else if (i === 10 || i === 300) {
+          delta.removed_edges = [a]; delta.edges = [{...a,quote:"changed"}];
+        } else if (i % 7 === 0) { delta.topic = null; delta.nodes = {c:{label:i}}; }
+        else delta.nodes = {b:{label:i}};
+        page.graphs.push(delta);
+      }
+      function naive(limit) {
+        const result = structuredClone({standing:page.standing});
+        for (const change of page.graphs.slice(0,limit)) {
+          const g = result[change.topic ?? "未归属"] ??= {nodes:{},edges:[]};
+          for (const id of change.removed) delete g.nodes[id];
+          Object.assign(g.nodes, change.nodes);
+          g.edges = g.edges.filter(e => !change.removed_edges.some(r =>
+            e.from === r.from && e.to === r.to && e.relation === r.relation)).concat(change.edges);
+        }
+        return result;
+      }
+      let seed = 43;
+      const random = Array.from({length:60}, () => (seed = seed * 16807 % 2147483647) % 521);
+      const history = new GraphHistory(page), held = [];
+      for (const n of [0,1,11,255,256,257,511,512,520,512,511,256,255,1,0,...random]) {
+        const graph = history.after(n), expected = JSON.stringify(naive(n));
+        if (JSON.stringify(graph) !== expected) throw Error("history at " + n);
+        held.push([graph,expected]);
+      }
+      if (held.some(([graph,saved]) => JSON.stringify(graph) !== saved)) throw Error("mutated snapshot");
+      if (history.nodeHistory("t","a").length !== 5 || history.edgeHistory('["a","b","x"]').length !== 9)
+        throw Error("history index");
+      document.body.dataset.testResult = "ok";
+    } catch (e) { document.body.dataset.testResult = String(e); }
+    </script>""",
+    )
+
+
+def test_browser_dragging_a_box_and_fading(graph_frames: Page, tmp_path: Path) -> None:
+    """Letting go of a box keeps every node in place, and what is outside the focus stays faded while dragged."""
+    check_browser(
+        tmp_path,
+        rendered(graph_frames),
+        """<script>
+    (async () => {
+      const cy = document.getElementById("bench")._cyreg.cy, slider = document.getElementById("slider");
+      const show = i => { slider.value = i; slider.dispatchEvent(new Event("input")); };
+      show(slider.max);
+      const box = cy.nodes(":parent").toArray().find(b => b.children().length > 1), nodes = box.children();
+      nodes.forEach(n => n.shift({x: 60, y: 35}));
+      const moved = JSON.stringify(nodes.map(n => n.position()));
+      nodes.forEach(n => n.emit("dragfree"));
+      box.emit("dragfree");
+      await new Promise(resolve => setTimeout(resolve, 0));
+      if (JSON.stringify(nodes.map(n => n.position())) !== moved) throw Error("box torn apart");
+
+      const strength = el => {
+        const canvas = document.createElement("canvas");
+        canvas.width = cy.width(); canvas.height = cy.height();
+        const ctx = canvas.getContext("2d"), {zoom, pan} = {zoom: cy.zoom(), pan: cy.pan()};
+        ctx.setTransform(zoom, 0, 0, zoom, pan.x, pan.y);
+        cy.renderer().drawCachedElements(ctx, [el], 1, cy.extent());
+        return ctx.getImageData(0, 0, canvas.width, canvas.height).data.reduce((top, v, i) => i % 4 === 3 ? Math.max(top, v) : top, 0) / 255;
+      };
+      let checked = false;
+      for (let i = 0; i < +slider.max && !checked; i++) {
+        show(i);
+        cy.stop(true); cy.elements().stop(true).removeStyle("opacity"); cy.fit();
+        const near = cy.elements(".focus").nodes().union(cy.elements(".focus").edges().connectedNodes()).closedNeighborhood();
+        const leaves = cy.nodes().filter(n => n.data("h") !== undefined), far = leaves.difference(near), lit = leaves.intersection(near);
+        if (!lit.length || !far.length) continue;
+        if (Math.abs(strength(far[0]) - 0.22) > 0.02) throw Error("not faded: " + strength(far[0]));
+        if (strength(lit[0]) < 0.9) throw Error("focus faded");
+        checked = true;
+      }
+      if (!checked) throw Error("no frame with a focus");
+      document.body.dataset.testResult = "ok";
+    })().catch(e => document.body.dataset.testResult = String(e));
+    </script>""",
+    )
+
+
+def test_browser_live_update_keeps_the_scroll_position_in_an_opened_thought(
+    graph_frames: Page, tmp_path: Path
+) -> None:
+    index = len(graph_frames.timeline)
+    loop = next(j for j in graph_frames.jobs if j.id == graph_frames.calls[-1].subject)
+    thought = loop.model_copy(
+        update={"id": "thinking:x", "item": index, "record": {}, "text": "长\n" * 700}
+    )
+    timeline = [*graph_frames.timeline, graph_frames.timeline[loop.item]]
+    timeline[loop.item] = timeline[loop.item].model_copy(update={"thinking": [index]})
+    page = graph_frames.model_copy(
+        update={"jobs": [*graph_frames.jobs, thought], "timeline": timeline}
+    )
+    check_browser(
+        tmp_path,
+        rendered(page),
+        """<script>
+    (async () => {
+      const slider = document.getElementById("slider"), wait = () => new Promise(resolve => setTimeout(resolve, 50));
+      slider.value = slider.max - 1; slider.dispatchEvent(new Event("input"));
+      const section = () => document.querySelector("#unit details.thought");
+      if (section().open || section().querySelector("pre")) throw Error("long thought starts open");
+      section().querySelector("summary").click();
+      await wait();
+      section().querySelector("pre").style.height = "90px";
+      section().querySelector("pre").scrollTop = 500;
+      const boxes = document.querySelectorAll(".unit pre, .col, .col pre").length;
+      const state = unmount();
+      app.innerHTML = initialMarkup;
+      unmount = mountReplay(PAGE, state);
+      const pre = section().querySelector("pre");
+      if (!pre || pre.style.height !== "90px" || pre.scrollTop !== 500) throw Error("scroll lost: " + pre?.scrollTop);
+      await wait();
+      if (document.querySelectorAll(".unit pre, .col, .col pre").length !== boxes) throw Error("filled twice");
+      document.body.dataset.testResult = "ok";
+    })().catch(e => document.body.dataset.testResult = String(e));
+    </script>""",
+    )
+
+
+def test_browser_incremental_layout_matches_direct_open(graph_frames: Page, tmp_path: Path) -> None:
+    """Restoring a removed node must use appearance order even with a focus and a pinned position."""
+    from intent_aligner.replay import GraphChange
+
+    node = {"type": "intent", "actor": "user", "label": "Synthetic"}
+    edge = {"from": "a", "to": "c", "relation": "serves"}
+    base = GraphChange(topic="T", nodes={}, edges=[], removed=[], removed_edges=[])
+    changes = [
+        base.model_copy(update={"nodes": dict.fromkeys("abcd", node), "edges": [edge]}),
+        base.model_copy(update={"nodes": {"e": node}}),
+        base.model_copy(update={"nodes": {"f": node}}),
+        base.model_copy(update={"removed": ["b"]}),
+        base.model_copy(update={"nodes": {"b": node}}),
+    ]
+    page = graph_frames.model_copy(update={"calls": [], "graphs": changes, "topics": {"T": "T"}})
+    setup = f"""<script>
+    history.replaceState(null, "", "#frame=3");
+    const directory = {json.dumps(page.directory)};
+    localStorage.setItem("intent-aligner-focus:" + directory, JSON.stringify({{T:"a"}}));
+    localStorage.setItem("intent-aligner-dragged:" + directory, JSON.stringify({{T:{{d:{{x:330,y:221}}}}}}));
+    </script>"""
+    check_browser(
+        tmp_path,
+        rendered(page).replace("<head>", "<head>" + setup, 1),
+        """<script>
+    try {
+      const cy = document.getElementById("bench")._cyreg.cy, get = id => cy.getElementById(id);
+      const positions = () => JSON.stringify([..."abcdef"].map(id => get(id).position()));
+      const direct = positions(), a = get("a")[0];
+      if (!a.selected() || get("d").position().x !== 330 || get("d").position().y !== 221 ||
+          get("a").position().x >= get("c").position().x) throw Error("direct focus/drag");
+      document.getElementById("next").click();
+      if (get("b").length) throw Error("not removed");
+      document.getElementById("next").click();
+      if (!get("b").length) throw Error("not restored");
+      document.getElementById("prev").click();
+      document.getElementById("prev").click();
+      if (a !== get("a")[0] || positions() !== direct) throw Error("rewind layout");
+      document.getElementById("prev").click();
+      document.getElementById("next").click();
+      if (positions() !== direct) throw Error("forward layout");
+      document.body.dataset.testResult = "ok";
+    } catch (e) { document.body.dataset.testResult = String(e); }
+    </script>""",
+    )
