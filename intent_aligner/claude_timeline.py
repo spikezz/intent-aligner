@@ -356,18 +356,31 @@ def _resolve_prompts(
             clipped.add(key)
 
     for timeline in sessions.values():
-        reminders.update(timeline.reminders)
+        # The CLI joins the lines of a cached prompt.
+        for note, count in timeline.reminders.items():
+            reminders[_prompt_key(note)] += count
         for text in timeline.words:
-            _, text, _ = split_reminders(text)
-            remember(_prompt_key(text), text)
+            # Command arguments keep a quoted reminder, a cached copy cannot tell it apart.
+            for known in (text, split_reminders(text)[1]):
+                remember(_prompt_key(known), known)
     for timeline, line, prompt in prompts:
+        if _prompt_key(prompt) in words:
+            continue
+        opening = max(prompt.rfind("<system-reminder"), prompt.rfind("<", -len("<system-reminder")))
+        if opening >= 0 and prompt.endswith("…"):
+            # The preview can end inside a reminder, which then has no closing tag.
+            before = _prompt_key(split_reminders(prompt[:opening])[1])
+            if (not before or before in words) and any(
+                note.startswith(_prompt_key(prompt[opening:-1])) for note in reminders
+            ):
+                continue
         leading, middle, trailing = split_reminders(prompt)
         occurrences: Counter[str] = Counter()
         for span in leading + trailing:
-            note = prompt[span]
+            note = _prompt_key(prompt[span])
             occurrences[note] += 1
             if occurrences[note] > reminders[note]:
-                timeline.prompt_reminders.setdefault(line, []).append(note)
+                timeline.prompt_reminders.setdefault(line, []).append(prompt[span])
                 reminders[note] += 1
         key = _prompt_key(middle)
         if not key or key in words:

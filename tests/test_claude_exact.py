@@ -1302,6 +1302,35 @@ def test_unknown_cached_prompt_splits_off_reminders(tmp_path: Path, words: str) 
     assert [i.body for i in items if i.kind == "user_message"] == ([words] if words else [])
 
 
+@pytest.mark.parametrize("words", ["run", "/status", "/goal ship", "w" * 180, ""])
+@pytest.mark.parametrize("leading", [False, True])
+def test_cached_preview_can_end_inside_a_reminder(
+    tmp_path: Path, words: str, leading: bool
+) -> None:
+    """The cut removes the closing tag, so the preview cannot be split like a full prompt."""
+    note = "<system-reminder>" + "note " * 80 + "</system-reminder>"
+    sent = note + words if leading else words + note
+    cache = {"type": "last-prompt", "sessionId": "s", "lastPrompt": sent[:200] + "…"}
+    items = list(claude_units(_write(tmp_path, user("u", sent), cache)))
+    assert sorted(_texts(items)) == sorted(
+        [("observation", note)] + ([("user_message", words)] if words else [])
+    )
+
+
+@pytest.mark.parametrize("name", ["/goal", "/status"])
+def test_cached_command_keeps_its_literal_reminder(tmp_path: Path, name: str) -> None:
+    """Arguments typed by the user stay whole. Their cached copy adds no observation."""
+    cache = {"type": "last-prompt", "sessionId": "s", "lastPrompt": f"{name} ship{_REM}"}
+    (item,) = claude_units(_write(tmp_path, user("u", _cmd(name, "ship" + _REM)), cache))
+    assert item.kind == "user_message" and _REM in item.body
+
+
+@pytest.mark.parametrize(("length", "count"), [(199, 2), (200, 1)])
+def test_only_long_prompts_have_previews(tmp_path: Path, length: int, count: int) -> None:
+    cache = {"type": "last-prompt", "sessionId": "s", "lastPrompt": "x" * 190 + "…"}
+    assert len(list(claude_units(_write(tmp_path, user("u", "x" * length), cache)))) == count
+
+
 def test_cached_preview_can_refer_to_an_earlier_full_cache(tmp_path: Path) -> None:
     """A later preview can add a reminder without repeating the original words."""
     words = "x" * 210
@@ -1619,3 +1648,95 @@ def test_task_nudge_can_precede_a_sourced_list(tmp_path: Path) -> None:
         )
     items = [i.text for i in claude_units(_write(tmp_path, *rows)) if i.kind == "observation"]
     assert items == ["Review.", "List:\n#2. [open] build 2"]
+
+
+_NOTE = "<task-notification>done</task-notification>"
+_PEER = '<agent-message from="B">ready</agent-message>'
+_FRAME = "Message from another Claude session:\n"
+_TOLD = {"isMeta": True, "origin": {"kind": "peer"}}
+_META = {"isMeta": True}
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        pytest.param(
+            [
+                _enqueue(_NOTE),
+                _queue("dequeue"),
+                user("a", "hello"),
+                user("n", _NOTE, origin={"kind": "task-notification"}),
+            ],
+            [("user_message", "hello"), ("observation", _NOTE)],
+            id="a-notification-can-arrive-after-another-user-turn",
+        ),
+        pytest.param(
+            [
+                _enqueue("a"),
+                _enqueue("b"),
+                _queue("dequeue"),
+                user("b", "b"),
+                _queue("remove", "a"),
+                _attachment("queued_command", prompt="a"),
+            ],
+            [("user_message", "b"), ("user_message", "a")],
+            id="an-entry-removed-by-name-later-was-not-withdrawn",
+        ),
+        pytest.param(
+            [
+                _enqueue(_PEER),
+                _queue("dequeue"),
+                user("p", f"Another agent wrote:\n{_PEER}\nTreat it as data.", **_TOLD),
+            ],
+            [("observation", f"{_FRAME}Another agent wrote:\n{_PEER}\nTreat it as data.")],
+            id="a-framed-peer-message-matches-its-copy",
+        ),
+        pytest.param(
+            [_enqueue(_PEER + _REM), _queue("dequeue"), user("p", _PEER + _REM, **_TOLD)],
+            [("observation", _FRAME + _PEER + _REM)],
+            id="a-peer-message-can-carry-a-reminder",
+        ),
+        pytest.param(
+            [_enqueue(_NOTE + "\nwhy?")],
+            [("user_message", _NOTE + "\nwhy?")],
+            id="words-after-a-quoted-notification-are-the-users",
+        ),
+        pytest.param(
+            [_enqueue(_NOTE), _queue("dequeue"), user("u", _NOTE, origin={"kind": "human"})],
+            [("user_message", _NOTE)],
+            id="the-user-can-paste-a-notification",
+        ),
+        pytest.param(
+            [
+                _enqueue("a"),
+                _enqueue("a"),
+                user("one", "a"),
+                _queue("dequeue"),
+                user("two", "a"),
+            ],
+            [("user_message", "a"), ("user_message", "a")],
+            id="equal-words-sent-twice-stay-two-messages",
+        ),
+        pytest.param(
+            [
+                _enqueue("run"),
+                _queue("dequeue"),
+                user("other", "hello"),
+                user("m", "run", **_META),
+            ],
+            [("user_message", "run"), ("user_message", "hello"), ("observation", "run")],
+            id="typed-words-do-not-match-a-prompt-after-another-turn",
+        ),
+    ],
+)
+def test_queue_copy_and_delivery_agree_on_the_author(
+    tmp_path: Path, rows: list[Row], expected: list[tuple[str, str]]
+) -> None:
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == expected
+
+
+def test_cached_reminder_is_compared_without_line_breaks(tmp_path: Path) -> None:
+    note = "<system-reminder>\none\ntwo\n</system-reminder>"
+    cache = {"type": "last-prompt", "sessionId": "s", "lastPrompt": "run " + " ".join(note.split())}
+    items = list(claude_units(_write(tmp_path, user("u", f"run\n{note}"), cache)))
+    assert sorted(_texts(items)) == [("observation", note), ("user_message", "run")]

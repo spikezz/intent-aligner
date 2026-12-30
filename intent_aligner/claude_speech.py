@@ -52,6 +52,9 @@ class Part(BaseModel):
 _IMAGE = re.compile(r"\[Image: source: (.+)\]")
 _COMMAND = re.compile(r"<command-(name|message|args)>")
 _LOCAL_OUT = re.compile(r"<local-command-(stdout|stderr)>(.*?)</local-command-\1>", re.S)
+MACHINE_MESSAGE = re.compile(
+    r"<(task-notification|cross-session-message|agent-message)\b[^>]*>.*</\1>", re.S
+)
 _LEADING = re.compile(r"<[\w-]+[\s>]")
 _CHANNEL = re.compile(r"<channel\s")
 _IDE = ("<ide_opened_file>", "<ide_selection>", "<pasted_content>", "<pasted_content ")
@@ -143,7 +146,12 @@ def _plain(raw: str, queued: bool, literal: bool) -> list[Part]:
     if not literal:
         if raw in INTERRUPT_MARKERS:
             kind = "interrupt"
-        elif raw.startswith("<task-notification>") and "</task-notification>" in raw:
+        elif (
+            raw.startswith("<task-notification>")
+            and "</task-notification>" in raw
+            # Words after a quoted notification in the queue are the user's.
+            and (not queued or MACHINE_MESSAGE.fullmatch(raw))
+        ):
             kind = "task_notification"
         elif any(
             raw.startswith(f"<{tag}>") and f"</{tag}>" in raw
@@ -546,12 +554,10 @@ def parts(record: Row) -> list[Part]:
         return _typed(record["content"], False, False, False)
     if kind == "queue-operation":
         raw = record.get("content") or ""
-        if re.fullmatch(r"<(cross-session-message|agent-message)\b[^>]*>.*</\1>", raw, re.S):
-            return [Part(kind="peer", body=raw, raw=raw)]
-        pieces = _typed(raw, True, False, False)
-        if pieces and pieces[-1].kind == "task_notification":
-            return [Part(kind="task_notification", body=raw, raw=raw)]
-        return pieces
+        if element := MACHINE_MESSAGE.fullmatch(split_reminders(raw)[1]):
+            sender: Kind = "task_notification" if element[1] == "task-notification" else "peer"
+            return [Part(kind=sender, body=raw, raw=raw)]
+        return _typed(raw, True, False, False)
     if kind != "user":
         return []
     content = record["message"]["content"]

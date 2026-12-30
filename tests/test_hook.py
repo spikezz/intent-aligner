@@ -752,13 +752,14 @@ def test_run_identity_includes_backend_exact_model_and_merged_bytes(
     snapshot = initial / f"claude-{SESSION}.jsonl"
     original = snapshot.read_bytes()
     suffix = hashlib.sha256(b"hive\0deployment/local-model\0" + original).hexdigest()[:12]
-    assert initial.name == f"hive-deployment_local-model-{suffix}"
+    cutter = json.loads((graph / "status.json").read_bytes())["cutter"]
+    assert initial.name == f"hive-deployment_local-model-{suffix}-{cutter[:12]}"
     assert replay.parse_run(initial).model == "deployment/local-model"
     assert _run(graph, transcript) == initial
 
     monkeypatch.setenv("INTENT_ALIGNER_MODEL", "deployment:local-model")
     collision = _run(graph, transcript)
-    assert collision.name[:-12] == initial.name[:-12] and collision != initial
+    assert collision.name[:-25] == initial.name[:-25] and collision != initial
     monkeypatch.setenv("INTENT_ALIGNER_MODEL", "different")
     different = _run(graph, transcript)
     assert different != collision
@@ -808,16 +809,6 @@ def test_rule_changes_isolate_resumable_build_files(
     assert saved.read_bytes() == b"previous output"
 
 
-def test_legacy_run_without_a_cutter_cannot_resume(graph: Path, transcript: Path) -> None:
-    """An unversioned run can contain valid-looking results from older rules."""
-    initial = _run(graph, transcript)
-    marker = initial / "cutter.sha256"
-    marker.rename(initial / "unrelated")
-    current = _run(graph, transcript)
-    assert current != initial and not marker.exists()
-    assert _run(graph, transcript) == current
-
-
 @pytest.mark.parametrize("command", ["compress", "extract"])
 def test_manual_build_checks_the_installed_cutter_before_loading_results(
     graph: Path, transcript: Path, monkeypatch: pytest.MonkeyPatch, command: str
@@ -841,6 +832,8 @@ def test_manual_build_checks_the_installed_cutter_before_loading_results(
     ):
         module.main()
     read.assert_not_called()
+    monkeypatch.delenv(hook.CHILD_ENV)
+    hook.check_build_cutter()
 
 
 @pytest.mark.parametrize("backend", ["claude", "codex", "other"])

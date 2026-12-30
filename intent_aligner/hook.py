@@ -22,7 +22,6 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import partial
-from itertools import count
 from pathlib import Path
 from typing import BinaryIO, Literal, Self
 
@@ -262,14 +261,9 @@ def _cutter_digest() -> str:
     return digest.hexdigest()
 
 
-def _same_cutter(run: Path, cutter: str) -> bool:
-    marker = run / "cutter.sha256"
-    return marker.is_file() and marker.read_bytes() == cutter.encode("ascii")
-
-
 def check_build_cutter() -> None:
     """A manual run.sh can start long after the worker selected the directory."""
-    if os.environ.get(CHILD_ENV) and not _same_cutter(Path.cwd(), _cutter_digest()):
+    if os.environ.get(CHILD_ENV) and not Path.cwd().name.endswith(f"-{_cutter_digest()[:12]}"):
         raise ValueError(
             "The installed cutter does not match this run. Start a new build at SessionEnd."
         )
@@ -382,17 +376,9 @@ def _snapshot(directory: Path, session: str, backend: str, model: str, cutter: s
     with merged.open("rb") as stream:
         digest = hashlib.file_digest(stream, lambda: hashlib.sha256(prefix)).hexdigest()[:12]
     name = re.sub(r"[^A-Za-z0-9._-]", "_", model)
-    base = directory / "runs" / f"{backend}-{name}-{digest}"
-    # Keep the original run name for the first cutter. A different cutter must
-    # never resume its digests, segments or extraction, even during a build.
-    for version in count():
-        run = base if not version else base.with_name(f"{base.name}-{version}")
-        if not run.exists():
-            run.mkdir(parents=True)
-            (run / "cutter.sha256").write_text(cutter, encoding="ascii")
-            break
-        if _same_cutter(run, cutter):
-            break
+    # Another cutter must never resume these digests, segments or intents.
+    run = directory / "runs" / f"{backend}-{name}-{digest}-{cutter[:12]}"
+    run.mkdir(parents=True, exist_ok=True)
     # A previous build of these same bytes may still be reading its copy.
     temporary = directory / "snapshot.partial"
     shutil.copyfile(merged, temporary)

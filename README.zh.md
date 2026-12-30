@@ -185,7 +185,7 @@ claude plugin install intent-aligner@intent-aligner
 
 将 `INTENT_ALIGNER_BACKEND` 留空即可只做离线记录。要在 `SessionEnd` 时构图，可选择 `hive`、`claude` 或 `codex`。Hive 向你的网关发送请求，默认使用 `deployment/local-model`。Claude 和 Codex 向各自的厂商发送请求，必须设置 `INTENT_ALIGNER_MODEL`。
 
-每次构图都使用会话目录内 `runs/<backend>-<sanitized-model>-<hash>/` 或带数字后缀的同级目录中的快照。哈希取 SHA-256 的前 12 个十六进制字符，输入依次为后端名、一个空字节、原始模型名、一个空字节和合并后的会话记录字节。只有目录中的 `cutter.sha256` 与当前切分器的摘要一致时才能续跑。摘要缺失或不同时，后台进程另选目录，手动执行原目录的 `run.sh` 会停止。同一会话的构图任务会依次执行，期间仍可切分新一轮的记录。在 POSIX 系统上，即使后台进程被杀死，执行构图的 shell 仍会持有构图锁。其他构图任务会等到锁释放，Stop 也会在锁释放后才提示中断。
+每次构图都使用会话目录内 `runs/<backend>-<sanitized-model>-<hash>-<cutter>/` 目录中的快照。哈希取 SHA-256 的前 12 个十六进制字符，输入依次为后端名、一个空字节、原始模型名、一个空字节和合并后的会话记录字节。目录名的最后一段是切分器摘要的前 12 位，因此构图不会沿用其他切分器的结果，旧目录的 `run.sh` 也会停止。插件更新后，即使会话没有变化，下一次 `SessionEnd` 也会重新构图并再次调用模型。同一会话的构图任务会依次执行，期间仍可切分新一轮的记录。在 POSIX 系统上，即使后台进程被杀死，执行构图的 shell 仍会持有构图锁。其他构图任务会等到锁释放，Stop 也会在锁释放后才提示中断。
 
 运行目录里有 `run.sh`、快照、摘要和分段结果，`extract/` 保存意图图，`llm-home/` 保存模型调用记录。将 `RUN` 设为 `build.json` 中记录的目录，用 `"$PY" -P -m intent_aligner.replay "$RUN"` 查看回放。**仅在该会话没有构图任务运行时**，才可用 `bash "$RUN/run.sh"` 手动续跑压缩和提取。手动运行不经过自动构图的锁，也不会更新 `build.json`。
 
