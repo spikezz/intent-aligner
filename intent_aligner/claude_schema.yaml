@@ -322,6 +322,7 @@ attachment:instructions:
   since: 2.1.252
   owner: system
   fields:
+    besideToolResults: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Like renderedBesideToolResult, this flag records placement only. The files and rendered blocks carry the instructions and framing."}
     changed: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Change markers and reload reasons. Files and rendered framing supply the text."}
     files: {since: 2.1.252, owner: system, handling: captured, note: "Section verbatim source text. Retain the additional rendered framing once per session."}
     reason: {since: 2.1.252, owner: none, handling: bookkeeping, values: text, note: "Change markers and reload reasons. Files and rendered framing supply the text."}
@@ -1441,7 +1442,7 @@ record:user:
     toolDenialBeforeRun: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Execution phase of the denial."}
     toolDenialByPerson: {since: 2.1.358, owner: user, handling: captured, values: boolean, note: "Identifies a personal denial before any wording is interpreted."}
     toolDenialAskedLater: {since: 2.1.358, owner: system, handling: bookkeeping, values: boolean, note: "Execution state outside the result text."}
-    toolDenialKind: {since: 2.1.220, owner: user, handling: captured, values: ["cancelled", "interrupted", "permission-rule", "user-rejected", "automode-blocked"], note: "Explicit user decisions become signals. Automatic decisions add no user speech."}
+    toolDenialKind: {since: 2.1.220, owner: user, handling: captured, values: ["cancelled", "interrupted", "permission-rule", "user-rejected", "automode-blocked", "automode-unavailable"], note: "Explicit user decisions become signals. Automatic denials, including when auto mode is unavailable, keep the tool result as an observation."}
     toolEndsTurn: {since: 2.1.322, owner: none, handling: bookkeeping, values: boolean, note: "Execution state outside the result text."}
     toolRefusal: {since: 2.1.358, owner: system, handling: repeats, note: "The accompanying result or message already carries the wording."}
     toolResultFileRefusal: {since: 2.1.358, owner: system, handling: captured, note: "Keep file refusal details missing from the result. A file refusal alone does not establish who denied the call."}
