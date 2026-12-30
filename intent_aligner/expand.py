@@ -1,27 +1,15 @@
-"""The first stage of every call whose prompt carries the intent graph.
-
-Each edge's evidence is shown as an id (store.graph_with_status). Before a call does
-its task, its own first stage asks the model, round after round, which edges' evidence
-it needs in full; the next round shows those edges with their text and the round that
-asked for them. The rounds end when a round asks for nothing new, and the task is then
-asked against the graph as expanded so far.
-"""
+"""Ask which evidence to expand until all ids are shown or two rounds add nothing."""
 
 from __future__ import annotations
 
-import itertools
+import re
 from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 
-from intent_aligner.llm import (
-    TRUNCATED_FEEDBACK,
-    Ask,
-    ThinkingCapped,
-    TruncatedReply,
-    capped_review,
-)
+from intent_aligner.llm import Ask
+from intent_aligner.settle import Round, run_rounds
 
 # Both stages describe the graph with it, where they describe the header.
 EVIDENCE_NOTE = (
@@ -71,11 +59,6 @@ def expansion_prompt(task: str, intro: str, context: str) -> str:
     return f"{opening}{intro}\n\n{context}\n\n{_RULES}"
 
 
-def round_note(number: int, last: list[str]) -> str:
-    """What the prompt of round `number` ends with; `last` are the ids the round before expanded."""
-    return f"这是第 {number} 轮。上一轮展开的编号：{'、'.join(last) or '无'}。"
-
-
 class _Need(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -83,60 +66,49 @@ class _Need(BaseModel):
 
 
 def expand(
-    ask: Ask, render: Callable[[Mapping[str, int], str], str], known: Collection[str]
-) -> tuple[dict[str, int], list[str], str]:
-    """The evidence ids the first stage expanded, each with its round, its capped reviews,
-    and the prompt of its last round without the round note.
-
-    `render(expanded, note)` gives the prompt with the given ids expanded, fitted so that
-    it still fits with `note` after it. The second stage asks its task on the last
-    round's prompt, so it sees the same window the expansion was decided on. A round that
-    asks only for ids that are unknown or already expanded asks for nothing new and ends
-    the rounds, so they end. A round with no valid reply after NEED_ATTEMPTS also ends
-    them, with a review, and the task goes on with what was expanded before it. With no
-    `known` ids there is nothing to ask for, so no round is asked.
-    """
+    ask: Ask,
+    render: Callable[[Mapping[str, int], str], str],
+    known: Collection[str],
+) -> tuple[dict[str, int], list[str]]:
+    """Each id keeps the number of the first round that expanded it."""
     if not known:
-        return {}, [], render({}, "")
+        return {}, []
     expanded: dict[str, int] = {}
-    reviews: list[str] = []
-    last: list[str] = []
-    for number in itertools.count(1):
-        note = round_note(number, last)
-        prompt = render(expanded, note)
-        need = _need(ask, f"{prompt}\n\n{note}", number, reviews)
-        last = [i for i in dict.fromkeys(need or []) if i in known and i not in expanded]
-        if not last:
-            return expanded, reviews, prompt
-        expanded.update(dict.fromkeys(last, number))
-    raise AssertionError("itertools.count does not end")
 
+    def parse(reply: str, current: Round[list[str]] | None, number: int) -> Round[list[str]]:
+        need = _Need.model_validate_json(reply).need
+        added, refused = [], []
+        for key in dict.fromkeys(need):
+            if key in expanded:
+                refused.append(f"{key}：已经展开")
+            elif key in known:
+                expanded[key] = number
+                added.append(key)
+            elif re.match(r"[IGLT]\d", key):
+                refused.append(f"{key}：这个调用不能展开这种编号")
+            else:
+                refused.append(f"{key}：编号不存在")
+        tail = (
+            f"这是第 {number + 1} 轮。上一轮展开的编号：{'、'.join(added) or '无'}。\n"
+            f"<上一轮展开请求>\n{reply}\n</上一轮展开请求>\n"
+            f"未展开的编号及原因：{'、'.join(refused) or '无'}。"
+        )
+        return Round(
+            answer=need,
+            reply=reply,
+            tail=tail,
+            confirmed=not added,
+            done=len(expanded) == len(known),
+        )
 
-def _need(ask: Ask, prompt: str, number: int, reviews: list[str]) -> list[str] | None:
-    """The ids round `number` asks for; None when it gave no valid reply."""
-    feedback = ""
-    failures = 0
-    while failures < NEED_ATTEMPTS:
-        try:
-            return _Need.model_validate_json(ask(prompt + feedback)).need
-        except ThinkingCapped as error:
-            try:
-                need = _Need.model_validate_json(error.text).need
-            except ValidationError as rejected:
-                failures += 1
-                feedback = _rejection(rejected)
-                continue
-            reviews.append(f"expansion round {number}: {capped_review(error)}")
-            return need
-        except TruncatedReply:
-            failures += 1
-            feedback = f"\n\n{TRUNCATED_FEEDBACK}"
-        except ValidationError as error:
-            failures += 1
-            feedback = _rejection(error)
-    reviews.append(f"expansion round {number} gave no valid answer: {feedback.strip()}")
-    return None
-
-
-def _rejection(error: ValidationError) -> str:
-    return f"\n\n你上一次的回答不是要求的 JSON，请重新回答：{error}"
+    result = run_rounds(
+        ask,
+        None,
+        lambda tail: render(expanded, tail),
+        parse,
+        NEED_ATTEMPTS,
+        first_tail="这是第 1 轮。上一轮展开的编号：无。",
+    )
+    if result.failure is not None:
+        result.reviews.append(f"expansion round 1 gave no valid answer: {result.failure}")
+    return expanded, result.reviews

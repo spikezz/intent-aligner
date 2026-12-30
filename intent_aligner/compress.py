@@ -22,24 +22,23 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import partial
 from pathlib import Path
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, model_validator
+import attrs
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
-from intent_aligner.evidence import SourceText, locate_quote
+from intent_aligner.evidence import locate_quote
 from intent_aligner.intent import INTENT_SCHEMA, Intent
 from intent_aligner.llm import (
     CALL_SUBJECT,
     CALLS_FILE,
-    TRUNCATED_FEEDBACK,
     Ask,
     CallLog,
     LLMError,
-    ThinkingCapped,
-    TruncatedReply,
     asker,
-    capped_review,
     qwen_tokens,
 )
+from intent_aligner.settle import Reviewable, append_tail
 from intent_aligner.units import (
     THINKING_SEPARATOR,
     AIThinking,
@@ -53,6 +52,7 @@ from intent_aligner.units import (
     speaker_label,
 )
 from intent_aligner.window import (
+    ANSWER_ROOM,
     DIGEST_ADAPTER,
     PROMPT_BUDGET,
     CallDigest,
@@ -70,15 +70,13 @@ from intent_aligner.window import (
 
 MAX_ATTEMPTS = 3
 VERBATIM_CHARS = 600
-# Room kept free for the retry feedback a second attempt appends.
-FEEDBACK_ROOM = 1_000
 # Reserve space for the result when repeating call context in every chunk.
 MIN_RESULT_ROOM = 1_000
 # A round's opening speech is repeated in every batch of its trajectory, so it is cut to
 # this many tokens; the corpus has single messages (38cb90a8) larger than a whole prompt.
 MESSAGE_ROOM = 2_000
-# Room for the "（第 i/n 段）" label on a chunked result.
-LABEL_ROOM = 50
+# Current answer with its problems, a rejected reply, and the check and retry wording.
+REVIEW_ROOM = 2 * ANSWER_ROOM + 1_024
 
 CALL_SYSTEM_PROMPT = """\
 你在提炼 AI 助手一次工具调用的意图，让后面读对话的人不看原文也知道这次调用是做什么的。<调用> 是这次调用的完整原文，前面若有 <思考>，是 AI 在调用前写下的想法。
@@ -134,13 +132,17 @@ class _CallAnswer(BaseModel):
     def _evidence_quotes_the_call(self, info: ValidationInfo) -> _CallAnswer:
         sources = info.context
         assert isinstance(sources, list)
+        errors = []
         for intent in self.intents:
             try:
                 locate_quote(intent.evidence, sources, unique=False)
             except ValueError as error:
-                if len(sources) == 1:
-                    raise ValueError(f"这些 evidence 不是 <调用> 原文的摘录：{error}") from error
-                raise ValueError(f"请从 <思考> 或 <调用> 中原样摘录依据。{error}") from error
+                errors.append(str(error))
+        if errors:
+            message = "；".join(errors)
+            if len(sources) == 1:
+                raise ValueError(f"这些 evidence 不是 <调用> 原文的摘录：{message}")
+            raise ValueError(f"请从 <思考> 或 <调用> 中原样摘录依据。{message}")
         return self
 
 
@@ -163,8 +165,8 @@ class _ResultAnswer(_SummaryAnswer):
 def compress_conversation(
     items: Sequence[Item],
     done: Digests,
-    ask_call: Ask,
-    ask_result: Ask,
+    ask_call: Reviewable,
+    ask_result: Reviewable,
     count: Count,
     workers: int,
 ) -> Iterator[Digest]:
@@ -241,8 +243,8 @@ def _compress_pair(
     result: Observation | None,
     correction: str | None,
     done: Digests,
-    ask_call: Ask,
-    ask_result: Ask,
+    ask_call: Reviewable,
+    ask_result: Reviewable,
     count: Count,
 ) -> list[Digest]:
     """A call (unless done) then its result; a rejected or unanswered call has no result."""
@@ -255,27 +257,17 @@ def _compress_pair(
         digest = _compress_call(items, index, ask_call, count)
         made.append(digest)
     if result is not None and call.tool_use_id not in done.results:
-        head = f"<调用>\n意图：{digest.purpose}\n原文：\n{call.text}\n</调用>\n\n"
-        if correction:
-            context = f"<用户修改>\n{correction}\n</用户修改>\n\n"
-            if _result_room(head + context, count) >= MIN_RESULT_ROOM:
-                head += context
-            else:
-                head = f"<调用>\n意图：{digest.purpose}\n</调用>\n\n"
-                if _result_room(head + context, count) >= MIN_RESULT_ROOM:
-                    head += context
-                else:
-                    head += "<用户修改>用户修改提议后才批准，原文过长，详见用户修改信号。</用户修改>\n\n"
+        head = _result_head(call.text, digest.purpose, correction, count)
         made.append(_compress_result(result, head, ask_result, count))
     return made
 
 
-def _call_prompt(call: ToolCall, thinking: str, count: Count) -> tuple[str, int]:
+def _call_prompt(call: ToolCall, thinking: str, count: Count, tail: str) -> tuple[str, int]:
     """Reserve the full call first. Count the label and delimiters with the retained suffix."""
-    prompt = f"<调用>\n{call.text}\n</调用>"
-    room = PROMPT_BUDGET - count(CALL_SYSTEM_PROMPT) - FEEDBACK_ROOM
+    prompt = append_tail(f"<调用>\n{call.text}\n</调用>", tail)
+    room = PROMPT_BUDGET - count(CALL_SYSTEM_PROMPT)
     if count(prompt) > room:
-        raise LLMError(
+        raise WindowError(
             f"Tool call {call.tool_use_id} needs {count(prompt):,} tokens but the prompt budget "
             f"leaves {room:,}; the largest call in the corpus was 6,116, so check its input."
         )
@@ -302,25 +294,55 @@ def _call_prompt(call: ToolCall, thinking: str, count: Count) -> tuple[str, int]
     return with_thinking(low), low
 
 
-def _compress_call(items: Sequence[Item], index: int, ask: Ask, count: Count) -> CallDigest:
+@attrs.frozen(slots=True, kw_only=True)
+class _LocatedCall:
+    answer: _CallAnswer
+    start: int = attrs.field(eq=False)
+
+
+def _compress_call(items: Sequence[Item], index: int, ask: Reviewable, count: Count) -> CallDigest:
     item = items[index]
     assert isinstance(item, ToolCall)
     sources = call_sources(items, index)
     thinking = THINKING_SEPARATOR.join(s.text for s in sources[:-1])
-    prompt, start = _call_prompt(item, thinking, count)
-    if start:
-        sources = call_sources(items, index, start)
-    answer, review = _ask_until_valid(ask, prompt, _CallAnswer, item.tool_use_id, sources)
+    start = 0
+
+    def render(tail: str) -> str:
+        nonlocal start
+        prompt, start = _call_prompt(item, thinking, count, tail)
+        return prompt
+
+    def parse(reply: str) -> _LocatedCall:
+        shown = call_sources(items, index, start) if start else sources
+        return _LocatedCall(
+            answer=_CallAnswer.model_validate_json(reply, context=shown), start=start
+        )
+
+    try:
+        result = ask.settle(render, parse, MAX_ATTEMPTS)
+    except WindowError as error:
+        if not isinstance(error.answer, _LocatedCall):
+            raise LLMError(str(error)) from error
+        kept = error.answer
+        reviews = [*error.reviews, "review round has no room"]
+    else:
+        if result.answer is None:
+            raise LLMError(
+                f"No valid digest for {item.tool_use_id} in {result.calls} attempts: {result.failure}"
+            )
+        kept, reviews = result.answer, result.reviews
     return CallDigest(
         tool_use_id=item.tool_use_id,
-        intents=answer.intents,
-        targets=answer.targets,
-        thinking_start=start,
-        review_reason=review,
+        intents=kept.answer.intents,
+        targets=kept.answer.targets,
+        thinking_start=kept.start,
+        review_reason="; ".join(reviews) or None,
     )
 
 
-def _compress_standalone(item: Observation | AIThinking, ask: Ask, count: Count) -> list[Digest]:
+def _compress_standalone(
+    item: Observation | AIThinking, ask: Reviewable, count: Count
+) -> list[Digest]:
     uuid = item.source.uuid
     if len(item.text) <= VERBATIM_CHARS:
         digest = ThinkingDigest if isinstance(item, AIThinking) else PushedDigest
@@ -330,29 +352,39 @@ def _compress_standalone(item: Observation | AIThinking, ask: Ask, count: Count)
     return [_compress_result(item, f"【{item_label(item)}】\n", ask, count)]
 
 
-def _result_room(head: str, count: Count) -> int:
-    return PROMPT_BUDGET - count(RESULT_SYSTEM_PROMPT) - count(head) - FEEDBACK_ROOM - LABEL_ROOM
+def _head_room(system: str, tag: str, count: Count, minimum: int) -> int:
+    label = f"<{tag}>（第 1 段，后面还有）\n\n</{tag}>"
+    return PROMPT_BUDGET - count(system) - count(label) - REVIEW_ROOM - minimum
+
+
+def _result_head(text: str, purpose: str, correction: str | None, count: Count) -> str:
+    """Keep the corrected proposal in view. Only the result's copy of the call can be cut."""
+    room = _head_room(RESULT_SYSTEM_PROMPT, "结果", count, MIN_RESULT_ROOM)
+    start = f"<调用>\n意图：{purpose}\n"
+    end = "</调用>\n\n"
+    if correction:
+        context = f"<用户修改>\n{correction}\n</用户修改>\n\n"
+        if count(start + end + context) > room:
+            return (
+                start
+                + end
+                + "<用户修改>用户修改提议后才批准，原文过长，详见用户修改信号。</用户修改>\n\n"
+            )
+        end += context
+    head = f"{start}原文：\n{text}\n{end}"
+    if count(head) <= room:
+        return head
+    prefix = f"{start}原文（太长，只保留开头）：\n"
+    available = room - count(prefix + "\n" + end)
+    if available <= 0:
+        return start + end
+    return f"{prefix}{text[: _longest_prefix(text, available, count)]}\n{end}"
 
 
 def _compress_result(
-    item: Observation | AIThinking, head: str, ask: Ask, count: Count
+    item: Observation | AIThinking, head: str, ask: Reviewable, count: Count
 ) -> ResultDigest | PushedDigest | ThinkingDigest:
-    room = _result_room(head, count)
-    if room < MIN_RESULT_ROOM:
-        raise LLMError(
-            f"Item {item.digest_key} leaves {room:,} tokens for each chunk of its result, "
-            f"below {MIN_RESULT_ROOM:,}; check the input."
-        )
-    parts = chunks(item.text, room, count)
-    summaries = []
-    reviews = []
-    for number, part in enumerate(parts, 1):
-        label = f"（第 {number}/{len(parts)} 段）" if len(parts) > 1 else ""
-        prompt = f"{head}<结果>{label}\n{part}\n</结果>"
-        answer, review = _ask_until_valid(ask, prompt, _ResultAnswer, item.digest_key)
-        summaries.append(answer.summary)
-        if review is not None:
-            reviews.append(f"chunk {number}/{len(parts)}: {review}")
+    summaries, reviews = _summaries(item.text, head, ask, count, item.digest_key, trajectory=False)
     reason = "; ".join(reviews) or None
     if isinstance(item, AIThinking):
         return ThinkingDigest(uuid=item.source.uuid, summaries=summaries, review_reason=reason)
@@ -362,39 +394,28 @@ def _compress_result(
 
 
 def summarize_trajectory(
-    speech: Speech | None, trajectory: list[str], ask: Ask, count: Count, where: str
+    speech: Speech | None, trajectory: list[str], ask: Reviewable, count: Count, where: str
 ) -> tuple[str, list[str]]:
     """One passage for `trajectory`, the level-one lines of consecutive tool records.
 
     `ask` must carry ROUND_SYSTEM_PROMPT and SUMMARY_SCHEMA; `where` names the records
-    in the errors raised. The list holds the review reasons of capped answers the passage
-    was made from. Raises WindowError when the speech leaves no room for them.
+    in the errors raised. The list holds any review reasons for the passage.
     """
-    head = _speech_block(speech, count)
-    room = PROMPT_BUDGET - count(ROUND_SYSTEM_PROMPT) - count(head) - FEEDBACK_ROOM - LABEL_ROOM
-    if room <= 0:
-        raise WindowError(
-            f"{where}: the compression prompt has no room left for the trajectory "
-            f"({room} tokens after the system prompt and the speech)"
-        )
     lines = trajectory
     reviews = []
+    minimum = MIN_RESULT_ROOM
     while True:
-        parts = chunks("\n".join(lines), room, count)
-        summaries = []
-        for number, part in enumerate(parts, 1):
-            label = f"（第 {number}/{len(parts)} 段）" if len(parts) > 1 else ""
-            prompt = f"{head}<轨迹>{label}\n{part}\n</轨迹>"
-            answer, review = _ask_until_valid(ask, prompt, _SummaryAnswer, where)
-            summaries.append(answer.summary)
-            if review is not None:
-                reviews.append(review)
-        if len(summaries) == 1:
-            return summaries[0], reviews
+        head = _speech_block(speech, count, minimum)
+        summaries, reasons = _summaries("\n".join(lines), head, ask, count, where, trajectory=True)
+        reviews.extend(reasons)
+        if len(summaries) <= 1:
+            return "".join(summaries), reviews
+        # A merge must fit at least two full summaries even after showing earlier parts.
+        minimum = 3 * ANSWER_ROOM
         lines = [" ".join(summary.split()) for summary in summaries]
 
 
-def _speech_block(speech: Speech | None, count: Count) -> str:
+def _speech_block(speech: Speech | None, count: Count, minimum: int) -> str:
     """The `<发言>` block a round prompt starts with; empty for tool work before any speech."""
     if speech is None:
         return ""
@@ -402,71 +423,111 @@ def _speech_block(speech: Speech | None, count: Count) -> str:
     queued = isinstance(speech, UserMessage) and speech.queued and speech.delivered
     label = f"（{speaker_label(speech)}）" + ("（AI 工作时发出）" if queued else "")
     if count(text) > MESSAGE_ROOM:
-        text, label = chunks(text, MESSAGE_ROOM, count)[0], f"{label}（太长，只保留开头）"
-    return f"<发言>{label}\n{text}\n</发言>\n"
+        text = _first_part(text, 0, MESSAGE_ROOM, count)
+        label += "（太长，只保留开头）"
+    head = f"<发言>{label}\n{text}\n</发言>\n"
+    # A relay's channel and sender can themselves be long.
+    if count(head) > _head_room(ROUND_SYSTEM_PROMPT, "轨迹", count, minimum):
+        label = label[: _longest_prefix(label, MESSAGE_ROOM, count)]
+        return f"<发言>{label}（太长，只保留开头）\n{text}\n</发言>\n"
+    return head
 
 
-def chunks(text: str, room: int, count: Count) -> list[str]:
-    """Cut `text` at line ends into pieces of at most `room` tokens; longer lines are cut inside.
-
-    Examples:
-        >>> chunks("ab\\ncd\\nef", 6, len)
-        ['ab\\ncd\\n', 'ef']
-        >>> chunks("abcdefgh", 3, len)
-        ['abc', 'def', 'gh']
-    """
-    pieces: list[str] = []
-    current = ""
-    for line in text.splitlines(keepends=True):
-        if current and count(current + line) > room:
-            pieces.append(current)
-            current = ""
-        while count(line) > room:
-            cut = _longest_prefix(line, room, count)
-            pieces.append(line[:cut])
-            line = line[cut:]
-        current += line
-    if current:
-        pieces.append(current)
-    return pieces
-
-
-def _longest_prefix(line: str, room: int, count: Count) -> int:
-    """Binary search, because token counts do not grow in step with characters."""
-    low, high = 1, len(line)
-    while low < high:
-        middle = (low + high + 1) // 2
-        if count(line[:middle]) <= room:
+def _longest_prefix(text: str, room: int, count: Count, start: int = 0) -> int:
+    """Find the end of one part without counting the entire unprocessed suffix each time."""
+    if room <= 0:
+        raise WindowError("No room for a prefix")
+    low, high = start, min(start + room, len(text))
+    while count(text[start:high]) <= room:
+        if high == len(text):
+            return high
+        low, high = high, min(start + 2 * (high - start), len(text))
+    while low + 1 < high:
+        middle = (low + high) // 2
+        if count(text[start:middle]) <= room:
             low = middle
         else:
-            high = middle - 1
+            high = middle
+    if low == start:
+        raise WindowError("The first character does not fit")
     return low
 
 
-def _ask_until_valid[Answer: BaseModel](
-    ask: Ask, prompt: str, schema: type[Answer], key: str, context: list[SourceText] | None = None
-) -> tuple[Answer, str | None]:
-    """The first valid answer, and a review reason when its thinking reached the cap.
+def _first_part(text: str, start: int, room: int, count: Count) -> str:
+    r"""Prefer whole lines. A single overlong line is split inside.
 
-    A capped answer that fails validation sends its error along, so the next sample does
-    not repeat it.
+    Examples:
+        >>> _first_part("ab\ncd\nef", 0, 7, len)
+        'ab\ncd\n'
+        >>> _first_part("abcdefgh", 3, 3, len)
+        'def'
     """
-    feedback = ""
-    for _ in range(MAX_ATTEMPTS):
-        try:
-            return schema.model_validate_json(ask(prompt + feedback), context=context), None
-        except ThinkingCapped as error:
-            try:
-                answer = schema.model_validate_json(error.text, context=context)
-            except ValidationError as rejected:
-                feedback = f"\n\n你上一次的回答不符合要求，请重新回答：{rejected}"
-                continue
-            return answer, capped_review(error)
-        except TruncatedReply:
-            feedback = f"\n\n{TRUNCATED_FEEDBACK}"
-        except ValidationError as error:
-            feedback = f"\n\n你上一次的回答不符合要求，请重新回答：{error}"
-    raise LLMError(f"No valid digest for {key} in {MAX_ATTEMPTS} attempts: {feedback}")
+    end = _longest_prefix(text, room, count, start)
+    if end < len(text):
+        newline = text.rfind("\n", start, end)
+        if newline >= start:
+            end = newline + 1
+    return text[start:end]
+
+
+def _earlier_summaries(summaries: list[str], room: int, count: Count) -> str:
+    """Show the newest complete summaries that fit, including the omission notice."""
+    if not summaries:
+        return ""
+    shown = ""
+    for omitted in range(len(summaries), -1, -1):
+        note = f"（更早的 {omitted} 段未显示）\n" if omitted else ""
+        prior = "\n".join(summaries[omitted:])
+        block = f"<此前各段的概括>\n{note}{prior}\n</此前各段的概括>\n\n"
+        if count(block) <= room:
+            shown = block
+        elif count(prior) > room:
+            break
+    return shown
+
+
+def _summaries(
+    text: str, head: str, ask: Reviewable, count: Count, where: str, *, trajectory: bool
+) -> tuple[list[str], list[str]]:
+    tag = "轨迹" if trajectory else "结果"
+    system = ROUND_SYSTEM_PROMPT if trajectory else RESULT_SYSTEM_PROMPT
+    schema = _SummaryAnswer if trajectory else _ResultAnswer
+    budget = PROMPT_BUDGET - count(system)
+    room = budget - REVIEW_ROOM - count(f"{head}<{tag}>\n\n</{tag}>")
+    summaries: list[str] = []
+    reviews: list[tuple[int, str]] = []
+    start = 0
+    while start < len(text):
+        number = len(summaries) + 1
+        if not summaries and count(text) <= room:
+            part, earlier, label = text, "", ""
+        else:
+            more = f"（第 {number} 段，后面还有）"
+            last = f"（第 {number} 段，最后一段）"
+            available = room - max(count(more), count(last))
+            earlier = _earlier_summaries(summaries, available // 4, count)
+            part = _first_part(text, start, available - count(earlier), count)
+            label = last if start + len(part) == len(text) else more
+        prompt = f"{head}{earlier}<{tag}>{label}\n{part}\n</{tag}>"
+
+        def render(tail: str, base: str = prompt) -> str:
+            fitted = append_tail(base, tail)
+            if count(fitted) > budget:
+                message = f"{where}: {tag} and feedback exceed the prompt budget"
+                if trajectory:
+                    raise WindowError(message)
+                raise LLMError(message)
+            return fitted
+
+        result = ask.settle(render, schema.model_validate_json, MAX_ATTEMPTS)
+        if result.answer is None:
+            raise LLMError(
+                f"No valid digest for {where} in {result.calls} attempts: {result.failure}"
+            )
+        summaries.append(result.answer.summary)
+        reviews.extend((number, r) for r in result.reviews)
+        start += len(part)
+    return summaries, [f"chunk {n}/{len(summaries)}: {r}" for n, r in reviews]
 
 
 def _until(items: list[Item], uuid: str | None) -> list[Item]:
@@ -506,18 +567,12 @@ def main() -> None:
     done = load_digests(args.out) if args.out.exists() else Digests()
     llm_args = (args.backend, args.model, args.effort)
     log = CallLog(path=args.out.parent / CALLS_FILE)
-    ask_call = asker(
-        *llm_args, CALL_SYSTEM_PROMPT, CALL_SCHEMA, args.stream, log, "call", refuse_capped=True
-    )
-    ask_result = asker(
-        *llm_args,
-        RESULT_SYSTEM_PROMPT,
-        SUMMARY_SCHEMA,
-        args.stream,
-        log,
-        "result",
-        refuse_capped=True,
-    )
+
+    def send_to(name: str, system: str, schema: dict[str, Any]) -> Ask:
+        return asker(*llm_args, system, schema, args.stream, log, name, refuse_capped=True)
+
+    ask_call = Reviewable.bind(send_to, "call", CALL_SYSTEM_PROMPT, CALL_SCHEMA)
+    ask_result = Reviewable.bind(send_to, "result", RESULT_SYSTEM_PROMPT, SUMMARY_SCHEMA)
     digests = compress_conversation(items, done, ask_call, ask_result, qwen_tokens, args.workers)
     with args.out.open("a", encoding="utf-8") as out:
         for digest in digests:

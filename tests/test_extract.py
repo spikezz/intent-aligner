@@ -16,7 +16,6 @@ from intent_aligner.expand import RECORD_CHARS
 from intent_aligner.extract import (
     CALL_ATTEMPTS,
     EXPANSION_PROMPTS,
-    FEEDBACK_ROOM,
     G_SYSTEM_PROMPT,
     T_ATTEMPTS,
     T_SYSTEM_PROMPT,
@@ -76,7 +75,7 @@ from intent_aligner.window import (
     ToolCompression,
     render_items,
 )
-from tests.test_segment import _answer, _Script, _whole_rest
+from tests.test_segment import _answer, _confirm, _reviewed, _Script, _whole_rest
 from tests.test_window import TIMELINE, _call, _call_digest, _result, _source, _user
 
 FULL = Digests(
@@ -206,21 +205,21 @@ def _assignments(
     rule_segment: Ask = _not_asked,
 ) -> list[Assignment]:
     asks = Asks(
-        topic=ask,
-        signal=signal,
-        registry=registry,
-        aggregate=aggregate,
-        tool_intent=tool_intent,
-        relation=relation,
-        step_relation=step_relation,
-        standing=standing,
-        outcome=outcome,
-        outcome_summary=outcome_summary,
-        outcome_update=outcome_update,
-        round=round_ask,
-        segment=segment,
-        rule_segment=rule_segment,
-        rule_registry=rule_registry,
+        topic=_reviewed(ask),
+        signal=_reviewed(signal),
+        registry=_reviewed(registry),
+        aggregate=_reviewed(aggregate),
+        tool_intent=_reviewed(tool_intent),
+        relation=_reviewed(relation),
+        step_relation=_reviewed(step_relation),
+        standing=_reviewed(standing),
+        outcome=_reviewed(outcome),
+        outcome_summary=_reviewed(outcome_summary),
+        outcome_update=_reviewed(outcome_update),
+        round=_reviewed(round_ask),
+        segment=_reviewed(segment),
+        rule_segment=_reviewed(rule_segment),
+        rule_registry=_reviewed(rule_registry),
         expand=NO_EXPANSION,
     )
     stores = stores or Stores(merged_file="merged.jsonl", items=items)
@@ -269,7 +268,7 @@ def test_a_rejected_call_is_the_users_decision_and_asks_call_t() -> None:
     assignments = _assignments(items, {"u1": [_segment(0, 3)]}, FULL, _new_then_first(prompts))
 
     got = [(a.unit.kind, a.attempts) for a in assignments]
-    assert got == [("user_segment", 1), ("tool_call", 1), ("user_signal", 1)], got
+    assert got == [("user_segment", 3), ("tool_call", 3), ("user_signal", 3)], got
     assert len(prompts) == 3, f"{len(prompts)} calls; the rejection must reach call T"
 
 
@@ -377,8 +376,8 @@ def test_retry_feedback_reaches_the_model() -> None:
 
     first = _run(ask)[0]
 
-    assert first.attempts == 2, first
-    assert "不是要求的 JSON" in prompts[1], prompts[1]
+    assert first.attempts == 4, first
+    assert "回答没有通过检查" in prompts[1], prompts[1]
 
 
 def test_a_truncated_reply_is_retried() -> None:
@@ -392,7 +391,7 @@ def test_a_truncated_reply_is_retried() -> None:
 
     first = _run(ask)[0]
 
-    assert first.attempts == 2, first
+    assert first.attempts == 4, first
     assert TRUNCATED_FEEDBACK in prompts[1], prompts[1]
 
 
@@ -912,8 +911,8 @@ LONG_SEGMENTS: dict[str, list[Segment]] = {
 
 
 def _heavy_results(text: str) -> int:
-    """Each level-1 result costs a ninth of the budget, so the round outgrows it after a few."""
-    return len(text) + PROMPT_BUDGET // 9 * text.count("【工具结果】")
+    """Each level-1 result costs an eighth of the budget, so the round outgrows it after a few."""
+    return len(text) + PROMPT_BUDGET // 8 * text.count("【工具结果】")
 
 
 def _long_run(
@@ -927,21 +926,21 @@ def _long_run(
         return json.dumps({"summary": f"压缩{len(round_prompts)}"})
 
     asks = Asks(
-        topic=_new_then_first(t_prompts),
-        signal=_no_signal_intents,
-        registry=_all_new,
-        aggregate=aggregate,
-        tool_intent=_no_repeats,
-        relation=_no_edges,
-        step_relation=_no_edges,
-        standing=_not_asked,
-        outcome=_no_outcomes,
-        outcome_summary=_no_outcomes_summary,
-        outcome_update=_unchanged_outcomes,
-        round=ask_round,
-        segment=_not_asked,
-        rule_segment=_not_asked,
-        rule_registry=_not_asked,
+        topic=_reviewed(_new_then_first(t_prompts)),
+        signal=_reviewed(_no_signal_intents),
+        registry=_reviewed(_all_new),
+        aggregate=_reviewed(aggregate),
+        tool_intent=_reviewed(_no_repeats),
+        relation=_reviewed(_no_edges),
+        step_relation=_reviewed(_no_edges),
+        standing=_reviewed(_not_asked),
+        outcome=_reviewed(_no_outcomes),
+        outcome_summary=_reviewed(_no_outcomes_summary),
+        outcome_update=_reviewed(_unchanged_outcomes),
+        round=_reviewed(ask_round),
+        segment=_reviewed(_not_asked),
+        rule_segment=_reviewed(_not_asked),
+        rule_registry=_reviewed(_not_asked),
         expand=NO_EXPANSION,
     )
     stores = Stores(merged_file="merged.jsonl", items=LONG)
@@ -966,11 +965,11 @@ def test_the_oldest_records_are_compressed_only_when_the_prompt_would_not_fit(
 
     assert first.begin == 2, f"the oldest tool record is item 2: {first}"
     assert not any(isinstance(e, Assignment) and e.needs_review for e in events), events
-    budget = PROMPT_BUDGET - FEEDBACK_ROOM
+    budget = PROMPT_BUDGET
     before = [p for p in t_prompts if "已压缩" not in p]
     used = _heavy_results(T_SYSTEM_PROMPT) + _heavy_results(before[-1])
     assert used <= budget, f"the last uncompressed prompt must fit: {used:,}"
-    assert used + PROMPT_BUDGET // 9 > budget, f"one more result would still have fit: {used:,}"
+    assert used + PROMPT_BUDGET // 8 > budget, f"one more result would still have fit: {used:,}"
 
 
 def test_the_passage_replaces_only_tool_records() -> None:
@@ -1026,12 +1025,12 @@ def test_a_rerun_reuses_the_compressions_in_force() -> None:
 def test_earlier_passages_count_against_the_budget(no_following: None) -> None:
     t_prompts: list[str] = []
     _long_run([], t_prompts)
-    budget = PROMPT_BUDGET - FEEDBACK_ROOM
+    budget = PROMPT_BUDGET
     with_first_only = [p for p in t_prompts if "压缩1" in p and "压缩2" not in p]
     used = _heavy_results(T_SYSTEM_PROMPT) + _heavy_results(with_first_only[-1])
 
     assert used <= budget, f"the last prompt before the second compression must fit: {used:,}"
-    assert used + PROMPT_BUDGET // 9 > budget, (
+    assert used + PROMPT_BUDGET // 8 > budget, (
         f"second compression too early: {used:,} of {budget:,} used with passage 1 counted"
     )
 
@@ -1044,12 +1043,12 @@ def test_what_call_g_sees_ahead_counts_against_the_budget() -> None:
         return _one_aggregate(prompt)
 
     _long_run([], [], aggregate=aggregate)
-    budget = PROMPT_BUDGET - FEEDBACK_ROOM
+    budget = PROMPT_BUDGET
     ahead = [p for p in g_prompts if "【工具结果】" in p.split("<此后的对话>")[1]]
     used = [_heavy_results(G_SYSTEM_PROMPT) + _heavy_results(p) for p in ahead]
 
     assert all(u <= budget for u in used), f"a prompt with what follows must fit: {used}"
-    assert max(used) + PROMPT_BUDGET // 9 > budget, f"never near the budget: {max(used):,}"
+    assert max(used) + PROMPT_BUDGET // 8 > budget, f"never near the budget: {max(used):,}"
 
 
 def test_call_g_alone_sees_what_follows_the_unit() -> None:
@@ -1092,21 +1091,21 @@ def test_an_earlier_round_is_compressed_before_the_current_one(no_following: Non
     )
     segments = {"u1": [_segment(0, 3, "第一轮")], "u2": [_segment(0, 3, "第二轮")]}
     asks = Asks(
-        topic=_new_then_first([]),
-        signal=_no_signal_intents,
-        registry=_all_new,
-        aggregate=_one_aggregate,
-        tool_intent=_no_repeats,
-        relation=_no_edges,
-        step_relation=_no_edges,
-        standing=_not_asked,
-        outcome=_no_outcomes,
-        outcome_summary=_no_outcomes_summary,
-        outcome_update=_unchanged_outcomes,
-        round=lambda _: json.dumps({"summary": "压缩"}),
-        segment=_not_asked,
-        rule_segment=_not_asked,
-        rule_registry=_not_asked,
+        topic=_reviewed(_new_then_first([])),
+        signal=_reviewed(_no_signal_intents),
+        registry=_reviewed(_all_new),
+        aggregate=_reviewed(_one_aggregate),
+        tool_intent=_reviewed(_no_repeats),
+        relation=_reviewed(_no_edges),
+        step_relation=_reviewed(_no_edges),
+        standing=_reviewed(_not_asked),
+        outcome=_reviewed(_no_outcomes),
+        outcome_summary=_reviewed(_no_outcomes_summary),
+        outcome_update=_reviewed(_unchanged_outcomes),
+        round=_reviewed(lambda _: json.dumps({"summary": "压缩"})),
+        segment=_reviewed(_not_asked),
+        rule_segment=_reviewed(_not_asked),
+        rule_registry=_reviewed(_not_asked),
         expand=NO_EXPANSION,
     )
     stores = Stores(merged_file="merged.jsonl", items=items)
@@ -1293,7 +1292,7 @@ def test_call_c_reads_an_excerpt_in_conversation_order_although_expanded_records
     def relation(prompt: str) -> str:
         if "<展开的工具记录>" not in prompt:
             return '{"edges": []}'
-        rejected.extend(p for p in [prompt] if "请重新回答" in p)
+        rejected.extend(p for p in [prompt] if "回答没有通过检查" in p)
         edge = {"from": "O001", "to": "G002", "relation": "triggers", "evidence": "意图c2…对象："}
         return json.dumps({"edges": [edge]}, ensure_ascii=False)
 
@@ -1438,7 +1437,7 @@ def test_call_c_drops_a_trigger_into_the_aggregate_that_produced_the_observation
 
     got, stores = _one_round(relation=relation)
 
-    assert not any("请重新回答" in p for p in prompts), "dropping the edge must not ask again"
+    assert not any("回答没有通过检查" in p for p in prompts), "dropping the edge must not ask again"
     assert not any(a.needs_review for a in got), got
     assert _edges(stores) == [], "the dropped edge must not be stored"
 
@@ -1479,7 +1478,7 @@ def test_call_c_keeps_an_aggregate_responding_to_what_the_user_said() -> None:
         timeline, segments, FULL, _new_then_first([]), stores=stores, relation=relation
     )
 
-    assert not any("请重新回答" in p for p in prompts), prompts
+    assert not any("回答没有通过检查" in p for p in prompts), prompts
     assert not any(a.needs_review for a in got), got
     assert [e[:3] for e in _edges(stores)] == [("G001", "I001", "responds")], _edges(stores)
 
@@ -1783,12 +1782,12 @@ def _capped_first(times: int) -> tuple[Ask, list[str]]:
     return ask, prompts
 
 
-def test_a_capped_answer_that_passes_validation_is_kept_without_asking_again() -> None:
+def test_a_capped_answer_that_passes_validation_is_kept_and_checked() -> None:
     ask, _ = _capped_first(1)
     got = _run(ask)
     first = got[0]
 
-    assert (first.topic, first.needs_review, first.attempts) == ("T001", True, 1), first
+    assert (first.topic, first.needs_review, first.attempts) == ("T001", True, 3), first
     assert len(first.capped_reviews) == 1, first
     assert first.capped_reviews[0].startswith("call T: "), first.capped_reviews
     assert "capped-1.jsonl" in first.capped_reviews[0], "the review points at the capped call"
@@ -1807,9 +1806,9 @@ def test_a_capped_answer_that_does_not_parse_is_a_failed_call_and_its_error_is_f
 
     first = _run(ask)[0]
 
-    assert (first.topic, first.attempts, first.capped_reviews) == ("T001", 2, []), first
-    assert "不是要求的 JSON" not in prompts[0], prompts[0]
-    assert "不是要求的 JSON" in prompts[1], prompts[1]
+    assert (first.topic, first.attempts, first.capped_reviews) == ("T001", 4, []), first
+    assert "回答没有通过检查" not in prompts[0], prompts[0]
+    assert "回答没有通过检查" in prompts[1], prompts[1]
 
 
 def test_an_expansion_round_and_the_task_read_the_same_observation_evidence(
@@ -1830,14 +1829,14 @@ def test_an_expansion_round_and_the_task_read_the_same_observation_evidence(
     _assignments(
         timeline, segments, FULL, _new_then_first(tasks), outcome=lambda _: _SATISFIES_G001
     )
-    assert len(seen) == 2
+    assert len(seen) == 3
     before = json.loads(seen[0].split("<header>\n")[1].split("\n</header>")[0])
     after = json.loads(seen[1].split("<header>\n")[1].split("\n</header>")[0])
     assert before["graphs"]["T001"]["edges"][0]["evidence"] == "E001"
     edge = after["graphs"]["T001"]["edges"][0]
     assert (edge["evidence"], edge["expanded_round"]) == ("结果c1", 1)
     assert _header(tasks[-1]) == after
-    assert seen[1].rsplit("\n\n", 1)[0] == tasks[-1]
+    assert seen[1].startswith(tasks[-1] + "\n\n这是第 2 轮")
 
 
 @pytest.mark.parametrize(
@@ -2012,7 +2011,7 @@ def test_rules_have_no_topic_even_when_resuming(
         relation=_not_asked,
         stores=stores,
     )
-    assert [a.attempts for a in records] == [1, 0, 0, 0]
+    assert [a.attempts for a in records] == [3, 0, 0, 0]
     assert [a.topic for a in records] == ["T001", None, None, None]
     assert len(topics) == 1 and len(segment.prompts) == 3
     assert [_header(p)["candidates"] for p in matches] == [["R001"], ["R001", "R002"]]
@@ -2022,6 +2021,9 @@ def test_rules_have_no_topic_even_when_resuming(
     for prompt in segment.prompts:
         assert "<header>" not in prompt and "R001" not in prompt
         assert all(tag in prompt for tag in ("<规则来源>", "<说话的一方>", "<已处理>", "<剩余>"))
+    assert "<已处理各段的意图>" not in segment.prompts[0] + segment.prompts[2]
+    earlier = segment.prompts[1].split("<已处理各段的意图>\n")[1].split("\n</已处理各段的意图>")[0]
+    assert json.loads(earlier) == [[segments["a#rule-1"][0].intents[0].model_dump()]]
     assert all(set(_header(p)) == {"unit", "standing", "candidates"} for p in matches)
     assert all(not a.intents[0].done_when_said for a in records[1:])
     topic = stores.standing
@@ -2074,12 +2076,14 @@ def test_only_user_and_ai_can_respond_and_rules_never_become_outcomes() -> None:
     digests = Digests(pushed={"p": PushedDigest(uuid="p", summaries=["visible"])})
 
     c = _Script(
-        '{"edges":[{"from":"I001","to":"R001","relation":"responds","evidence":"第一项"}]}',
+        '{"edges":[{"from":"I001","to":"R001","relation":"responds","evidence":"第一项"},'
+        '{"from":"I001","to":"I999","relation":"triggers","evidence":"missing"}]}',
         _no_edges(""),
         _no_edges(""),
     )
     d = _Script(
-        '{"outcomes":[{"target":"R001","relation":"satisfies"}],"summary":"bad"}',
+        '{"outcomes":[{"target":"R001","relation":"satisfies"},'
+        '{"target":"I999","relation":"blocks"}],"summary":""}',
         '{"outcomes":[{"target":"I001","relation":"satisfies"}],"summary":"done"}',
     )
     stores = Stores(merged_file="merged.jsonl", items=items)
@@ -2100,13 +2104,23 @@ def test_only_user_and_ai_can_respond_and_rules_never_become_outcomes() -> None:
         outcome_summary=d,
     )
     assert all(not a.needs_review for a in records)
-    assert "candidates" in c.prompts[1]
+    assert c.prompts[1].split("上一轮的回答没有通过检查：")[1].splitlines()[:-1] == [
+        "responds 必须一端在 unit_intents 里，另一端在 candidates 里。",
+        "triggers 必须一端在 unit_intents 里，另一端在 candidates 里。",
+    ]
+    assert d.prompts[1].split("上一轮的回答没有通过检查：")[1].splitlines()[:-1] == [
+        "outcomes 第 1 项的 target 不在 candidates 里。",
+        "outcomes 第 2 项的 target 不在 candidates 里。",
+        "summary 不能为空。",
+    ]
     assert [_header(p)["candidates"] for p in (c.prompts[0], c.prompts[-1], d.prompts[0])] == [
         [],
         ["I001"],
         ["I001", "I002"],
     ]
-    assert all("R001" not in p and "Check." not in p for p in [*c.prompts, *d.prompts])
+    # The second prompt of each quotes the rejected reply that made the rule ID up.
+    shown = [p for call in (c, d) for p in (call.prompts[0], *call.prompts[2:])]
+    assert all("R001" not in p and "Check." not in p for p in shown)
     assert "visible" in d.prompts[0] and "raw" * 100 not in d.prompts[0]
     graph = stores.stores["T001"].meta.graph
     assert [(e.relation, e.to) for e in graph.edges] == [("serves", "R001"), ("satisfies", "I001")]
@@ -2389,7 +2403,13 @@ def _offline_answers(monkeypatch: pytest.MonkeyPatch) -> None:
         "outcome": lambda _: _SATISFIES_G001,
         "outcome_summary": _no_outcomes_summary,
     }
-    monkeypatch.setattr(extract, "asker", lambda *args, **kw: replies.get(args[7], _no_need))
+    monkeypatch.setattr(
+        extract,
+        "asker",
+        lambda *args, **kw: (
+            _confirm if args[7].startswith("review_") else replies.get(args[7], _no_need)
+        ),
+    )
     monkeypatch.setattr(extract, "qwen_tokens", len)
 
 
@@ -2575,3 +2595,61 @@ def test_checkpoint_requires_the_observation_of_the_actual_result(damage: str) -
         records[2] = result.model_copy(update=changes[damage])
     with pytest.raises(SavedRunMismatch, match="--out"):
         _assignments(ONE_ROUND, ONE_SEGMENT, FULL, _not_asked, done=records)
+
+
+def test_review_that_cannot_fit_without_a_topic_marks_the_unit() -> None:
+    def count(text: str) -> int:
+        return PROMPT_BUDGET if "<目前的回答>" in text else len(text)
+
+    (first,) = _assignments(
+        [_user("u1", "第一条")], ONE_SEGMENT, FULL, _new_then_first([]), count=count
+    )
+    assert first.needs_review and first.topic is None and first.attempts == 1
+    assert "window" in str(first.review_reason)
+
+
+def test_interrupted_topic_review_restarts_from_the_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+
+    from intent_aligner import extract
+    from intent_aligner.replay import parse_run
+    from intent_aligner.saved_run import load_assignments
+    from tests.test_live import make_run
+
+    run = parse_run(make_run(tmp_path / "demo"))
+    run.digests.write_text("")
+    args = argparse.Namespace(
+        backend="codex",
+        model="fake",
+        effort="low",
+        stream=False,
+        digests=run.digests,
+        window_rounds=2,
+    )
+    answers = _Script('{"topic":"NEW","title":"draft"}', '{"topic":"NEW","title":"final"}')
+    calls: list[str] = []
+
+    def review(prompt: str) -> str:
+        calls.append(prompt)
+        if len(calls) == 1:
+            raise InterruptedError
+        return _confirm(prompt)
+
+    models = {
+        "segment": _Script('{"intents":[],"segment_end":"tests."}'),
+        "review_segment": _confirm,
+        "topic": answers,
+        "review_topic": review,
+    }
+    monkeypatch.setattr(extract, "asker", lambda *a, **kw: models.get(a[7], _not_asked))
+    monkeypatch.setattr(extract, "qwen_tokens", len)
+    with pytest.raises(InterruptedError):
+        extract._run_part(args, run.merged, run.extract, run.segments)
+    assert not load_assignments(run.extract / "assignments.jsonl")
+    assert extract._run_part(args, run.merged, run.extract, run.segments) is None
+    (record,) = load_assignments(run.extract / "assignments.jsonl")
+    assert record.new_title == "final"
+    assert len(answers.prompts) == 2 and answers.prompts[0] == answers.prompts[1]
+    assert "draft" in calls[0] and "draft" not in calls[1] and "final" in calls[1]

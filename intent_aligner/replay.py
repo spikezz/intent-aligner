@@ -32,7 +32,7 @@ import attrs
 import jsonschema
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
-from intent_aligner import compress, expand, extract, llm, segment, window
+from intent_aligner import compress, expand, extract, llm, segment, settle, window
 from intent_aligner.corpus import TOOL_ROOT
 from intent_aligner.evidence import Address, locate_quote
 from intent_aligner.extract import fold_saved, render_unit
@@ -420,6 +420,9 @@ class Call:
     error: str | None
     origin: str | None = None
     lifecycle: str | None = None
+    turn: llm.CallTurn | None = None
+    decision: str | None = None
+    failure: str | None = None
 
     @property
     def at(self) -> datetime:
@@ -429,6 +432,7 @@ class Call:
 
 def _stage(ask: str) -> str:
     """Stage from the log record: a run's system prompts may be older than this code's."""
+    ask = ask.removeprefix("review_")
     if ask in ("call", "result"):
         return "L1"
     if ask in SEGMENTING:
@@ -519,6 +523,9 @@ def logged_calls(run: Run) -> list[Call]:
                     exchange=exchange,
                     error=end.error if end else None,
                     lifecycle=state,
+                    turn=record.turn,
+                    decision=end.decision if end else None,
+                    failure=end.failure if end else None,
                     origin=foreign or origins.get(transcript or ""),
                 )
             )
@@ -564,12 +571,9 @@ class Attempt(BaseModel):
 
     `committed_before` counts assignments on the timeline before this job.
     `aggregate` names the tool aggregate being judged by an outcome call.
-    A question is a first prompt and the retries that extend it with feedback;
-    `feedback_at` is where a retry's feedback starts in its prompt. `verdict` is
-    "accepted", "rejected" (the pipeline asked again, or gave up and marked the
-    record) or "failed" (the call errored, or the same question was asked again from
-    scratch later, so this answer was never kept). A capped reply is judged by what
-    came of its answer, like any other. `fixed` are the [start, end)
+    A question groups the answer, its checks and all retries. Only a changed answer
+    replaces the accepted reply. Attempts restart at one within each round.
+    `feedback_at` marks retry feedback and `fixed` gives the [start, end)
     ranges of the prompt that are string literals of the source (see literal_texts).
     `window_seen` are the opening uuids of the earlier rounds the prompt's window really
     holds, oldest first, or None for a prompt without a window; `window_limit` is how
@@ -579,8 +583,8 @@ class Attempt(BaseModel):
     None for a backend without one. `thinking_capped` judges the thinking against that
     cap the way llm.LLMReply does. `answer_conforms` says whether the reply parses as JSON and
     satisfies the call's schema, apart from the rules checked after parsing; None without a
-    reply. `superseded` marks an attempt whose question a later
-    attempt answered acceptably; the page's token statistics count only that accepted one.
+    reply. `superseded` marks a replaced attempt or a question restarted from scratch.
+    All attempts with usage count toward token statistics.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -590,6 +594,9 @@ class Attempt(BaseModel):
     subject: str
     committed_before: int
     aggregate: str | None
+    question: int
+    review_round: int | None
+    problems: list[str]
     attempt: int
     verdict: str
     reason: str
@@ -625,10 +632,35 @@ def _lifecycle_reason(state: str) -> str:
     }[state]
 
 
+def _round_verdicts(question: Sequence[Call], rerun: bool) -> list[tuple[str, str]]:
+    """Use the parser's decisions, including equal revisions and final failed reviews."""
+    verdicts: list[tuple[str, str]] = []
+    accepted = None
+    for i, call in enumerate(question):
+        if call.lifecycle:
+            verdicts.append((call.lifecycle, _lifecycle_reason(call.lifecycle)))
+        elif rerun and call.decision in ("answer", "revised", "confirmed"):
+            verdicts.append(("failed", "后来同一个问题又从头问了一次，这次的回答没有被保留。"))
+        elif call.decision == "rejected":
+            verdicts.append(("rejected", call.failure or ""))
+        elif call.decision == "confirmed":
+            verdicts.append(("confirmed", ""))
+        elif call.decision in ("answer", "revised"):
+            if call.decision == "revised" and accepted is not None:
+                verdicts[accepted] = ("revised", "后来被修改")
+            accepted = i
+            verdicts.append(("accepted", ""))
+        else:
+            verdicts.append(("failed", call.error or "没有记录校验结果"))
+    return verdicts
+
+
 def _verdicts(
     question: Sequence[Call], rerun: bool, conversation: Conversation
 ) -> list[tuple[str, str]]:
-    """The verdict and reason of each call of one question; only its last call can be accepted."""
+    """Older journals have no turn numbers and record rejections through the next prompt."""
+    if question[0].turn is not None:
+        return _round_verdicts(question, rerun)
     base = question[0].exchange.prompt
     verdicts = []
     for previous, later in pairwise(question):
@@ -680,12 +712,57 @@ def _expansion_gave_up(
     return next((r for r in reviews if r.startswith(gave_up)), None)
 
 
+def _question_key(call: Call) -> tuple[str, str, str]:
+    """The same task survives a window cut. Batches, chunks and aggregates are distinct."""
+    ask, prompt = call.ask, call.exchange.prompt
+    # Older journals record each expansion round as a separate question.
+    if ask in ("round", "result") or (call.turn is None and ask.startswith("expand_")):
+        return ask, call.subject, prompt
+    role = "SEG" if ask == "segment" else LETTERS.get(ask, ask.removeprefix("expand_"))
+    part = ""
+    if role in ("B", "L", "S", "D") and (match := _header_match(prompt)):
+        header = json.loads(match[1])
+        if role == "S":
+            part = ",".join(header.get("standing", {}).get("nodes", {}))
+        elif role == "D":
+            part = header.get("aggregate", "")
+        elif role == "L" or "current_topic" not in header:
+            part = ",".join(header.get("candidates", []))
+    return role, call.subject, part
+
+
+def _abandoned(questions: Sequence[list[Call]], keys: Sequence[tuple[str, str, str]]) -> set[int]:
+    """An expansion and the answer following it belong to one run of a question."""
+    latest: dict[tuple[str, str, str], list[int]] = {}
+    abandoned: set[int] = set()
+    for i, key in enumerate(keys):
+        stages = latest.setdefault(key, [])
+        if stages:
+            previous = questions[stages[-1]][0]
+            current = questions[i][0]
+            follows_expansion = previous.ask.startswith("expand_") and not current.ask.startswith(
+                "expand_"
+            )
+            if not follows_expansion:
+                abandoned.update(stages)
+                stages.clear()
+        stages.append(i)
+    return abandoned
+
+
 def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
     """Number the attempts of each question and give every call its verdict."""
     ordered = sorted(calls, key=lambda c: (c.at, c.exchange.ended))
     questions: list[list[Call]] = []
     open_question: dict[tuple[str, str], list[Call]] = {}
+    turns: dict[str, list[Call]] = {}
     for call in ordered:
+        if call.turn is not None:
+            if call.turn.question not in turns:
+                turns[call.turn.question] = []
+                questions.append(turns[call.turn.question])
+            turns[call.turn.question].append(call)
+            continue
         job = (call.ask, call.subject)
         question = open_question.get(job)
         if question and (
@@ -700,11 +777,10 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
             question = [call]
             questions.append(question)
             open_question[job] = question
-    keys = [(q[0].ask, q[0].subject, q[0].exchange.prompt) for q in questions]
-    last_asked = {key: n for n, key in enumerate(keys)}
+    keys = [_question_key(q[0]) for q in questions]
+    abandoned = _abandoned(questions, keys)
     verdicts = [
-        _verdicts(question, last_asked[key] != n, conversation)
-        for n, (key, question) in enumerate(zip(keys, questions, strict=True))
+        _verdicts(question, n in abandoned, conversation) for n, question in enumerate(questions)
     ]
     # The pipeline can keep an earlier capped answer even if the final attempt was invalid.
     reviews = [review for a in conversation.assignments for review in a.capped_reviews]
@@ -728,6 +804,8 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
         for path in re.findall(r"capped answer is kept, see (.*?\.jsonl)(?=; |$)", review)
     }
     for question, outcomes in zip(questions, verdicts, strict=True):
+        if question[0].turn is not None:
+            continue
         retained = {i for i, call in enumerate(question) if str(call.exchange.path) in kept}
         if retained:
             for i, call in enumerate(question):
@@ -749,7 +827,9 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
         if isinstance(step.unit, TextSegment):
             positions[f"message:{record.unit.uuid}:{step.unit.segment.start}"] = n
     judged: list[Attempt] = []
-    for key, question, question_verdicts in zip(keys, questions, verdicts, strict=True):
+    for number, (key, question, question_verdicts) in enumerate(
+        zip(keys, questions, verdicts, strict=True), 1
+    ):
         base = question[0].exchange.prompt
         for k, (call, (verdict, reason)) in enumerate(
             zip(question, question_verdicts, strict=True)
@@ -761,11 +841,24 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
                 overrides["system"] = exchange.system
             if defaults_for_call.schema != exchange.schema:
                 overrides["schema"] = exchange.schema
-            graph_call = (
-                call.ask in LETTERS or call.ask == "segment" or call.ask.startswith("expand_")
-            )
+            role = call.ask.removeprefix("review_")
+            graph_call = role in LETTERS or role == "segment" or role.startswith("expand_")
+            turn = call.turn
+            if turn is not None:
+                base = exchange.prompt[: len(exchange.prompt) - turn.tail_length]
             match = _header_match(base) if graph_call else None
             display = readable(base) + exchange.prompt[len(base) :] if match else exchange.prompt
+            feedback = (
+                turn.feedback_length if turn else (len(exchange.prompt) - len(base) if k else 0)
+            )
+            review_round = turn.number - 1 if turn and call.ask.startswith("review_") else None
+            problems = []
+            if review_round and exchange.reply:
+                try:
+                    review = settle.Review.model_validate_json(exchange.reply)
+                    problems = [problem.line() for problem in review.problems]
+                except ValueError:
+                    pass
             header_range = match.span(1) if match else None
             window_seen, window_limit = _window_seen(call, conversation)
             tokens, budget = _tokens(exchange), _thinking_budget(exchange.request)
@@ -778,9 +871,12 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
                     if call.stage == "L1"
                     else positions.get(call.subject, len(conversation.assigned)),
                     aggregate=json.loads(match[1]).get("aggregate")
-                    if match and LETTERS.get(call.ask) == "D"
+                    if match and LETTERS.get(role) == "D"
                     else None,
-                    attempt=k + 1,
+                    question=number,
+                    review_round=review_round,
+                    problems=problems,
+                    attempt=turn.attempt if turn else k + 1,
                     verdict=verdict,
                     reason=reason,
                     started=call.started,
@@ -792,9 +888,7 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
                     wire_prompt=exchange.prompt if match else None,
                     request_overrides=overrides,
                     fixed=literal_ranges(display, literals),
-                    feedback_at=len(display) - (len(exchange.prompt) - len(base))
-                    if k and exchange.prompt != base
-                    else None,
+                    feedback_at=len(display) - feedback if feedback else None,
                     window_seen=window_seen,
                     window_limit=window_limit,
                     reply=exchange.reply,
@@ -808,7 +902,8 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
                     and budget is not None
                     and tokens.thinking >= budget - HIVE_CAPPED_MARGIN,
                     answer_conforms=_answer_conforms(exchange),
-                    superseded=verdict != "accepted" and key in answered,
+                    superseded=(turn is not None and number - 1 in abandoned)
+                    or (verdict in ("failed", "rejected", "revised") and key in answered),
                 )
             )
     # A main-loop call made later for an earlier unit (a rerun) stays with that unit's calls, so
@@ -931,7 +1026,7 @@ def _window_seen(call: Call, conversation: Conversation) -> tuple[list[str] | No
     return seen, len(earlier)
 
 
-# The round an expansion prompt names in its last lines (expand.round_note).
+# The round an expansion prompt names in its last lines.
 _EXPANSION_ROUND = re.compile(r"^这是第 (\d+) 轮。上一轮展开的编号：", re.M)
 
 
@@ -989,7 +1084,7 @@ def _gave_up(call: Call, conversation: Conversation, base: str) -> str | None:
 
 # The modules whose string literals build prompts; units.py is left out because the
 # tool call texts it renders are the conversation's content.
-PROMPT_MODULES = (compress, segment, extract, window)
+PROMPT_MODULES = (compress, segment, extract, window, settle, expand)
 # A literal counts as prompt text only if it carries a tag, a label or a full-width
 # punctuation mark; shorter or plainer literals ("\n", "topics") would also match
 # inside the conversation's own text.
@@ -1064,24 +1159,24 @@ class Rule(BaseModel):
 # The definitions that judge each ask's reply. Their messages in Chinese are the ones
 # the model is sent back; the reply models they use are searched too (see ask_rules).
 RULE_SOURCES: dict[str, tuple[str, ...]] = {
-    "call": ("compress._compress_call", "compress._ask_until_valid"),
-    "result": ("compress._compress_result", "compress._ask_until_valid"),
-    "round": ("compress.summarize_trajectory", "compress._ask_until_valid"),
+    "call": ("compress._compress_call",),
+    "result": ("compress._summaries",),
+    "round": ("compress.summarize_trajectory",),
     "segment": ("segment.next_segment", "segment.locate_end"),
     "rule_segment": ("segment.next_segment", "segment.locate_end"),
-    "topic": ("extract._assign.parse", "extract._ask_until_valid"),
-    "signal": ("extract._with_intents.parse_a", "extract._ask_until_valid"),
-    "registry": ("extract._parse_matches", "extract._ask_until_valid"),
-    "rule_registry": ("extract._parse_matches", "extract._ask_until_valid"),
-    "aggregate": ("extract._file_under_aggregates.parse", "extract._ask_until_valid"),
-    "tool_intent": ("extract._match_tool_intents.parse", "extract._ask_until_valid"),
-    "relation": ("extract._relate.parse", "extract._ask_until_valid"),
-    "step_relation": ("extract._relate.parse", "extract._ask_until_valid"),
-    "standing": ("extract._parse_links", "extract._ask_until_valid"),
-    "outcome": ("extract._parse_outcomes", "extract._ask_until_valid"),
-    "outcome_summary": ("extract._parse_outcomes", "extract._ask_until_valid"),
-    "outcome_update": ("extract._parse_outcomes", "extract._ask_until_valid"),
-    **{f"expand_{call}": ("expand._need",) for call in extract.EXPANSION_PROMPTS},
+    "topic": ("extract._assign.parse",),
+    "signal": ("extract._with_intents.parse_a",),
+    "registry": ("extract._parse_matches",),
+    "rule_registry": ("extract._parse_matches",),
+    "aggregate": ("extract._file_under_aggregates.parse",),
+    "tool_intent": ("extract._match_tool_intents.parse",),
+    "relation": ("extract._relate.parse",),
+    "step_relation": ("extract._relate.parse",),
+    "standing": ("extract._parse_links",),
+    "outcome": ("extract._parse_outcomes",),
+    "outcome_summary": ("extract._parse_outcomes",),
+    "outcome_update": ("extract._parse_outcomes",),
+    **{f"expand_{call}": ("expand.expand",) for call in extract.EXPANSION_PROMPTS},
 }
 
 
@@ -1093,7 +1188,10 @@ def ask_rules(ask: str) -> list[Rule]:
     """
     rules: list[Rule] = []
     models: list[type[BaseModel]] = []
-    for where in RULE_SOURCES[ask]:
+    sources = RULE_SOURCES[ask.removeprefix("review_")]
+    if ask.startswith("review_"):
+        sources = (*sources, "settle.settle")
+    for where in (*sources, "settle.run_rounds"):
         module_name, *path = where.split(".")
         module = importlib.import_module(f"intent_aligner.{module_name}")
         source = inspect.getsource(module)
@@ -1148,6 +1246,17 @@ def _messages(source: str, node: ast.AST, where: str) -> list[Rule]:
     for child in ast.walk(node):
         if isinstance(child, ast.Raise) and isinstance(child.exc, ast.Call) and child.exc.args:
             text = _shown(source, child.exc.args[0])
+            if text is not None:
+                rules.append(Rule(kind="check", text=text, where=where))
+        elif (
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Attribute)
+            and child.func.attr == "append"
+            and isinstance(child.func.value, ast.Name)
+            and child.func.value.id == "errors"
+            and child.args
+        ):
+            text = _shown(source, child.args[0])
             if text is not None:
                 rules.append(Rule(kind="check", text=text, where=where))
         elif isinstance(child, ast.Assign) and any(
@@ -1205,10 +1314,11 @@ def window_rules(window_rounds: int) -> list[str]:
         "固定内容已超预算或压缩后仍放不下时逐轮减少，1 轮也放不下时这个单元标记 needs_review）",
         f"window.COMPRESSION_BATCH = {window.COMPRESSION_BATCH:,}（一次压缩至少累积这么多 token 的工具记录）",
         f"compress.MESSAGE_ROOM = {compress.MESSAGE_ROOM:,}（压缩提示词里的发言超过这么多 token 时只给开头）",
+        f"compress.REVIEW_ROOM = {compress.REVIEW_ROOM:,}（分段概括时为检查和重试留出的 token，"
+        "此前各段的概括最多占余下空间的四分之一）",
         f"window.FOLLOWING_ITEMS = {window.FOLLOWING_ITEMS}，window.FOLLOWING_BUDGET = "
         f"{window.FOLLOWING_BUDGET:,}（调用 G 的 <此后的对话>，AI 的思考只计 token，不占条数）",
-        f"FEEDBACK_ROOM：compress {compress.FEEDBACK_ROOM:,}，segment {segment.FEEDBACK_ROOM:,}，"
-        f"extract {extract.FEEDBACK_ROOM:,}",
+        f"每轮按实际回答和反馈计算窗口，最多 {settle.MAX_ROUNDS} 个有效轮次。",
     ]
     documented = (
         extract._prompt,
@@ -1600,12 +1710,19 @@ class Page(BaseModel):
         A WindowError says how much the window had left, so the page subtracts that from
         this to show what the system prompt, header and current unit took together.
         """
-        return window.PROMPT_BUDGET - extract.FEEDBACK_ROOM
+        return window.PROMPT_BUDGET
 
 
 # Read at import: a live server keeps its loaded code while the files on disk change, and
 # source read later no longer lines up with the loaded functions.
 ASK_RULES = {ask: ask_rules(ask) for ask in RULE_SOURCES}
+ASK_RULES.update(
+    {
+        f"review_{ask}": ask_rules(f"review_{ask}")
+        for ask in RULE_SOURCES
+        if not ask.startswith("expand_")
+    }
+)
 
 
 def build_page(run: Run) -> Page:

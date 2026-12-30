@@ -14,9 +14,11 @@ from intent_aligner.compress import compress_conversation, summarize_trajectory
 from intent_aligner.corpus import TOOL_ROOT
 from intent_aligner.evidence import Address
 from intent_aligner.llm import TRUNCATED_FEEDBACK, Ask, LLMError, ThinkingCapped, TruncatedReply
+from intent_aligner.settle import Reviewable
 from intent_aligner.store import Stores
 from intent_aligner.units import AIThinking, Item, Observation, Relay, UserSignal
 from intent_aligner.window import (
+    ANSWER_ROOM,
     PROMPT_BUDGET,
     CallDigest,
     Digest,
@@ -27,7 +29,7 @@ from intent_aligner.window import (
     resolve_address,
 )
 from tests.test_extract import _assignments, _new_then_first
-from tests.test_segment import _Script
+from tests.test_segment import _confirm, _reviewed, _Script
 from tests.test_window import TIMELINE, _call, _call_digest, _result, _source, _user
 
 
@@ -62,11 +64,17 @@ def _run(
     ask_call: Ask,
     ask_result: Ask,
 ) -> list[Digest]:
-    return list(compress_conversation(items, done, ask_call, ask_result, len, 1))
+    return list(
+        compress_conversation(items, done, _reviewed(ask_call), _reviewed(ask_result), len, 1)
+    )
 
 
 def test_each_call_and_result_gets_one_digest() -> None:
-    made = list(compress_conversation(TIMELINE, Digests(), _call_answer, _result_answer, len, 4))
+    made = list(
+        compress_conversation(
+            TIMELINE, Digests(), _reviewed(_call_answer), _reviewed(_result_answer), len, 4
+        )
+    )
 
     got = sorted((d.kind, d.tool_use_id) for d in made if isinstance(d, CallDigest | ResultDigest))
     expected = [("call", "c1"), ("call", "c2"), ("result", "c1"), ("result", "c2")]
@@ -121,22 +129,27 @@ def test_a_result_is_read_against_its_calls_intent_and_full_text() -> None:
     assert expected in results.prompts[0], results.prompts[0][:200]
 
 
-def test_a_call_that_leaves_no_room_for_its_result_fails_with_its_id() -> None:
-    # Fits its own prompt, but quoted in the result prompt it leaves under MIN_RESULT_ROOM.
-    call = _call("c1").model_copy(update={"text": "z" * (PROMPT_BUDGET - 2_000)})
-
-    with pytest.raises(LLMError, match="1 of 1 jobs failed"):
-        _run([call, _result("c1")], Digests(), _call_answer, _result_answer)
+def test_only_the_results_copy_of_a_large_call_is_shortened() -> None:
+    text = "Bash:\n" + "z" * 17_000
+    item = _call("c1").model_copy(update={"text": text})
+    calls = _Script(_explicit("Bash"))
+    results = _Script(*[_result_answer("")] * 10)
+    _run([item, _result("c1")], Digests(), calls, results)
+    assert text in calls.prompts[0]
+    assert "太长，只保留开头" in results.prompts[0]
+    assert "Bash:\nzzz" in results.prompts[0] and text not in results.prompts[0]
+    assert results.prompts[0].count("x") >= compress.MIN_RESULT_ROOM
 
 
 def test_a_long_trajectory_is_summarized_again() -> None:
     rounds = _Script(_round_answer(""), _round_answer(""), _round_answer(""))
     summary, reviews = summarize_trajectory(
-        _user("u1", "做"), ["意" * (PROMPT_BUDGET // 2)] * 2, rounds, len, "r"
+        _user("u1", "做"), ["意" * (PROMPT_BUDGET // 2)] * 2, _reviewed(rounds), len, "r"
     )
 
     assert (summary, reviews) == ("看了目录", []), (summary, reviews)
-    assert "（第 2/2 段）" in rounds.prompts[1], rounds.prompts[1][:60]
+    assert "<此前各段的概括>\n看了目录\n</此前各段的概括>" in rounds.prompts[1]
+    assert "（第 2 段，最后一段）" in rounds.prompts[1], rounds.prompts[1][:60]
     assert (
         rounds.prompts[2] == "<发言>（用户）\n做\n</发言>\n<轨迹>\n看了目录\n看了目录\n</轨迹>"
     ), rounds.prompts[2]
@@ -144,7 +157,7 @@ def test_a_long_trajectory_is_summarized_again() -> None:
 
 def test_tool_work_before_any_message_has_no_message_block() -> None:
     rounds = _Script(_round_answer(""))
-    summarize_trajectory(None, ["一行"], rounds, len, "r")
+    summarize_trajectory(None, ["一行"], _reviewed(rounds), len, "r")
 
     assert rounds.prompts[0].startswith("<轨迹>"), rounds.prompts[0]
 
@@ -152,12 +165,35 @@ def test_tool_work_before_any_message_has_no_message_block() -> None:
 def test_a_long_queued_message_is_cut_and_marked() -> None:
     queued = _user("u1", "长" * 3_000).model_copy(update={"queued": True})
     rounds = _Script(_round_answer(""))
-    summarize_trajectory(queued, ["一行"], rounds, len, "r")
+    summarize_trajectory(queued, ["一行"], _reviewed(rounds), len, "r")
 
     head = rounds.prompts[0].split("</发言>")[0]
     assert head.startswith("<发言>（用户）（AI 工作时发出）（太长，只保留开头）\n"), head[:60]
     body = head.split("\n", 1)[1]
     assert body == "长" * compress.MESSAGE_ROOM + "\n", len(body)
+
+
+@pytest.mark.parametrize("sender_size", [12_500, 20_000])
+def test_trajectory_with_a_long_relay_label_can_merge_full_summaries(sender_size: int) -> None:
+    relay = Relay(via="plugin:demo", sender="z" * sender_size, envelope="")
+    speech = _user("u", "Start").model_copy(update={"relay": relay})
+    prompts: list[str] = []
+    summary = "s" * 1400
+
+    def answer(prompt: str) -> str:
+        prompts.append(prompt)
+        assert len(prompts) < 20
+        return json.dumps({"summary": summary})
+
+    def review(prompt: str) -> str:
+        assert len(prompt) + len(compress.ROUND_SYSTEM_PROMPT) <= PROMPT_BUDGET
+        return _confirm(prompt)
+
+    model = Reviewable(ask=answer, review=review)
+    assert summarize_trajectory(speech, ["x" * 20_000], model, len, "test") == (summary, [])
+    assert sum(p.count("x") for p in prompts) == 20_000
+    assert ("太长，只保留开头" in prompts[0]) == (sender_size == 20_000)
+    assert "太长，只保留开头" in prompts[-1] and "Start" in prompts[-1]
 
 
 def test_a_long_result_is_summarized_chunk_by_chunk() -> None:
@@ -169,7 +205,8 @@ def test_a_long_result_is_summarized_chunk_by_chunk() -> None:
 
     digest = next(d for d in made if isinstance(d, ResultDigest))
     assert len(digest.summaries) == 2, digest
-    assert "（第 2/2 段）" in results.prompts[1], results.prompts[1][:200]
+    assert "<此前各段的概括>\n列出了文件\n</此前各段的概括>" in results.prompts[1]
+    assert "（第 2 段，最后一段）" in results.prompts[1], results.prompts[1][:200]
 
 
 def test_existing_digests_are_not_redone() -> None:
@@ -192,7 +229,7 @@ def test_a_failed_job_keeps_the_others() -> None:
     made: list[Digest] = []
     with pytest.raises(LLMError, match="1 of 2 jobs failed"):
         for digest in compress_conversation(
-            [bad, _call("c2")], Digests(), ask_call, _result_answer, len, 1
+            [bad, _call("c2")], Digests(), _reviewed(ask_call), _reviewed(_result_answer), len, 1
         ):
             made.append(digest)
 
@@ -214,11 +251,11 @@ def test_a_capped_call_that_does_not_parse_is_asked_again_with_its_error() -> No
     calls = _Script(_capped("not json"), _call_answer("<调用>\nBash:"))
     made = _run([_call("c1")], Digests(), calls, _result_answer)
 
-    assert "不符合要求" in calls.prompts[1], calls.prompts
+    assert "回答没有通过检查" in calls.prompts[1], calls.prompts
     assert [(d.kind, d.review_reason) for d in made] == [("call", None)], made
 
 
-def test_a_capped_call_that_validates_is_kept_for_review_without_asking_again() -> None:
+def test_a_capped_call_that_validates_is_kept_for_review_and_checked() -> None:
     calls = _Script(_capped(_call_answer("<调用>\nBash:")))
     made = _run([_call("c1")], Digests(), calls, _result_answer)
 
@@ -238,7 +275,7 @@ def test_a_capped_result_that_validates_is_marked_for_review() -> None:
 
 def test_a_capped_trajectory_that_validates_keeps_its_passage_for_review() -> None:
     rounds = _Script(_capped(_round_answer("")))
-    summary, reviews = summarize_trajectory(None, ["一行"], rounds, len, "r")
+    summary, reviews = summarize_trajectory(None, ["一行"], _reviewed(rounds), len, "r")
 
     assert summary == "看了目录" and len(reviews) == 1, (summary, reviews)
     assert "capped.jsonl" in reviews[0], reviews
@@ -317,7 +354,7 @@ def test_relay_label_reaches_trajectory_compression_without_the_envelope() -> No
     relay = Relay(via="plugin:telegram:telegram", sender="Sam", envelope="<channel hidden>")
     speech = _user("u", "start").model_copy(update={"relay": relay})
     rounds = _Script(_round_answer(""))
-    summarize_trajectory(speech, ["step"], rounds, len, "demo")
+    summarize_trajectory(speech, ["step"], _reviewed(rounds), len, "demo")
     assert "用户，经 telegram 转达，发送者 Sam" in rounds.prompts[0]
     assert "start" in rounds.prompts[0] and "hidden" not in rounds.prompts[0]
 
@@ -405,8 +442,8 @@ def test_overlong_thinking_preserves_tail_and_original_offsets() -> None:
     assert "earlier" not in prompt and "不要引用开头" not in prompt
     assert prompt.startswith("<思考>（太长，只保留末尾）")
     assert "🔍检查目录\n</思考>\n\n<调用>\nBash:" in prompt
-    assert len(prompt) + len(compress.CALL_SYSTEM_PROMPT) + compress.FEEDBACK_ROOM <= PROMPT_BUDGET
-    assert "请重新回答" in calls.prompts[1]
+    assert len(prompt) + len(compress.CALL_SYSTEM_PROMPT) <= PROMPT_BUDGET
+    assert "回答没有通过检查" in calls.prompts[1]
     assert all("【AI 的思考】" in p for p in prompts)
     assert sum(p.count("长") for p in prompts) == text.count("长")
     assert len(prompts) == len(done.thinking["b"].summaries) >= 3
@@ -439,7 +476,7 @@ def test_call_digest_and_extraction_accept_the_first_matching_source() -> None:
     calls = _Script(_explicit("Bash\nBash:"), _explicit("Bash"), _explicit("检查 Bash"))
     done = Digests()
     _run(items, done, calls, _Script())
-    assert len(calls.prompts) == 2 and "请重新回答" in calls.prompts[1]
+    assert len(calls.prompts) == 2 and "回答没有通过检查" in calls.prompts[1]
     (record,) = _assignments(items, {}, done, _new_then_first([]))
     assert record.intents[0].evidence == (Address(0, "r", 3, 7),)
 
@@ -461,14 +498,140 @@ def test_digest_copy_instructions_require_the_same_timeline(
     )
 
 
-def test_thinking_never_displaces_a_call_that_just_fits() -> None:
-    room = PROMPT_BUDGET - len(compress.CALL_SYSTEM_PROMPT) - compress.FEEDBACK_ROOM
+def test_thinking_shrinks_around_the_call_and_review() -> None:
+    room = PROMPT_BUDGET - len(compress.CALL_SYSTEM_PROMPT) - 1000
     text = "Bash:" + "x" * (room - len("<调用>\nBash:\n</调用>"))
     call = _call("only").model_copy(update={"text": text})
-    items: list[Item] = [AIThinking(source=_source("a"), text="目的"), call]
+    items: list[Item] = [AIThinking(source=_source("a"), text="目的" * 600), call]
     calls = _Script(_explicit("Bash"))
     done = Digests()
-    _run(items, done, calls, _Script())
+    _run(items, done, calls, _result_answer)
+    assert calls.prompts[0].endswith(f"<调用>\n{text}\n</调用>")
+    assert done.calls["only"].thinking_start > 0
+
+
+def test_a_full_call_is_never_cut_to_make_space_for_a_review() -> None:
+    room = PROMPT_BUDGET - len(compress.CALL_SYSTEM_PROMPT)
+    text = "Bash:" + "x" * (room - len("<调用>\nBash:\n</调用>"))
+    call = _call("only").model_copy(update={"text": text})
+    calls = _Script(_explicit("Bash"))
+    done = Digests()
+    _run([AIThinking(source=_source("a"), text="目的"), call], done, calls, _Script())
     assert calls.prompts == [f"<调用>\n{text}\n</调用>"]
-    assert done.calls["only"].thinking_start == len("目的")
-    assert done.thinking["a"].summaries == ["目的"]
+    assert done.calls["only"].purpose == "检查目录"
+    assert done.calls["only"].review_reason == "review round has no room"
+    assert done.calls["only"].thinking_start == 2
+
+
+def test_a_full_call_without_a_valid_answer_still_fails() -> None:
+    call = _call("big").model_copy(update={"text": "x" * PROMPT_BUDGET})
+    with pytest.raises(LLMError, match="Tool call big"):
+        _run([call], Digests(), _Script(), _Script())
+
+
+def test_no_room_in_a_later_review_keeps_the_revision_and_its_reasons() -> None:
+    from tests.test_settle import _revise
+
+    room = PROMPT_BUDGET - len(compress.CALL_SYSTEM_PROMPT) - 800
+    call = _call("big").model_copy(update={"text": "Bash:\n" + "x" * (room - 24)})
+    answer = _intents_answer("<调用>\nBash:", "更新", "a" * 1000)
+    review = _Script(_capped(_revise(answer)))
+    digest = compress._compress_call([call], 0, Reviewable(ask=_call_answer, review=review), len)
+    assert digest.purpose == "更新"
+    assert digest.review_reason and "capped.jsonl" in digest.review_reason
+    assert "review round has no room" in digest.review_reason
+
+
+def _tokens(text: str) -> int:
+    return (len(text) + 3) // 4
+
+
+@pytest.mark.parametrize("reply_size", [6, 300, 1400])
+@pytest.mark.parametrize(
+    "call_size", [8, 512, 4000, 8000, 11000, 13000, 13500, 14000, 15000, 16500, 17000]
+)
+def test_summary_sizes(call_size: int, reply_size: int) -> None:
+    call = _call("c").model_copy(update={"text": "Bash:\n" + "c" * (4 * call_size - 6)})
+    assert _tokens(call.text) == call_size
+    parts: list[str] = []
+    summary = "s" * (4 * reply_size - len('{"summary":""}'))
+    reply = json.dumps({"summary": summary}, separators=(",", ":"))
+    assert _tokens(reply) == reply_size
+
+    def checked(system: str, send: Ask) -> Ask:
+        def ask(prompt: str) -> str:
+            assert _tokens(system) + _tokens(prompt) <= PROMPT_BUDGET
+            return send(prompt)
+
+        return ask
+
+    def model(system: str, send: Ask) -> Reviewable:
+        return Reviewable(ask=checked(system, send), review=checked(system, _confirm))
+
+    def result(prompt: str) -> str:
+        label, part = prompt.split("<结果>", 1)[1].removesuffix("\n</结果>").split("\n", 1)
+        if label:
+            state = "最后一段" if len(part) + sum(map(len, parts)) == len(text) else "后面还有"
+            assert label == f"（第 {len(parts) + 1} 段，{state}）"
+        else:
+            assert part == text
+        parts.append(part)
+        return reply
+
+    calls = model(compress.CALL_SYSTEM_PROMPT, _call_answer)
+    results = model(compress.RESULT_SYSTEM_PROMPT, result)
+    for size in (
+        100,
+        1000,
+        7999,
+        8000,
+        14_100,
+        15_000,
+        17_000,
+        18_500,
+        20_000,
+        40_000,
+        70_000,
+        100_000,
+    ):
+        parts.clear()
+        text = "abcd" * size
+        item = _result("c").model_copy(update={"text": text})
+        digests = compress._compress_pair(
+            [call, item], 0, item, None, Digests(), calls, results, _tokens
+        )
+        assert "".join(parts) == text
+        assert isinstance(digests[0], CallDigest)
+        assert isinstance(digests[1], ResultDigest)
+        assert digests[1].summaries == [summary] * len(parts)
+        assert all(d.review_reason is None for d in digests)
+
+
+def test_one_part_including_review_room_keeps_its_prompt_through_a_rejected_check() -> None:
+    head = "<调用>\n意图：看目录\n原文：\nBash:\ncommand: ls\n</调用>\n\n"
+    budget = PROMPT_BUDGET - len(compress.RESULT_SYSTEM_PROMPT)
+    room = budget - len(head + "<结果>\n\n</结果>") - compress.REVIEW_ROOM
+    text = "x" * room
+    reply = '{"summary":"' + "s" * (ANSWER_ROOM - len('{"summary":""}')) + '"}'
+    first = _Script(reply)
+    ok = '{"problems":[],"answer":null}'
+    review = _Script("!" * ANSWER_ROOM, ok, ok)
+    result = compress._compress_result(
+        _result("c").model_copy(update={"text": text}),
+        head,
+        Reviewable(ask=first, review=review),
+        len,
+    )
+    assert first.prompts == [f"{head}<结果>\n{text}\n</结果>"]
+    assert len(review.prompts) == 3 and all(len(p) <= budget for p in review.prompts)
+    assert result.summaries == [json.loads(reply)["summary"]]
+
+
+def test_earlier_summaries_keep_the_newest_quarter_and_count_omissions() -> None:
+    prior = ["one" * 400, "two" * 400, "three" * 240, "four" * 300]
+    shown = compress._earlier_summaries(prior, 2600, len)
+    assert len(shown) <= 2600
+    assert "更早的 2 段未显示" in shown
+    assert "one" not in shown and "two" not in shown
+    assert "\n".join(prior[2:]) in shown
+    assert "更早的 4 段未显示" in compress._earlier_summaries(prior, 250, len)

@@ -80,7 +80,7 @@ a.jump, a.nid, .summary td.pick { color: var(--signal); cursor: pointer; text-de
 .head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
 .relayout { margin-left: auto; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 4px; padding: 2px 9px; cursor: pointer; font: inherit; font-size: 12px; }
 .badge { display: inline-block; padding: 0 6px; border-radius: 3px; font-size: 12px; color: #fff; }
-.verdict-accepted { background: var(--ok); } .verdict-rejected { background: var(--warn); } .verdict-failed { background: var(--bad); } .verdict-skip { background: var(--muted); }
+.verdict-revised { background:var(--muted); } .verdict-confirmed, .verdict-accepted { background: var(--ok); } .verdict-rejected { background: var(--warn); } .verdict-failed { background: var(--bad); } .verdict-skip { background: var(--muted); }
 .ftitle { font-size: 15px; font-weight: 600; }
 .kv { font-size: 12px; color: var(--muted); }
 .unit { font-size: 13px; }
@@ -179,7 +179,7 @@ html:fullscreen #bench { flex: 1; height: auto !important; resize: none; }
       <span class="sw" style="background:var(--warn)"></span>被驳回或重问
       <span class="sw" style="background:var(--bad)"></span>失败
       <span class="sw" style="background:var(--review)"></span>needs_review：任务失败，没有提取出意图
-      <span class="sw" style="background:var(--review);border:2px dashed var(--ink)"></span>needs_review：用了思考顶满的回答，等待复核
+      <span class="sw" style="background:var(--review);border:2px dashed var(--ink)"></span>needs_review：保留了回答，等待复核
       <span class="unsentKey">红色字母</span>是这个单元没有发给模型的步骤。<span class="unsentKey">G✗</span>：这一步在路线上一定要走，但是没有发出去。<span class="unsentKey">L?</span>：这一步要不要走还不确定，因为决定它的那次模型回答没有拿到
       <span class="sw" style="background:none;border:2px solid var(--active)"></span>当前
       <span class="sw" style="background:none;border:1px dashed var(--muted)"></span>没有调用模型
@@ -242,12 +242,26 @@ const ASK_NAMES = {call: "压缩工具调用", result: "压缩思考或观测", 
   signal: "A 信号意图", registry: "B 登记意图", rule_registry: "B 登记常驻规则", aggregate: "G 归入聚合", tool_intent: "L 底层意图", relation: "C 连边", step_relation: "C 连边（聚合的又一步）", standing: "S 连接常驻规则",
   outcome: "D 观察结果", outcome_summary: "D 观察结果（摘要）", outcome_update: "D 更新聚合的观测",
   ...Object.fromEntries(["SEG", "T", "A", "B", "G", "L", "C", "D"].map(c => [`expand_${c}`, `${c === "SEG" ? "切分" : c} 第一阶段：展开证据`]))};
-const LETTER = {topic: "T", signal: "A", registry: "B", rule_registry: "B", aggregate: "G", tool_intent: "L", relation: "C", step_relation: "C", standing: "S", outcome: "D", outcome_summary: "D", outcome_update: "D", round: "压",
+const LETTER = {segment: "SEG", rule_segment: "SEG", topic: "T", signal: "A", registry: "B", rule_registry: "B", aggregate: "G", tool_intent: "L", relation: "C", step_relation: "C", standing: "S", outcome: "D", outcome_summary: "D", outcome_update: "D", round: "压",
   ...Object.fromEntries(["T", "A", "B", "G", "L", "C", "D"].map(c => [`expand_${c}`, c]))};
+const roleOf = c => c?.ask.replace(/^review_/, "");
+for (const [ask, name] of Object.entries(ASK_NAMES)) {
+  if (ask.startsWith("expand_")) continue;
+  ASK_NAMES["review_" + ask] = name + " · 检查轮";
+  ASK_NAMES[ask] = name + " · 回答轮";
+  LETTER["review_" + ask] = LETTER[ask];
+}
+const valid = c => ["accepted", "revised", "confirmed"].includes(c?.verdict);
+function reviewLabel(c) {
+  if (!c.review_round) return "";
+  const result = c.verdict === "confirmed" ? (c.problems.length ? "修订与当前回答解析结果相同" : "没有发现问题")
+    : valid(c) ? "改了 " + c.problems.length + " 处" : VERDICT_NAMES[c.verdict];
+  return " · 第 " + c.review_round + " 轮检查 · " + result;
+}
 const STOPS = [["L1", "第一层压缩"], ["SEG", "切分"], ["T", "T 归 topic"], ["A", "A 信号意图"], ["B", "B 登记意图"],
   ["G", "G 归聚合"], ["L", "L 底层意图"], ["C", "C 连边"], ["S", "S 连接常驻规则"], ["D", "D 观察结果"]];
 const STOP_NAMES = Object.fromEntries(STOPS);
-const VERDICT_NAMES = {accepted: "已接受", rejected: "被驳回", failed: "失败", running: "正在运行", interrupted: "已中断", unavailable: "回答记录缺失"};
+const VERDICT_NAMES = {revised: "后来被修改", confirmed: "已确认", accepted: "已接受", rejected: "被驳回", failed: "失败", running: "正在运行", interrupted: "已中断", unavailable: "回答记录缺失"};
 const calls = PAGE.calls, jobs = PAGE.jobs;
 const logByUnit = new Map();
 for (const {position, text} of PAGE.log) {
@@ -263,17 +277,16 @@ let current = 0, beat = 3, timer = null, dueAt = 0, speed = 1;
 function esc(s) { return String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c])); }
 function pretty(text) { try { return JSON.stringify(JSON.parse(text), null, 2); } catch { return text ?? ""; } }
 function time(iso) { return iso ? new Date(iso).toLocaleTimeString("zh-CN", {hour12: false}) : "—"; }
-function limitOf(c) { if (c.ask.startsWith("expand_")) return PAGE.attempts.expand; if (c.ask === "round") return PAGE.attempts.L1; return c.ask === "topic" ? PAGE.attempts.topic : PAGE.attempts[c.stage]; }
+function limitOf(c) { if (c.ask.startsWith("expand_")) return PAGE.attempts.expand; if (roleOf(c) === "round") return PAGE.attempts.L1; return roleOf(c) === "topic" ? PAGE.attempts.topic : PAGE.attempts[c.stage]; }
 function unitOf(id) { return id.startsWith("unit:") ? +id.split(":")[1] : -1; }
 function reviewOf(job) {
   return job?.record?.assignment?.review_reason ?? job?.record?.review_reason ?? null;
 }
-/* A unit built from a capped answer finished and is marked needs_review too, but it has no
-   review_reason; it is kept apart from failed units, which stopped without intents. */
+/* Kept answers can still need review after a thinking cap or unfinished checks. */
 function cappedOf(job) {
   return !reviewOf(job) && job?.record?.assignment?.needs_review ? job.record.assignment.capped_reviews : null;
 }
-function colorOf(c) { return c.verdict === "accepted" ? STAGE_COLORS[c.stage] : c.verdict === "running" ? "var(--signal)" : ["interrupted","failed"].includes(c.verdict) ? "var(--bad)" : "var(--warn)"; }
+function colorOf(c) { return valid(c) ? STAGE_COLORS[c.stage] : c.verdict === "running" ? "var(--signal)" : ["interrupted","failed"].includes(c.verdict) ? "var(--bad)" : "var(--warn)"; }
 /* Python's span offsets are Unicode code points, including for characters outside the BMP. */
 const byCodePoint = (text, start, end) => Array.from(text).slice(start, end).join("");
 const headers = new WeakMap();
@@ -312,15 +325,15 @@ function callLabel(c, before) {
   const ex = expansionOf(c);
   const retry = before ? ` · 第 ${c.attempt} 次尝试（第 ${before.attempt} 次${before.verdict === "rejected" ? "被驳回" : "没有得到有效回答"}）` : "";
   if (ex) return `${ASK_NAMES[c.ask]} · 第 ${ex.round ?? "?"} 轮${retry} · ${c.verdict === "running" ? "等待回答" : c.verdict === "unavailable" ? "回答记录缺失" : c.verdict === "interrupted" ? "未收到回答" : ex.need === null ? "回答无效" : ex.need.length ? "要 " + ex.need.join("、") : "不再要新的编号"}`;
-  return ASK_NAMES[c.ask] + retry;
+  return ASK_NAMES[c.ask] + reviewLabel(c) + retry;
 }
 /* Whether call `c` asks again the question `before` asked: same ask, same round, the next attempt. */
-const repeats = (c, before) => !!before && c.attempt === before.attempt + 1 && c.ask === before.ask
+const repeats = (c, before) => !!before && c.question === before.question && c.review_round === before.review_round && c.attempt === before.attempt + 1 && c.ask === before.ask
   && expansionOf(c)?.round === expansionOf(before)?.round;
 /* The calls of one job grouped into logical calls: a first stage's rounds, then the second
    stage and its retries. A group starts at a first round, where the letter changes, or at a second stage's first
    attempt that no first round leads to, as when the graph has no edge whose evidence a first stage could ask for.
-   Compression has no first stage, and the passages of one trajectory are one group. */
+   Each chunk or batch has its own question. */
 function callGroups(own) {
   const groups = [];
   let prev = null;
@@ -328,7 +341,7 @@ function callGroups(own) {
     const c = calls[i], ex = expansionOf(c), letter = LETTER[c.ask] ?? c.stage;
     const fresh = !prev || (LETTER[prev.ask] ?? prev.stage) !== letter
       || (ex !== null && ex.round === 1 && c.attempt === 1)
-      || (!ex && !prev.ask.startsWith("expand_") && (prev.ask !== c.ask || (c.attempt === 1 && c.ask !== "round")));
+      || (!ex && !prev.ask.startsWith("expand_") && c.question !== prev.question);
     if (fresh) groups.push({letter, calls: []});
     groups.at(-1).calls.push(i);
     prev = c;
@@ -461,7 +474,7 @@ document.getElementById("meta").innerHTML =
     if (silent[s]) html += `<tr><td>${STAGE_NAMES[s]}</td><td>没有调用模型的任务</td>${cell(silent[s], f => f.skip?.stage === s && !f.unsent, 4)}</tr>`;
     if (review[s]) html += `<tr style="color:var(--review);font-weight:600"><td>${STAGE_NAMES[s]}</td><td>needs_review 的任务</td>` +
       `${cell(review[s], (f, k) => { const j = jobOfFrame(f); return j?.stage === s && !!reviewOf(j) && lastFrameOf[j.id] === k; }, 4).replace("</td>", `，共 ${jobs.filter(j => j.stage === s).length} 个任务</td>`)}</tr>`;
-    if (capped[s]) html += `<tr style="color:var(--review)"><td>${STAGE_NAMES[s]}</td><td>用了思考顶满的回答、等待复核的任务</td>` +
+    if (capped[s]) html += `<tr style="color:var(--review)"><td>${STAGE_NAMES[s]}</td><td>保留了回答、等待复核的任务</td>` +
       `${cell(capped[s], (f, k) => { const j = jobOfFrame(f); return j?.stage === s && !!cappedOf(j) && lastFrameOf[j.id] === k; }, 4)}</tr>`;
   }
   html += `<tr><th>合计</th><th></th><th>${total}</th><th colspan="3"></th></tr>`;
@@ -694,14 +707,14 @@ function bar(groups, unsent, x, yb, w, tall, jobId) {
     `第一层压缩有 ${l1Jobs.length - pushes - thoughts.size} 个工具任务、${pushes} 条独立推送和 ${thoughts.size} 条 AI 的思考，共调用模型 ${l1} 次。每个工具先压缩调用，再压缩结果。短推送和短思考直接沿用原文。` +
     `其中 ${multi} 条记录太长，被分成几段逐段压缩（加粗的圆点，旁边的数字是段数）。任务之间互不依赖，可以并行。` +
     `压缩结束后进入主循环：${messages} 条发言或规则逐段切分，一共切出 ${jobs.filter(j => j.stage === "SEG").length} 段，每切出一段就处理一段。` +
-    `主循环里的 ${unitJobs.length} 个单元严格串行，单元内部的调用也串行。各单元的调用序列：${top}。“压”是提示词放不下时把最旧的工具记录概括成一段。红色的字母是这个单元没有发给模型的步骤：带 ✗ 的是路线上一定要走、但没有发出去的步骤；带 ? 的是要不要走取决于没有拿到的模型回答。单元框和切分方块下面的进度条里，每个格子是一次模型调用：矮格子是第一阶段的一轮（问模型要展开哪些证据），高格子是第二阶段（完成任务）；同一个问题被驳回后重问的几次尝试紧贴在一起，下面画一条横线连起来；格子之间的空隙分开不同的逻辑调用，红色虚线格子是没有发出去的步骤。颜色和图例一样，当前帧的调用加黑框。点格子跳到那次调用，点方块的其他地方跳到这个任务的第一次调用。`;
+    `主循环里的 ${unitJobs.length} 个单元严格串行，单元内部的调用也串行。各单元的调用序列：${top}。“压”是提示词放不下时把最旧的工具记录概括成一段。红色的字母是这个单元没有发给模型的步骤：带 ✗ 的是路线上一定要走、但没有发出去的步骤；带 ? 的是要不要走取决于没有拿到的模型回答。单元框和切分方块下面的进度条里，每个格子是一次模型调用：矮格子是第一阶段的一轮（问模型要展开哪些证据），高格子是第二阶段（完成任务）；同一轮被驳回后重问的几次尝试紧贴在一起，下面画一条横线连起来；格子之间的空隙分开不同的逻辑调用，红色虚线格子是没有发出去的步骤。颜色和图例一样，当前帧的调用加黑框。点格子跳到那次调用，点方块的其他地方跳到这个任务的第一次调用。`;
 })();
 
 function paintDag(f) {
   const c = f.call, now = c ? c.subject : f.skip.id;
   const latest = {};
   const upTo = c ? f.i : (frames.slice(0, current).reverse().find(x => x.call)?.i ?? -1);
-  for (let i = 0; i <= upTo; i++) { latest[calls[i].subject] = calls[i]; latest[calls[i].subject + "|" + calls[i].ask] = calls[i]; }
+  for (let i = 0; i <= upTo; i++) { latest[calls[i].subject] = calls[i]; latest[calls[i].subject + "|" + roleOf(calls[i])] = calls[i]; }
   const inFlight = new Set();
   if (c?.started) {
     const t = new Date(c.started).getTime();
@@ -723,14 +736,14 @@ function paintDag(f) {
     else if (cappedOf(j) && lastFrameOf[cell.id] !== undefined && current >= lastFrameOf[cell.id]) { fill = "var(--review)"; stroke = "var(--ink)"; dash = "3 2"; width = 2; }
     if (+el.dataset.thick && stroke === "none") stroke = "var(--ink)";
     if (inFlight.has(cell.id)) { stroke = "var(--active)"; dash = "2 1"; }
-    if (cell.id === now && (!cell.ask || cell.ask === c?.ask)) { stroke = "var(--active)"; dash = ""; width = 2.5; }
+    if (cell.id === now && (!cell.ask || cell.ask === roleOf(c))) { stroke = "var(--active)"; dash = ""; width = 2.5; }
     el.setAttribute("fill", fill); el.setAttribute("stroke", stroke); el.setAttribute("stroke-width", width); el.setAttribute("stroke-dasharray", dash);
   });
   for (const i of barCells) {
     const el = document.getElementById("b-" + i);
     el.setAttribute("fill", i <= upTo ? colorOf(calls[i]) : "var(--pending)");
     /* An accepted capped answer is what put its unit up for review. */
-    const reviewed = i <= upTo && calls[i].thinking_capped && calls[i].verdict === "accepted";
+    const reviewed = i <= upTo && calls[i].thinking_capped && valid(calls[i]);
     el.setAttribute("stroke", c && i === f.i ? "var(--active)" : reviewed ? "var(--review)" : "none");
     el.setAttribute("stroke-width", c && i === f.i ? 2 : reviewed ? 1.5 : 0);
   }
@@ -777,17 +790,12 @@ function draw() {
   animate(!!c);
 }
 
-/* A retry repeats its question's first prompt and appends feedback, so the attempts of one question share that prefix. */
+/* A refitted window can change between attempts of the same round. */
 function triesOf(i) {
-  const c = calls[i], same = x => x.ask === c.ask && x.subject === c.subject;
-  let previous = -1, next = -1;
-  if (c.attempt > 1) {
-    const base = c.feedback_at === null ? c.prompt : byCodePoint(c.prompt, 0, c.feedback_at);
-    for (let n = i - 1; n >= 0; n--) if (same(calls[n]) && calls[n].attempt === c.attempt - 1 && calls[n].prompt.startsWith(base)) { previous = n; break; }
-  }
-  if (c.verdict === "rejected" || c.verdict === "failed")
-    next = calls.findIndex((x, n) => n > i && same(x) && x.attempt === c.attempt + 1 && c.prompt.startsWith(x.feedback_at === null ? x.prompt : byCodePoint(x.prompt, 0, x.feedback_at)));
-  return {previous, next};
+  const c = calls[i], own = callsOf[c.subject];
+  const previous = c.attempt > 1 ? own.find(n => n < i && repeats(c, calls[n])) : undefined;
+  const next = own.find(n => n > i && repeats(calls[n], c));
+  return {previous: previous ?? -1, next: next ?? -1};
 }
 /* A window round is named by its opening speech; it jumps to the first unit the main loop took from that round. */
 const roundColumn = {};
@@ -809,13 +817,13 @@ function reviewBanner(job, k) {
   const reason = reviewOf(job);
   const capped = cappedOf(job);
   if (capped && lastFrameOf[job.id] === k)
-    return `<div class="reason review">这个单元已经提取出结果，但用了思考顶满的回答，所以标成 needs_review，等待复核：\n${capped.map(esc).join("\n")}</div>`;
+    return `<div class="reason review">这个单元已经提取出结果，已标成 needs_review，等待复核：\n${capped.map(esc).join("\n")}</div>`;
   if (!reason || lastFrameOf[job.id] !== k) return "";
   const short = windowShortfall(reason);
   const why = short ? `窗口缩到 1 轮后，此前的对话仍然需要 ${short.need.toLocaleString()} token，只剩 ${short.room.toLocaleString()} token，所以这次调用没有发给模型，代码直接做了标记。\n` : "";
   const unsent = unsentOf(job).map(unsentMark).join("、");
   const steps = unsent ? `这个单元没有发给模型的步骤：${unsent}（带 ? 的步骤要不要走，取决于没有拿到的模型回答）。\n` : "";
-  return `<div class="reason review">这个任务最终被标成 needs_review，没有提取出意图。\n${why}${steps}${esc(reason)}</div>`;
+  return `<div class="reason review">这个任务最终被标成 needs_review。\n${why}${steps}${esc(reason)}</div>`;
 }
 
 function drawHead(f, job) {
@@ -824,11 +832,11 @@ function drawHead(f, job) {
   $("badge").textContent = stage; $("badge").style.background = STAGE_COLORS[stage];
   const ex = c ? expansionOf(c) : null;
   const round = ex ? ` · 第 ${ex.round ?? "?"} 轮 · ${c.verdict === "running" ? "等待回答" : c.verdict === "unavailable" ? "回答记录缺失" : c.verdict === "interrupted" ? "未收到回答" : ex.need === null ? "回答无效" : ex.need.length ? "要 " + ex.need.join("、") : "不再要新的编号"}` : "";
-  $("ftitle").textContent = c ? `${ASK_NAMES[c.ask]}${round} · ${c.subject}` : f.unsent ? `${STOP_NAMES[f.unsent]} · ${job.id} · 没有发给模型` : `${job.id} · 代码直接处理`;
+  $("ftitle").textContent = c ? `${ASK_NAMES[c.ask]}${reviewLabel(c)}${round} · ${c.subject}` : f.unsent ? `${STOP_NAMES[f.unsent]} · ${job.id} · 没有发给模型` : `${job.id} · 代码直接处理`;
   $("verdict").innerHTML = c ? (beat >= 3 ? `<span class="badge verdict-${c.verdict}">${VERDICT_NAMES[c.verdict]}</span>` : "") : `<span class="badge verdict-skip">没有调用模型</span>`;
   if (c) {
     const mine = callsOf[c.subject], tries = triesOf(f.i);
-    $("fmeta").innerHTML = esc(`第 ${c.attempt} 次（常规尝试上限 ${limitOf(c)}，思考顶满另计）`) +
+    $("fmeta").innerHTML = esc(`问题 ${c.question} · 本轮第 ${c.attempt} 次（上限 ${limitOf(c)}）`) +
       (tries.previous >= 0 ? " " + frameLink(frameOfCall[tries.previous], "← 上一次尝试") : "") +
       (tries.next >= 0 ? " " + frameLink(frameOfCall[tries.next], "重问的下一次尝试 →") : "") +
       esc(` · ${c.started ? "开始 " + time(c.started) + " · " : ""}${["running","interrupted"].includes(c.verdict) ? VERDICT_NAMES[c.verdict] : "结束 " + time(c.ended)} · 这个任务的第 ${mine.indexOf(f.i) + 1} 次调用，共 ${mine.length} 次`) +
@@ -836,8 +844,9 @@ function drawHead(f, job) {
         (c.window_seen.length ? "：" + c.window_seen.map(roundLink).join(" ") : "") : "") +
       (c.origin ? esc(` · 由运行目录 ${c.origin} 发出`) : "") + expandedLine(c) +
       (c.window_seen ? `<details class="more"><summary>上下文窗口的规则（页面从源码常量和 docstring 生成的说明，不发给模型）</summary><pre>${esc(PAGE.window.join("\n\n"))}</pre></details>` : "");
-    $("freason").innerHTML = c.reason && beat >= 3
-      ? `<div class="reason">${c.verdict === "rejected" && tries.next >= 0 ? "管线把下面这段反馈附在提示词后面，又问了一次：\n" : ""}${esc(c.reason)}</div>` : "";
+    const details = [c.reason, ...c.problems].filter(Boolean).join("\n");
+    $("freason").innerHTML = details && beat >= 3
+      ? `<div class="reason">${c.verdict === "rejected" && tries.next >= 0 ? "管线带着以下问题重试：\n" : ""}${esc(details)}</div>` : "";
   } else if (f.unsent) {
     $("fmeta").textContent = `这个单元前面的调用发出去了，但是调用 ${f.unsent} 的提示词放不下，所以没有发给模型。`;
     $("freason").innerHTML = "";
@@ -905,8 +914,8 @@ function checksHtml(c, job) {
   const done = beat >= 3, rules = PAGE.rules[c.ask] ?? [];
   const state = done && c.answer_conforms !== null ? (c.answer_conforms ? "ok" : "no") : "";
   let html = `<div class="check ${state}">回答必须是合法 JSON，并且符合 schema</div>`;
-  html += rules.filter(r => r.kind === "check").map(r => `<div class="check ${done && c.verdict === "accepted" ? "ok" : ""}">${esc(r.text)} <span class="where">${esc(r.where)}</span></div>`).join("");
-  if (done && c.verdict !== "accepted") html += `<div class="check no">${esc(c.reason || "没有通过")}</div>`;
+  html += rules.filter(r => r.kind === "check").map(r => `<div class="check ${done && valid(c) ? "ok" : ""}">${esc(r.text)} <span class="where">${esc(r.where)}</span></div>`).join("");
+  if (done && !valid(c)) html += `<div class="check no">${esc(c.reason || "没有通过")}</div>`;
   html += `<h3>重问时追加到提示词末尾的反馈（常规尝试上限 ${limitOf(c)}）</h3>` +
     rules.filter(r => r.kind === "feedback").map(r => `<div class="check">${esc(r.text)} <span class="where">${esc(r.where)}</span></div>`).join("");
   html += `<h3>写入</h3><div class="dim ${done ? "lit" : ""}">${writesHtml(c, job)}</div>`;
@@ -916,19 +925,19 @@ function checksHtml(c, job) {
 function writesHtml(c, job) {
   if (c.verdict === "running" || c.verdict === "interrupted") return `<div class="write">${esc(c.reason)}</div>`;
   if (!job) return `<div class="write">这个调用对应的任务不在当前的记录里。</div>`;
-  const inline = c.ask === "round";
+  const inline = roleOf(c) === "round";
   const file = inline ? PAGE.files.inline : PAGE.files[c.stage];
   if (inline && c.stage === "SEG") return `<div class="write">切分窗口的工具概括写入 ${esc(file)}。</div>`;
   const last = callsOf[c.subject].at(-1) === calls.indexOf(c);
   let record = job.record;
-  if (c.stage === "L1") record = job.record[c.ask];
+  if (c.stage === "L1") record = job.record[roleOf(c)];
   else if (c.stage === "LOOP") record = inline ? job.record.compressions : job.record.assignment;
   const a = job.record?.assignment;
   let html = `<div class="write">文件：${esc(file)}</div>`;
   if (c.stage === "LOOP" && !inline) {
     html += `<div class="write">${!a ? "尚未看到本单元的写入记录。" : last ? "本单元已写入文件并提交到图谱。" : "本单元后面还有调用，记录要等最后一次调用之后才写入。"}</div>`;
     if (a?.review_reason) html += `<div class="write bad">needs_review：${esc(a.review_reason)}</div>`;
-    for (const review of cappedOf(job) ?? []) html += `<div class="write bad">needs_review（用了思考顶满的回答）：${esc(review)}</div>`;
+    for (const review of cappedOf(job) ?? []) html += `<div class="write bad">needs_review（保留回答）：${esc(review)}</div>`;
     html += logHtml(job);
   }
   if (!record || (c.stage === "SEG" && record.end === null)) return html;
@@ -1300,21 +1309,26 @@ listen(document,"click", e => {
 });
 
 /* The map follows committed units. S can connect a rule before the last batch commits. */
+function answerOf(c) {
+  if (c.answer_conforms === false) return null;
+  const reply = JSON.parse(c.reply);
+  return c.review_round ? reply?.answer : reply;
+}
 function acceptedLinks(call, index, change) {
-  if (call?.ask !== "standing") return [];
+  if (roleOf(call) !== "standing") return [];
   const saved = change && new Set(change.edges.map(keyOf));
   const links = new Map();
   for (const i of callsOf[call.subject]) {
     if (i > index) break;
     const c = calls[i];
     /* A restarted unit runs C again before asking S for its first batch. */
-    if (c.ask !== "standing") {
+    if (roleOf(c) !== "standing") {
       if (!saved) links.clear();
       continue;
     }
     if (c.verdict !== "accepted") continue;
     let reply;
-    try { reply = JSON.parse(c.reply); } catch { continue; }
+    try { reply = answerOf(c); } catch { continue; }
     if (!Array.isArray(reply?.links)) continue;
     for (const link of reply.links) {
       const edge = {...link, relation: "serves", quote: link.evidence};
@@ -1328,8 +1342,8 @@ function promptLines(prompt, tag) {
   return (prompt?.match(new RegExp(`<${tag}>\\n([\\s\\S]*?)</${tag}>`))?.[1] ?? "").split("\n").filter(Boolean);
 }
 function frameGraph(record, header, reply, call, job) {
-  const {ask, prompt, verdict, aggregate} = call ?? {};
-  const refused = verdict !== "accepted";
+  const {prompt, verdict, aggregate} = call ?? {}, ask = roleOf(call);
+  const refused = !valid(call);
   const elements = [], present = new Set(), groups = new Set();
   const titles = new Map((header?.topics ?? []).map(t => [t.id, t.title]));
   const candidates = new Set(header?.candidates ?? Object.keys(header?.standing?.nodes ?? {}));
@@ -1431,7 +1445,7 @@ function frameGraph(record, header, reply, call, job) {
 
   let answers = 0;
   function answerNode(name, text, obj) {
-    group("group:answer", `这次调用（${ASK_NAMES[ask] ?? ask}）${refused ? VERDICT_NAMES[verdict] : ""}的回答`);
+    group("group:answer", `这次调用（${ASK_NAMES[call.ask] ?? ask}）${refused ? VERDICT_NAMES[verdict] : ""}的回答`);
     const id = "reply-node:" + answers++;
     node(id, name, text, JSON.stringify(obj, null, 2), "group:answer", "answer", "#168254");
     return id;
@@ -1482,8 +1496,8 @@ function drawBench(f, job) {
   /* A failed or rejected reply is drawn too, in red, so the replay shows what the code turned down. The graph is drawn
      as it stands at the frame's end from the first beat on: a graph that changed with the beats was laid out again and
      cut the camera's move short each time, while the wire already shows the reply coming back. */
-  if (["accepted", "rejected", "failed"].includes(c?.verdict) && c.reply) {
-    try { reply = JSON.parse(c.reply); } catch { /* Non-JSON replies have no graph output. */ }
+  if (["accepted", "revised", "rejected", "failed"].includes(c?.verdict) && c.reply) {
+    try { reply = answerOf(c); } catch { /* Non-JSON replies have no graph output. */ }
   }
   const k = job?.stage === "LOOP" ? unitOf(job.id) : -1, g = k >= 0 ? PAGE.graphs[k] : null, unitsDone = c ? c.committed_before : k;
   /* Before commit, a new unit can still change its topic and its ids. */
@@ -1497,12 +1511,12 @@ function drawBench(f, job) {
   const {elements, hidden, answered} = frameGraph({graphs, fresh, freshEdges, links: acceptedLinks(c, f.i, g)}, header, reply, c, job);
   const expanded = elements.filter(e => e.classes?.includes("expanded")).length;
   const state = changes ? "本单元的改动已提交"
-    : c?.ask === "standing" ? "已显示本单元采纳的规则连接"
+    : roleOf(c) === "standing" ? "已显示本单元采纳的规则连接"
     : k >= 0 && !g ? "这个单元还没有落盘，显示它开始前的图谱"
     : k >= 0 && !committed ? "本单元的改动在提交的那一帧画出，现在显示它开始前的图谱"
     : own ? "本单元不改动图谱" : "到这一帧为止的图谱";
   $("gtitle").textContent = `图谱${graphCounts(elements, hidden)} · ${state}` +
-    `${expanded ? `，橙色的 ${expanded} 条边是这次调用展开了依据的` : ""}${!answered ? "" : c.verdict === "accepted" ? "，绿色虚线是这次调用的回答" : `，红色虚线是这次调用${VERDICT_NAMES[c.verdict]}的回答`}`;
+    `${expanded ? `，橙色的 ${expanded} 条边是这次调用展开了依据的` : ""}${!answered ? "" : valid(c) ? "，绿色虚线是这次调用的回答" : `，红色虚线是这次调用${VERDICT_NAMES[c.verdict]}的回答`}`;
   /* A node opening or closing changes its height, which needs a new layout, so the open state is part of the shape. */
   const shape = JSON.stringify(elements.map(x => x.data.id + "@" + (x.data.parent ?? "") + (/\bopen\b/.test(x.classes ?? "") ? "@open" : "")).sort());
   if (shape === shownGraph && topic === shownTopic) {
@@ -1776,9 +1790,9 @@ function graphSize(v) {
   if (v.nodes && Array.isArray(v.edges)) return Object.keys(v.nodes).length + v.edges.length;
   return Object.values(v).reduce((n, x) => n + graphSize(x), 0);
 }
-/* A superseded call is left out: its question was asked again and answered, and only that answer's size counts. */
+/* Every attempt with reported usage consumed tokens. */
 const tokRows = calls.flatMap((c, i) => {
-  if (c.tokens === null || c.superseded) return [];
+  if (c.tokens === null) return [];
   const h = headerOf(c), graph = h !== null && ("graph" in h || "graphs" in h || "standing" in h), t = c.tokens;
   return [{c, i, graph, size: graph ? graphSize([h.graph, h.graphs, h.other_graphs, h.standing]) : 0, ...t, context: t.prompt + t.thinking + t.answer}];
 });
@@ -1789,9 +1803,7 @@ const fmtN = n => Math.round(n).toLocaleString("en-US");
 const SOURCES = "思考 token：codex 直接报告 reasoning_output_tokens；claude 报告 output_tokens_details.thinking_tokens，回答是 output_tokens 减去思考，包括全部非思考输出（含工具调用的 JSON），不只是最后的结构化答案；hive 只报告 completion_tokens，页面用 Qwen 分词器数出回答的 token，剩下的算思考，误差只来自较短的回答。";
 const AXIS_NOTE = "横轴是 header 里各 topic 的节点数加边数，没有 header 的调用（第一层压缩）算 0。";
 const PARTS = [["prompt", "提示词", "var(--tk-prompt)"], ["thinking", "思考", "var(--tk-think)"], ["answer", "回答", "var(--tk-answer)"]];
-const tokSuperseded = calls.filter(c => c.tokens !== null && c.superseded).length;
-const COUNTED = `${tokRows.length} 次调用计入统计。` + (tokSuperseded
-  ? `另有 ${tokSuperseded} 次调用不计入：它们的回答没有被采用（思考顶满、被驳回或出错），同一个问题重新问了以后得到了被接受的回答，统计只算被接受的那一次。` : "");
+const COUNTED = `${tokRows.length} 次有用量记录的调用计入统计，含回答、检查、展开和各轮重试。`;
 const TOKEN_TABS = {
   thinking: {label: "思考 token", value: r => r.thinking, budgets, parts: null,
     note: () => `${COUNTED}${SOURCES}${AXIS_NOTE}` +

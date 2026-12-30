@@ -18,8 +18,9 @@ from intent_aligner.intent import StatedIntent
 from intent_aligner.live import Snapshots
 from intent_aligner.llm import Ask
 from intent_aligner.parts import initial_standing
-from intent_aligner.saved_run import SavedRunMismatch, load_assignments
+from intent_aligner.saved_run import Assignment, SavedRunMismatch, load_assignments
 from intent_aligner.segment import MessageSegments, Segment
+from intent_aligner.settle import Reviewable
 from intent_aligner.store import StandingStore, Stores, load_standing, load_store
 from intent_aligner.units import Item, Segmentable, SystemRules, claude_units
 from intent_aligner.window import Digests, PushedDigest
@@ -46,7 +47,7 @@ from tests.test_extract import (
 )
 from tests.test_live import check_browser, make_run
 from tests.test_replay import _call, _empty
-from tests.test_segment import _Script
+from tests.test_segment import _confirm, _Script
 from tests.test_units import _attachment, _claude_user, _write
 from tests.test_window import _call as tool
 from tests.test_window import _result, _source, _user
@@ -153,9 +154,7 @@ def test_connected_components_are_derived_for_every_topic_and_on_resume(tmp_path
     assert load_assignments(tmp_path / "after-cut/assignments.jsonl") == records[2:]
 
 
-def test_only_s_and_rule_b_see_registered_rules_after_a_link(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_only_s_and_rule_b_see_registered_rules_after_a_link(tmp_path: Path) -> None:
     items: list[Item] = [
         rule("r", "PrivateRule SpareRule"),
         _user("a", "One"),
@@ -185,32 +184,34 @@ def test_only_s_and_rule_b_see_registered_rules_after_a_link(
         # Request the hidden links as well as a local edge and a tool record.
         return '{"need":["E001","E002","E003","O001"]}'
 
-    for name in NO_EXPANSION:
-        monkeypatch.setitem(NO_EXPANSION, name, capture("expand_" + name, expand))
+    def model(name: str, ask: Ask) -> Reviewable:
+        return Reviewable(ask=capture(name, ask), review=capture("review_" + name, _confirm))
 
     ordinary_edge = '{"edges":[{"from":"I002","to":"I001","relation":"serves","evidence":"Two"}]}'
-    records = _assignments(
-        items,
-        {"r": [segment("PrivateRule", "SpareRule")]},
-        digests,
-        capture("T", _new_then_first([])),
-        segment=capture("SEG", _Script(*map(answer, ["One", "Two", "Three", "Four"]))),
-        rule_segment=capture("rule_segment", _Script(answer("DetailRule"))),
-        rule_registry=capture("rule_registry", _Script(matches("R001+"))),
-        signal=capture("A", _no_signal_intents),
-        registry=capture("B", _all_new),
-        aggregate=capture("G", _one_aggregate),
-        tool_intent=capture("L", _no_repeats),
-        relation=capture("C", _Script(_no_edges(""), ordinary_edge, *[_no_edges("")] * 3)),
-        step_relation=capture("step_relation", _no_edges),
-        outcome=capture("D", _no_outcomes),
-        outcome_summary=capture("outcome_summary", _no_outcomes_summary),
-        outcome_update=capture("outcome_update", _unchanged_outcomes),
-        standing=capture("S", _Script(link("I001", "R001", "One"), *[_no_links("")] * 5)),
-        stores=stores,
+    asks = extract.Asks(
+        topic=model("T", _new_then_first([])),
+        segment=model("SEG", _Script(*map(answer, ["One", "Two", "Three", "Four"]))),
+        rule_segment=model("rule_segment", _Script(answer("DetailRule"))),
+        rule_registry=model("rule_registry", _Script(matches("R001+"))),
+        signal=model("A", _no_signal_intents),
+        registry=model("B", _all_new),
+        aggregate=model("G", _one_aggregate),
+        tool_intent=model("L", _no_repeats),
+        relation=model("C", _Script(_no_edges(""), ordinary_edge, *[_no_edges("")] * 3)),
+        step_relation=model("step_relation", _no_edges),
+        outcome=model("D", _no_outcomes),
+        outcome_summary=model("outcome_summary", _no_outcomes_summary),
+        outcome_update=model("outcome_update", _unchanged_outcomes),
+        standing=model("S", _Script(link("I001", "R001", "One"), *[_no_links("")] * 5)),
+        round=model("round", _not_asked),
+        expand={name: capture("expand_" + name, expand) for name in NO_EXPANSION},
     )
+    events = extract.extract_units(
+        items, {"r": [segment("PrivateRule", "SpareRule")]}, digests, [], [], asks, len, stores, 2
+    )
+    records = [event for event in events if isinstance(event, Assignment)]
     assert not any(r.needs_review for r in records)
-    assert set(prompts) == {
+    roles = {
         "SEG",
         "T",
         "A",
@@ -225,15 +226,27 @@ def test_only_s_and_rule_b_see_registered_rules_after_a_link(
         "S",
         "rule_segment",
         "rule_registry",
+    }
+    assert set(prompts) == {
+        *roles,
+        *("review_" + name for name in roles),
         *("expand_" + name for name in NO_EXPANSION),
     }
+    for role in roles:
+        assert len(prompts["review_" + role]) == 2 * len(prompts[role])
     for name, calls in prompts.items():
+        role = name.removeprefix("review_")
         for prompt in calls:
-            if name in {"S", "rule_registry"}:
+            if role in {"S", "rule_registry"}:
                 assert "R001" in prompt and "PrivateRule" in prompt
             else:
-                assert not re.search(r"R\d+|PrivateRule|SpareRule|E001|E002", prompt), name
-                if name != "rule_segment":
+                assert not re.search(r"R\d+|PrivateRule|SpareRule", prompt), name
+                # A guessed evidence ID may return in the previous need and its refusal only.
+                supplied, _, report = prompt.partition("<上一轮展开请求>")
+                assert "E001" not in supplied and "E002" not in supplied
+                if report:
+                    assert "E001：编号不存在" in report and "E002：编号不存在" in report
+                if role != "rule_segment":
                     assert "DetailRule" not in prompt
     assert extract._visible_evidence(stores) == {"E003"}
     assert "X5【AI 的工具调用】" in prompts["C"][-1]
@@ -432,6 +445,11 @@ def test_batches_settle_refinements_then_match_the_rest(monkeypatch: pytest.Monk
         items, segments, Digests(), _new_then_first([]), rule_registry=b, standing=s, stores=stores
     )
     assert [(i.id, i.details_of) for i in records[1].intents] == [("R003", "R001"), ("R002", None)]
+    assert "Detail：R001\nSecond：前面各批里没有相同的规则" in b.prompts[1]
+    assert matches("R001+", "NEW") not in b.prompts[1]
+    assert link("I001", "R001", "Start") in s.prompts[2]
+    assert link("I001", "R002", "Start") in s.prompts[3]
+    assert link("I001", "R001", "Start") in s.prompts[3]
     assert [len(_unit_intents(p)) for p in b.prompts] == [2, 1]
     assert [_header(p)["candidates"] for p in b.prompts] == [["R001"], ["R002"]]
     batches = [
@@ -495,7 +513,7 @@ def test_c_cannot_link_a_rule_and_its_failure_does_not_skip_s() -> None:
         relation=c,
         standing=s,
     )
-    assert all("R001" not in prompt for prompt in c.prompts)
+    assert all("R001" not in prompt for prompt in c.prompts[:2])
     assert _header(c.prompts[1])["candidates"] == ["I001"]
     assert records[-1].needs_review and "call C" in str(records[-1].review_reason)
     assert [e.to for e in records[-1].edges] == ["R001"]
@@ -587,7 +605,7 @@ def cut_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         directory,
         instructions("rules", "Always. Narrow. Spare."),
         _claude_user("u", "First."),
-        _claude_user("v", "Second."),
+        _claude_user("v", "Later " * 200 + "Second."),
         instructions("more", "Last."),
         name=run.merged.name,
     )
@@ -597,7 +615,7 @@ def cut_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         rest = prompt.split("<剩余>\n")[1].split("\n</剩余>")[0]
         return answer(rest.partition(".")[0] + ".")
 
-    monkeypatch.setattr("intent_aligner.segment.PROMPT_BUDGET", 5000)
+    monkeypatch.setattr("intent_aligner.segment.PROMPT_BUDGET", 8000)
     first = json.loads(answer("First."))
     first["intents"][0]["text"] = "Long topic intent " * 300
     speech = _Script(json.dumps(first), answer("Second."))
@@ -613,7 +631,11 @@ def cut_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "relation": _no_edges,
         "standing": standing,
     }
-    monkeypatch.setattr(extract, "asker", lambda *a, **kw: asks.get(a[7], _no_need))
+    monkeypatch.setattr(
+        extract,
+        "asker",
+        lambda *a, **kw: _confirm if a[7].startswith("review_") else asks.get(a[7], _no_need),
+    )
     monkeypatch.setattr(extract, "qwen_tokens", len)
     monkeypatch.setattr(
         sys,

@@ -175,8 +175,8 @@ class Assignment(BaseModel):
     """One line of assignments.jsonl. Rules and unassigned units have no topic.
 
     `new_title` is set on the unit that opened its topic. `review_reason` says why a
-    unit failed and needs review; `capped_reviews` say which answers the unit was built
-    from although their thinking reached the cap, so a human checks a unit that went on.
+    unit failed. `capped_reviews` records reasons to check a retained answer, including
+    thinking caps, round limits and unsuccessful checks or expansion rounds.
     `attempts` counts call T's calls and is 0 when none was made.
     `edges` are the edges this unit set up, their spans filled in when the stores are
     folded. `observations` holds the standalone node for a push or failed result.

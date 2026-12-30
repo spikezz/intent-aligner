@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from collections import Counter
 from datetime import UTC, datetime, timedelta
@@ -10,6 +11,7 @@ from pathlib import Path
 import attrs
 import pytest
 
+from intent_aligner import extract, llm
 from intent_aligner.compress import compress_conversation
 from intent_aligner.corpus import TOOL_ROOT
 from intent_aligner.evidence import Address
@@ -23,6 +25,7 @@ from intent_aligner.replay import (
     Conversation,
     Exchange,
     Page,
+    Run,
     ask_rules,
     build_page,
     graph_changes,
@@ -53,7 +56,7 @@ from tests.test_claude_capture import _result as _tool_result
 from tests.test_compress import _explicit
 from tests.test_extract import _assignments, _new_then_first, _rule_answer
 from tests.test_live import check_browser, make_run
-from tests.test_segment import _Script
+from tests.test_segment import _reviewed, _Script
 from tests.test_units import _attachment, _claude_user, _system, _write
 
 SOL_RUN = Path(
@@ -107,6 +110,110 @@ def test_question_asked_again_from_scratch_fails_the_earlier_one() -> None:
     got = [(a.subject, a.verdict) for a in judge(calls, _empty())]
     expected = [("tool:a", "failed"), ("tool:b", "accepted"), ("tool:a", "accepted")]
     assert got == expected, f"{got!r} vs {expected!r}"
+
+
+def test_a_shorter_window_identifies_a_restart_in_older_journals() -> None:
+    calls = [
+        attrs.evolve(_call("unit:0", prompt, i), stage="LOOP", ask="topic")
+        for i, prompt in enumerate(("longer window", "shorter window"))
+    ]
+    assert [a.verdict for a in judge(calls, _empty())] == ["failed", "accepted"]
+
+
+@pytest.mark.parametrize("cut", [False, True])
+@pytest.mark.parametrize("expand_again", [False, True])
+def test_restarted_question_abandons_all_expansion_and_review_rounds(
+    cut: bool, expand_again: bool
+) -> None:
+    from intent_aligner.llm import CallTurn
+
+    calls: list[Call] = []
+
+    def add(ask: str, question: str, number: int, decision: str, window: str) -> None:
+        turn = CallTurn(
+            question=question, number=number, attempt=1, tail_length=0, feedback_length=0
+        )
+        prompt = f"<此前的对话>\n{window}\n</此前的对话>\n\n<header>\n{{}}\n</header>"
+        calls.append(
+            attrs.evolve(
+                _call("unit:0", prompt, len(calls)),
+                ask=ask,
+                stage="LOOP",
+                turn=turn,
+                decision=decision,
+            )
+        )
+
+    add("expand_T", "first expansion", 1, "answer", "old")
+    add("expand_T", "first expansion", 2, "answer", "old")
+    add("topic", "first answer", 1, "answer", "old")
+    add("review_topic", "first answer", 2, "revised", "old")
+    add("review_topic", "first answer", 3, "confirmed", "old")
+    window = "shorter" if cut else "old"
+    if expand_again:
+        add("expand_T", "new expansion", 1, "answer", window)
+    add("topic", "new answer", 1, "answer", window)
+    add("review_topic", "new answer", 2, "confirmed", window)
+    add("review_topic", "new answer", 3, "confirmed", window)
+    attempts = judge(calls, _empty())
+    assert all(a.verdict == "failed" and a.superseded for a in attempts[:5])
+    assert all("没有被保留" in a.reason for a in attempts[:5])
+    assert all(not a.superseded for a in attempts[5:])
+    assert [a.verdict for a in attempts[-3:]] == ["accepted", "confirmed", "confirmed"]
+
+
+@pytest.mark.parametrize(
+    ("ask", "first", "second"),
+    [
+        ("standing", {"standing": {"nodes": {"R001": {}}}}, {"standing": {"nodes": {"R002": {}}}}),
+        ("registry", {"candidates": ["R001"]}, {"candidates": ["R002"]}),
+        ("tool_intent", {"candidates": ["L001"]}, {"candidates": ["L002"]}),
+        ("outcome", {"aggregate": "G001"}, {"aggregate": "G002"}),
+    ],
+)
+def test_a_separate_batch_or_aggregate_is_not_a_restart(
+    ask: str, first: dict[str, object], second: dict[str, object]
+) -> None:
+    from intent_aligner.llm import CallTurn
+
+    calls = [
+        attrs.evolve(
+            _call("unit:0", header_block(header), i),
+            ask=ask,
+            stage="LOOP",
+            decision="answer",
+            turn=CallTurn(question=str(i), number=1, attempt=1, tail_length=0, feedback_length=0),
+        )
+        for i, header in enumerate((first, second))
+    ]
+    assert [a.verdict for a in judge(calls, _empty())] == ["accepted", "accepted"]
+
+
+def test_keyboard_interrupt_has_no_finish_record_and_replays_as_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from intent_aligner import llm
+    from intent_aligner.settle import Reviewable
+
+    run = parse_run(make_run(tmp_path / "demo"))
+    log = llm.CallLog(path=run.extract / llm.CALLS_FILE)
+
+    def interrupted(call: llm.LLMCall) -> llm.LLMReply:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(llm, "complete", interrupted)
+    monkeypatch.setattr(llm, "producer_identity", lambda pid: None)
+    ask = llm.asker("codex", "demo", "low", "s", {}, False, log, "topic")
+    token = llm.CALL_SUBJECT.set("unit:0")
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            Reviewable(ask=ask, review=ask).settle(str, str, 1)
+    finally:
+        llm.CALL_SUBJECT.reset(token)
+    (event,) = log.path.read_text().splitlines()
+    assert json.loads(event)["event"] == "started"
+    (attempt,) = judge(logged_calls(run), _empty())
+    assert attempt.verdict == "interrupted"
 
 
 def test_only_the_accepted_attempt_of_an_answered_question_is_not_superseded() -> None:
@@ -587,7 +694,12 @@ def test_replay_links_raw_and_digest_evidence_to_the_thinking_timeline(tmp_path:
     items = list(claude_units(path))
     digests = Digests()
     made = compress_conversation(
-        items, digests, _Script(_explicit("验证")), _Script('{"summary":"🔍得出结论"}'), len, 1
+        items,
+        digests,
+        _reviewed(_Script(_explicit("验证"))),
+        _reviewed(_Script('{"summary":"🔍得出结论"}')),
+        len,
+        1,
     )
     (directory / "digests.jsonl").write_text("".join(d.model_dump_json() + "\n" for d in made))
     segments: dict[str, list[Segment]] = {}
@@ -829,7 +941,9 @@ def cut_directory(tmp_path: Path) -> Path:
     run.digests.write_text(
         "".join(
             d.model_dump_json() + "\n"
-            for d in compress_conversation(items, digests, _Script(), _Script(), len, 1)
+            for d in compress_conversation(
+                items, digests, _reviewed(_Script()), _reviewed(_Script()), len, 1
+            )
         )
     )
     segments: dict[str, list[Segment]] = {}
@@ -1029,3 +1143,163 @@ def test_browser_shows_silent_commit_quoted_tag_and_second_outcome(
     } catch(e) {document.body.dataset.testResult=String(e);}
     </script>""",
     )
+
+
+def _record_replies(
+    run: Run, monkeypatch: pytest.MonkeyPatch, responses: list[str]
+) -> list[llm.LLMCall]:
+    """Exercise the journal and replay using local Codex-format receipts."""
+    import argparse
+
+    run.digests.write_text("")
+    monkeypatch.setattr(extract, "qwen_tokens", len)
+    replies = iter(responses)
+    sent: list[llm.LLMCall] = []
+
+    def complete(call: llm.LLMCall) -> llm.LLMReply:
+        sent.append(call)
+        text = next(replies)
+        path = run.directory / f"{call.id}.jsonl"
+        events = [
+            {"type": "request", **call.model_dump()},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+            {
+                "type": "turn.completed",
+                "usage": {"input_tokens": 10, "output_tokens": 5, "reasoning_output_tokens": 3},
+            },
+        ]
+        path.write_text("".join(json.dumps(e) + "\n" for e in events))
+        return llm.LLMReply(text=text, session_id=call.id, transcript=path)
+
+    monkeypatch.setattr(llm, "complete", complete)
+    args = argparse.Namespace(
+        backend="codex",
+        model="fake",
+        effort="low",
+        stream=False,
+        digests=run.digests,
+        window_rounds=2,
+    )
+    assert extract._run_part(args, run.merged, run.extract, run.segments) is None
+    assert len(sent) == len(responses)
+    return sent
+
+
+def test_review_with_retry_is_one_question_in_the_journal_and_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from intent_aligner.settle import review_schema
+    from tests.test_settle import OK, _revise
+
+    run = parse_run(make_run(tmp_path / "demo"))
+    old = '{"topic":"NEW","title":"old"}'
+    new = '{"topic":"NEW","title":"new"}'
+    sent = _record_replies(
+        run,
+        monkeypatch,
+        ['{"intents":[],"segment_end":"tests."}', OK, OK, old, _revise("{}"), _revise(new), OK, OK],
+    )
+    assert sent[3].json_schema == extract.T_SCHEMA
+    assert all(
+        c.system_prompt == extract.T_SYSTEM_PROMPT
+        and c.json_schema == review_schema(extract.T_SCHEMA)
+        for c in sent[4:]
+    )
+    page = build_page(run)
+    assert page.topics["T001"] == "new"
+    assert [c.ask for c in page.calls[:3]] == ["segment", "review_segment", "review_segment"]
+    topic = page.calls[3:]
+    assert {c.subject for c in topic} == {"unit:0"}
+    assert len({c.question for c in topic}) == 1
+    assert [c.ask for c in topic] == ["topic", *(["review_topic"] * 4)]
+    assert [(c.review_round, c.attempt, c.verdict) for c in topic] == [
+        (None, 1, "revised"),
+        (1, 1, "rejected"),
+        (1, 2, "accepted"),
+        (2, 1, "confirmed"),
+        (3, 1, "confirmed"),
+    ]
+    assert topic[0].reason == "后来被修改"
+    assert topic[1].answer_conforms is False
+    assert topic[2].answer_conforms is True
+    assert topic[2].problems == ["value（错误）：应为二"]
+    assert topic[2].feedback_at and topic[2].prompt[topic[2].feedback_at :].startswith(
+        "<上一轮的回答>"
+    )
+    assert old in topic[2].prompt and new in topic[3].prompt
+    assert all(c.header_range for c in topic)
+    assert sum(c.tokens.prompt for c in page.calls if c.tokens) == 80
+    assert "review_topic" in page.rules
+
+
+def test_rule_seg_and_two_registry_batches_replay_their_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from intent_aligner.segment import RULE_SYSTEM_PROMPT, SCHEMA
+    from intent_aligner.settle import review_schema
+    from tests.test_settle import OK, _revise
+    from tests.test_standing import instructions, matches, segment
+
+    run = parse_run(make_run(tmp_path / "rules"))
+    _write(
+        run.directory,
+        instructions("root", "One Two"),
+        instructions("later", "One Three"),
+        name=run.merged.name,
+    )
+    monkeypatch.setattr(extract, "STANDING_ROOM", 1)
+
+    def cut(*texts: str) -> str:
+        intents = [i.model_dump() for i in segment(*texts).intents]
+        return json.dumps({"intents": intents, "segment_end": texts[-1]})
+
+    sent = _record_replies(
+        run,
+        monkeypatch,
+        [
+            cut("One", "Two"),
+            OK,
+            OK,
+            cut("One", "Three"),
+            OK,
+            OK,
+            matches("NEW", "NEW"),
+            _revise(matches("R001", "NEW")),
+            OK,
+            OK,
+            matches("NEW"),
+            OK,
+            OK,
+        ],
+    )
+    page = build_page(run)
+    assert len(page.calls) == len(sent)
+    for start, stop, name, system, schema in [
+        (0, 3, "rule_segment", RULE_SYSTEM_PROMPT, SCHEMA),
+        (3, 6, "rule_segment", RULE_SYSTEM_PROMPT, SCHEMA),
+        (6, 10, "rule_registry", extract.RULE_B_SYSTEM_PROMPT, extract.B_SCHEMA),
+        (10, 13, "rule_registry", extract.RULE_B_SYSTEM_PROMPT, extract.B_SCHEMA),
+    ]:
+        calls = page.calls[start:stop]
+        assert len({c.question for c in calls}) == 1
+        assert {c.subject for c in calls} == {calls[0].subject}
+        assert [c.verdict for c in calls[-2:]] == ["confirmed", "confirmed"]
+        for n, (c, request) in enumerate(zip(calls, sent[start:stop], strict=True)):
+            assert c.ask == ("review_" + name if n else name)
+            assert c.review_round == (n or None)
+            assert c.ask in page.rules
+            assert request.system_prompt == system
+            assert request.json_schema == (review_schema(schema) if n else schema)
+            assert not re.search(r"graphs?|E\d+|<展开", request.prompt)
+            if name == "rule_segment":
+                assert c.stage == "SEG" and c.header_range is None
+                assert "<header>" not in request.prompt and "<此前的对话>" not in request.prompt
+            else:
+                assert c.stage == "LOOP" and c.header_range is not None
+                header = json.loads(request.prompt.split("<header>\n")[1].split("\n</header>")[0])
+                assert set(header) == {"unit", "standing", "candidates"}
+                assert header["candidates"] == (["R001"] if start == 6 else ["R002"])
+    assert [c.verdict for c in page.calls[6:8]] == ["revised", "accepted"]
+    for request in sent[10:]:
+        assert "One：R001\nThree：前面各批里没有相同的规则" in request.prompt
+        assert matches("R001", "NEW") not in request.prompt
