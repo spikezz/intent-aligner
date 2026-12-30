@@ -824,7 +824,7 @@ kbd { font: inherit; color: var(--muted); border: 1px solid var(--faint); border
         <div class="desc">The shadow pipeline is always one step behind the agent, so it cannot stop the agent. What it can do is flag a deviation once it sees one, and let you trace it afterwards. Stopping an agent before it acts would need a different approach that costs far more.</div>
       </div>
       <div class="note">
-        <div class="desc">It sees what the user said, what the agent replied, and every tool call and result. It cannot see hidden thinking: closed-source models hide it, and future latent-loop models never write it out.</div>
+        <div class="desc">It reads messages, tool calls and results, plus any readable thinking the transcript contains. Encrypted or redacted blocks supply no text.</div>
       </div>
       <div class="note">
         <div class="desc">Claude Code and Codex keep their transcripts on your own computer. A swarm someone else runs in the cloud may not show you its records.</div>
@@ -859,13 +859,13 @@ kbd { font: inherit; color: var(--muted); border: 1px solid var(--faint); border
         <div class="num">01</div>
         <div class="name">Cut into <em>units</em></div>
         <div class="name-zh">Cut into units<span>code</span></div>
-        <div class="desc">Keep messages, AI turns, rules, signals, calls and observations in order. Signals include interruptions, refusals, approvals and corrections.</div>
+        <div class="desc">Keep messages, AI thinking, rules, signals, calls and observations in order. Signals include interruptions, refusals, approvals and corrections.</div>
       </div>
       <div class="stage rise" style="animation-delay:0.67s">
         <div class="num">02</div>
         <div class="name">Compress <em>each tool call</em></div>
         <div class="name-zh">First-level compression<span>model · parallel</span></div>
-        <div class="desc">Identify each call’s intent and targets. Summarize the result in light of any user correction.</div>
+        <div class="desc">Read each call with the thinking that led to it to identify its intent and targets. Summarize the result in light of any user correction.</div>
       </div>
       <div class="stage rise" style="animation-delay:0.79s">
         <div class="num">03</div>

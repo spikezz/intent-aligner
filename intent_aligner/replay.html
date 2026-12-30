@@ -53,6 +53,11 @@ a.jump, a.nid, .summary td.pick { color: var(--signal); cursor: pointer; text-de
 .box > summary { font-weight: 600; cursor: pointer; }
 .note { color: var(--muted); font-size: 12px; margin: 6px 0; max-width: 120ch; }
 #dag { overflow: auto; resize: vertical; margin-top: 6px; }
+#timeline { max-height: 45vh; overflow: auto; overflow-wrap: anywhere; }
+#timeline > div { padding: 5px 0; border-top: 1px solid var(--line); }
+.thought { border-left: 3px solid var(--A); padding-left: 8px; margin: 6px 0; }
+.thought summary { color: var(--A); cursor: pointer; }
+.thought pre { max-height: 35vh; overflow: auto; }
 #dag text { font-size: 10px; fill: var(--muted); }
 #dag .band { font-size: 12px; font-weight: 600; }
 #dag .node { cursor: pointer; }
@@ -161,6 +166,10 @@ html:fullscreen #bench { flex: 1; height: auto !important; resize: none; }
 <nav class="rail" id="rail" aria-label="流程阶段"></nav>
 <svg id="strip"></svg>
 <div class="wrap">
+  <details class="box">
+    <summary>对话时间线</summary>
+    <div id="timeline"></div>
+  </details>
   <details class="box" open>
     <summary>依赖图：哪些任务并行，哪些必须等前面的结果</summary>
     <p class="note" id="dagnote"></p>
@@ -174,7 +183,7 @@ html:fullscreen #bench { flex: 1; height: auto !important; resize: none; }
       <span class="unsentKey">红色字母</span>是这个单元没有发给模型的步骤。<span class="unsentKey">G✗</span>：这一步在路线上一定要走，但是没有发出去。<span class="unsentKey">L?</span>：这一步要不要走还不确定，因为决定它的那次模型回答没有拿到
       <span class="sw" style="background:none;border:2px solid var(--active)"></span>当前
       <span class="sw" style="background:none;border:1px dashed var(--muted)"></span>没有调用模型
-      · L1 方块表示工具调用，圆点表示工具结果或独立推送。分段压缩时圆点加粗并标段数
+      · L1 方块表示工具调用，圆点表示工具结果、独立推送或 AI 的思考。分段压缩时圆点加粗并标段数
     </div>
     <div id="dag"></div>
   </details>
@@ -226,9 +235,9 @@ const events = new AbortController();
 let observer;
 const listen = (target,type,handler,options={}) => target.addEventListener(type,handler,{...options,signal:events.signal});
 const STAGES = ["L1", "SEG", "LOOP"];
-const STAGE_NAMES = {L1: "第一层压缩（工具调用和观测）", SEG: "切分发言与规则", LOOP: "逐单元抽取"};
+const STAGE_NAMES = {L1: "第一层压缩（思考、工具调用和观测）", SEG: "切分发言与规则", LOOP: "逐单元抽取"};
 const STAGE_COLORS = {L1: "var(--l1)", SEG: "var(--seg)", LOOP: "var(--loop)"};
-const ASK_NAMES = {call: "压缩工具调用", result: "压缩观测", round: "概括最旧的工具记录", segment: "切分", topic: "T 归入 topic",
+const ASK_NAMES = {call: "压缩工具调用", result: "压缩思考或观测", round: "概括最旧的工具记录", segment: "切分", topic: "T 归入 topic",
   signal: "A 信号意图", registry: "B 登记意图", aggregate: "G 归入聚合", tool_intent: "L 底层意图", relation: "C 连边", step_relation: "C 连边（聚合的又一步）",
   outcome: "D 观察结果", outcome_summary: "D 观察结果（摘要）", outcome_update: "D 更新聚合的观测",
   ...Object.fromEntries(["SEG", "T", "A", "B", "G", "L", "C", "D"].map(c => [`expand_${c}`, `${c === "SEG" ? "切分" : c} 第一阶段：展开证据`]))};
@@ -364,6 +373,44 @@ function nextFrame(test) {
 }
 const frameLink = (k, text) => `<a class="jump" data-frame="${k}">${esc(text)}</a>`;
 listen(document,"click", e => { const a = e.target.closest("a[data-frame]"); if (a) go(+a.dataset.frame); });
+
+const thoughts = new Map(jobs.filter(j => j.id.startsWith("thinking:")).map(j => [j.item, j]));
+function highlighted(text, ranges) {
+  const chars = Array.from(text);
+  let html = "", pos = 0;
+  for (const [, , begin, end] of ranges.sort((a, b) => a[2] - b[2])) {
+    if (end <= pos) continue;
+    html += esc(chars.slice(pos, begin).join("")) + "<mark>" + esc(chars.slice(Math.max(pos, begin), end).join("")) + "</mark>";
+    pos = end;
+  }
+  return html + esc(chars.slice(pos).join(""));
+}
+function thinkingHtml(index, evidence) {
+  const job = thoughts.get(index);
+  const digest = job.record.result?.summaries.join(" ");
+  const summarized = digest !== undefined && digest !== job.text;
+  const ranges = evidence.filter(a => a[0] === index);
+  const raw = highlighted(job.text, ranges.filter(a => !summarized || a[1] === "r"));
+  const summary = summarized ? `<div class="kv">窗口摘要</div><pre>${highlighted(digest, ranges.filter(a => a[1] === "d"))}</pre>` : "";
+  const count = Array.from(job.text).length;
+  return `<details class="thought" ${count <= PAGE.verbatim_chars ? "open" : ""}><summary>AI 的思考 · 第 ${index} 项 · ${count} 字${ranges.length ? " · 含证据" : ""}</summary><pre>${raw}</pre>${summary}</details>`;
+}
+function leadingThinking(job) {
+  if (!job) return "";
+  if (thoughts.has(job.item)) return thinkingHtml(job.item, []);
+  const entry = PAGE.timeline[job.item];
+  const indices = new Set([...entry.thinking, ...entry.evidence.map(a => a[0])]);
+  return [...indices].sort((a, b) => a - b).map(i => thinkingHtml(i, entry.evidence)).join("");
+}
+/* The call strip follows execution time. Short and trailing thoughts may have no frame. */
+const itemFrames = new Map();
+for (const j of [...unitJobs, ...jobs]) if (j.id in firstFrameOf && !itemFrames.has(j.item))
+  itemFrames.set(j.item, firstFrameOf[j.id]);
+document.getElementById("timeline").innerHTML = PAGE.timeline.map((entry, i) => {
+  const link = itemFrames.has(i) ? frameLink(itemFrames.get(i), "查看任务") : "";
+  const content = thoughts.has(i) ? thinkingHtml(i, []) : `<b>第 ${i} 项 · ${esc(entry.label)}</b> ${esc(entry.preview)}`;
+  return `<div>${content} ${link}</div>`;
+}).join("");
 
 function frameTime(k) {
   for (let n = k; n >= 0; n--) { const c = frames[n].call; if (c) return new Date(c.started ?? c.ended).getTime(); }
@@ -567,17 +614,17 @@ function bar(groups, unsent, x, yb, w, tall, jobId) {
   bandLabel("L1", y);
   for (const [c, list] of Object.entries(tools)) list.forEach((j, k) => {
     const x = LEFT + c * COL_W + (k % PER_ROW) * PAIR, yy = y + Math.floor(k / PER_ROW) * 16, n = chunksOf(j);
-    const pushed = j.id.startsWith("push:");
+    const standalone = !j.id.startsWith("tool:");
     const hasResultCall = (callsOf[j.id] ?? []).some(i => calls[i].ask === "result");
     layout[j.id] = {x, y: yy, w: 2 * SQ + 2, h: SQ};
-    if (pushed) {
+    if (standalone) {
       out.push(`<g><title>${esc(j.label + " · " + j.id + (n ? " · " + n + " 段" : ""))}</title>`);
     } else {
       out.push(`<g><title>${esc(j.id + " " + j.label + "\n方块：压缩调用；圆点：压缩结果" + (n > 1 ? `（分 ${n} 段逐段压缩）` : n || hasResultCall ? "" : "（没有结果概括）") + (callsOf[j.id] ? "" : n ? "\n这次运行没有为它调用模型，沿用的是运行开始前就写好的压缩结果" : "\n还没有这个工具的调用记录"))}</title>`);
       out.push(`<rect class="node" id="n-${cells.length}" data-id="${esc(j.id)}" data-ask="call" x="${x}" y="${yy}" width="${SQ}" height="${SQ}" rx="1"/>`);
       cells.push({id: j.id, ask: "call"});
     }
-    if (pushed || n || hasResultCall) {
+    if (standalone || n || hasResultCall) {
       out.push(`<rect class="node" id="n-${cells.length}" data-id="${esc(j.id)}" data-ask="result" x="${x + SQ + 2}" y="${yy}" width="${SQ}" height="${SQ}" rx="${SQ / 2}" data-thick="${n > 1 ? 1 : 0}"/>`);
       cells.push({id: j.id, ask: "result"});
       if (n > 1) out.push(`<text x="${x + 2 * SQ + 3}" y="${yy + 8}" style="font-size:8px">${n}</text>`);
@@ -637,8 +684,8 @@ function bar(groups, unsent, x, yb, w, tall, jobId) {
   for (const j of unitJobs) { const p = [...callGroups(callsOf[j.id] ?? []).map(g => g.letter), ...unsentOf(j).map(unsentMark)].join("→") || "不调用"; patterns[p] = (patterns[p] ?? 0) + 1; }
   const top = Object.entries(patterns).sort((a, b) => b[1] - a[1]).map(([p, n]) => `${p} ${n} 个`).join("，");
   document.getElementById("dagnote").textContent =
-    `第一层压缩有 ${l1Jobs.length - pushes} 个工具任务和 ${pushes} 条独立推送，共调用模型 ${l1} 次。每个工具先压缩调用，再压缩结果。短推送直接沿用原文。` +
-    `其中 ${multi} 条观测太长，被分成几段逐段压缩（加粗的圆点，旁边的数字是段数）。任务之间互不依赖，可以并行。` +
+    `第一层压缩有 ${l1Jobs.length - pushes - thoughts.size} 个工具任务、${pushes} 条独立推送和 ${thoughts.size} 条 AI 的思考，共调用模型 ${l1} 次。每个工具先压缩调用，再压缩结果。短推送和短思考直接沿用原文。` +
+    `其中 ${multi} 条记录太长，被分成几段逐段压缩（加粗的圆点，旁边的数字是段数）。任务之间互不依赖，可以并行。` +
     `压缩结束后进入主循环：${messages} 条发言或规则逐段切分，一共切出 ${jobs.filter(j => j.stage === "SEG").length} 段，每切出一段就处理一段。` +
     `主循环里的 ${unitJobs.length} 个单元严格串行，单元内部的调用也串行。各单元的调用序列：${top}。“压”是提示词放不下时把最旧的工具记录概括成一段。红色的字母是这个单元没有发给模型的步骤：带 ✗ 的是路线上一定要走、但没有发出去的步骤；带 ? 的是要不要走取决于没有拿到的模型回答。单元框和切分方块下面的进度条里，每个格子是一次模型调用：矮格子是第一阶段的一轮（问模型要展开哪些证据），高格子是第二阶段（完成任务）；同一个问题被驳回后重问的几次尝试紧贴在一起，下面画一条横线连起来；格子之间的空隙分开不同的逻辑调用，红色虚线格子是没有发出去的步骤。颜色和图例一样，当前帧的调用加黑框。点格子跳到那次调用，点方块的其他地方跳到这个任务的第一次调用。`;
 })();
@@ -795,7 +842,7 @@ function drawHead(f, job) {
       : a?.topic ? `它的 topic ${a.topic} 由代码直接确定，没有需要模型判断的内容。` : "它不属于任何 topic，代码直接写下空记录。")}</div>`;
   }
   $("freason").insertAdjacentHTML("afterbegin", reviewBanner(job, current));
-  $("unit").innerHTML = unitHtml(c, job) + (job?.envelope
+  $("unit").innerHTML = leadingThinking(job) + unitHtml(c, job) + (job?.envelope
     ? `<details class="more"><summary>查看转发封装原文</summary><pre>${esc(job.envelope)}</pre></details>`
     : "");
 }

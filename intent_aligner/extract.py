@@ -17,7 +17,7 @@ D. A tool result is paired with its call outside the graph and updates the obser
 node of the call's aggregate, one node per aggregate. Every pushed observation gets a node, with or without edges.
 Call D judges outcomes only for non-standing intents and aggregates.
 
-Tool work and pushed observations enter the window as level-1 digests. When a
+AI thinking, tool work and pushed observations enter the window as level-1 digests. When a
 prompt would not fit, the oldest tool records of the window become one passage, batch by
 batch until it fits, so the newer records stay one by one. Call G alone also sees what
 follows its unit (window.render_following), because an aggregate names what a run of
@@ -132,6 +132,7 @@ from intent_aligner.store import (
 from intent_aligner.units import (
     SPEAKER_NAMES,
     Actor,
+    AIThinking,
     Item,
     Observation,
     Segmentable,
@@ -146,11 +147,13 @@ from intent_aligner.window import (
     COMPRESSION_BATCH,
     DEFAULT_WINDOW_ROUNDS,
     PROMPT_BUDGET,
+    CallDigest,
     Count,
     Digests,
     FixedWindowError,
     ToolCompression,
     WindowError,
+    call_sources,
     covering,
     displayed_source,
     is_tool_record,
@@ -748,7 +751,7 @@ def walk(
     for index, item in enumerate(items):
         if isinstance(item, Speech):
             round_start = index
-        if index < start:
+        if index < start or isinstance(item, AIThinking):
             continue
         if isinstance(item, Segmentable):
             if item.source.uuid not in segments:
@@ -769,6 +772,8 @@ def walk_so_far(
         if isinstance(item, Segmentable) and item.source.uuid not in segments:
             break
         if isinstance(item, ToolCall) and item.tool_use_id not in digests.calls:
+            break
+        if isinstance(item, AIThinking) and item.source.uuid not in digests.thinking:
             break
         if isinstance(item, Observation):
             available = digests.pushed if item.tool_use_id is None else digests.results
@@ -906,7 +911,7 @@ def extract_units(
     for index, item in enumerate(items):
         if isinstance(item, Speech):
             round_start = index
-        if index < start:
+        if index < start or isinstance(item, AIThinking):
             continue
         if isinstance(item, Segmentable):
             for made in _text_segments(index, item, segments, compressions, context, asks):
@@ -1453,9 +1458,8 @@ def _with_intents(
         digest = context.digests.calls[unit.tool_use_id]
         if digest.review_reason is not None:
             window.capped_reviews.append(f"level-1 compression: {digest.review_reason}")
-        filed = digest.intents
         return _file_under_aggregates(
-            step, record, topic, filed, context, window, asks.aggregate, asks.tool_intent, stores
+            step, record, topic, digest, context, window, asks.aggregate, asks.tool_intent, stores
         )
     else:
         try:
@@ -1516,7 +1520,7 @@ def _file_under_aggregates(
     step: _Step,
     record: Assignment,
     topic: str,
-    intents: list[Intent],
+    digest: CallDigest,
     context: _Context,
     window: _Round,
     ask: Ask,
@@ -1530,6 +1534,7 @@ def _file_under_aggregates(
     after it opens a new aggregate even when it means the same, and call C may link the
     two.
     """
+    intents = digest.intents
     done = completed(stores.stores[topic].meta.graph)
     candidates = [
         i for i, n in stores.topic_nodes(topic).items() if n.type == "aggregate" and i not in done
@@ -1599,9 +1604,10 @@ def _file_under_aggregates(
 
     resolved: list[UnitIntent] = []
     new = 0
+    sources = call_sources(context.items, step.index, digest.thinking_start)
     for n, (intent, aggregate, label) in enumerate(filed):
         found = intent.model_dump(exclude={"text"})
-        found["evidence"] = locate_quote(intent.evidence, [_intent_source(step)], unique=False)
+        found["evidence"] = locate_quote(intent.evidence, sources, unique=False)
         matched = matches.get(n, NEW)
         if matched != NEW:
             if all(r.id != matched for r in resolved):

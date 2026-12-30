@@ -8,10 +8,12 @@ from pathlib import Path
 
 import pytest
 
+from intent_aligner.compress import compress_conversation
 from intent_aligner.corpus import TOOL_ROOT
+from intent_aligner.evidence import Address
 from intent_aligner.extract import header_block, into_stores, walk
 from intent_aligner.intent import Intent
-from intent_aligner.join import load_block, seam_window
+from intent_aligner.join import build_join, load_block, seam_window
 from intent_aligner.llm import LLM_HOME
 from intent_aligner.replay import (
     RULE_SOURCES,
@@ -31,10 +33,12 @@ from intent_aligner.replay import (
 )
 from intent_aligner.segment import MessageSegments, Segment
 from intent_aligner.store import Stores
-from intent_aligner.units import claude_units
-from intent_aligner.window import CallDigest, Digests, PushedDigest, ResultDigest
+from intent_aligner.units import AIThinking, claude_units
+from intent_aligner.window import CallDigest, Digests, PushedDigest, ResultDigest, ThinkingDigest
+from tests.test_claude_capture import _assistant, _text, _thinking
 from tests.test_claude_capture import _call as _tool_call
 from tests.test_claude_capture import _result as _tool_result
+from tests.test_compress import _explicit
 from tests.test_extract import _assignments, _new_then_first, _rule_answer
 from tests.test_live import make_run
 from tests.test_segment import _Script
@@ -549,3 +553,90 @@ def test_correction_in_replay_has_its_own_label_and_marks_the_aggregate(tmp_path
     correction = next(job for job in page.jobs if job.id == "unit:1")
     assert correction.label == "用户修改" and "Final: final" in correction.text
     assert page.graphs[1].nodes["G001"]["approved_tool_use_ids"] == ["tx"]
+
+
+def test_replay_links_raw_and_digest_evidence_to_the_thinking_timeline(tmp_path: Path) -> None:
+    directory = make_run(tmp_path / "thinking")
+    why = "🧪<验证>文件"
+    before_speech = "长" * 601
+    path = _write(
+        directory,
+        _assistant(
+            _thinking(why),
+            {"type": "tool_use", "id": "read", "name": "Read", "input": {}},
+            _thinking(before_speech),
+            _text("Done."),
+            _thinking("末尾"),
+        ),
+        name="claude-demo.jsonl",
+    )
+    items = list(claude_units(path))
+    digests = Digests()
+    made = compress_conversation(
+        items, digests, _Script(_explicit("验证")), _Script('{"summary":"🔍得出结论"}'), len, 1
+    )
+    (directory / "digests.jsonl").write_text("".join(d.model_dump_json() + "\n" for d in made))
+    segments: dict[str, list[Segment]] = {}
+    edge = {"from": "I001", "to": "G001", "relation": "serves", "evidence": "得出结论"}
+    records = _assignments(
+        items,
+        segments,
+        digests,
+        _new_then_first([]),
+        segment=_Script(_rule_answer("Done.")),
+        relation=_Script('{"edges":[]}', json.dumps({"edges": [edge]})),
+    )
+    (directory / "segments.jsonl").write_text(
+        MessageSegments(uuid="a", segments=segments["a"]).model_dump_json() + "\n"
+    )
+    (directory / "extract" / "assignments.jsonl").write_text(
+        "".join(a.model_dump_json() + "\n" for a in records)
+    )
+    page = build_page(parse_run(directory))
+    assert [(j.item, j.column) for j in page.jobs if j.stage == "LOOP"] == [(1, 0), (3, 1)]
+    assert [(j.item, j.text) for j in page.jobs if j.id.startswith("thinking:")] == [
+        (0, why),
+        (2, before_speech),
+        (4, "末尾"),
+    ]
+    assert [t.label for t in page.timeline] == [
+        "AI 的思考",
+        "AI 的工具调用",
+        "AI 的思考",
+        "AI",
+        "AI 的思考",
+    ]
+    assert page.timeline[1].thinking == [0] and page.timeline[1].evidence == [Address(0, "r", 2, 4)]
+    assert page.timeline[3].thinking == [2] and page.timeline[3].evidence == [Address(2, "d", 1, 5)]
+    assert page.graphs[1].edges[0]["quote"] == "得出结论"
+    loaded = load_block(directory)
+    assert loaded.block.ends_session and loaded.block.last_item == 4
+    assert [s.text for s in seam_window(loaded, loaded)][:2] == [
+        "【AI】\nDone.",
+        "【AI 的思考】\n末尾",
+    ]
+
+
+def test_thinking_alone_is_visible_even_without_a_model_call(tmp_path: Path) -> None:
+    directory = make_run(tmp_path / "only")
+    _write(directory, _assistant(_thinking("Unfinished")), name="claude-demo.jsonl")
+    page = build_page(parse_run(directory))
+    assert page.calls == [] and page.graphs == []
+    (job,) = page.jobs
+    assert (job.id, job.item, job.column, job.text) == ("thinking:a", 0, 0, "Unfinished")
+    assert [t.label for t in page.timeline] == ["AI 的思考"]
+
+
+def test_join_note_names_the_thinking_at_the_seam(tmp_path: Path) -> None:
+    first = make_run(tmp_path / "first")
+    second = make_run(tmp_path / "second")
+    script = second / "run.sh"
+    script.write_text(script.read_text().replace("claude-demo", "claude-next"))
+    (second / "claude-demo.jsonl").rename(second / "claude-next.jsonl")
+    _write(first, _assistant(_thinking("Unfinished")), name="claude-demo.jsonl")
+    digest = ThinkingDigest(uuid="a", summaries=["Unfinished"])
+    (first / "digests.jsonl").write_text(digest.model_dump_json() + "\n")
+    frame = build_join(first, second).frames[-1]
+    assert frame.seam[0].text == "【AI 的思考】\nUnfinished"
+    assert "AI 的思考" in frame.note
+    assert AIThinking.digest_key.__doc__

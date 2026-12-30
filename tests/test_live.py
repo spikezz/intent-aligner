@@ -131,7 +131,9 @@ def test_offline_browser_moves_between_retry_and_expanded_evidence(tmp_path: Pat
     import pytest
 
     from intent_aligner.extract import header_block
+    from intent_aligner.intent import Intent
     from intent_aligner.replay import build_page, parse_run, render
+    from intent_aligner.window import CallDigest, ThinkingDigest
 
     browser = shutil.which("google-chrome") or shutil.which("chromium")
     if not browser:
@@ -147,11 +149,26 @@ def test_offline_browser_moves_between_retry_and_expanded_evidence(tmp_path: Pat
         "message": {
             "role": "assistant",
             "model": "demo",
-            "content": [{"type": "tool_use", "id": "demo-tool", "name": "Read", "input": {}}],
+            "content": [
+                {"type": "thinking", "thinking": "🧪<check>"},
+                {"type": "tool_use", "id": "demo-tool", "name": "Read", "input": {}},
+                {"type": "thinking", "thinking": "x" * 601},
+            ],
         },
     }
     with (directory / "claude-demo.jsonl").open("a") as source:
         print(json.dumps(tool), file=source)
+    digest = CallDigest(
+        tool_use_id="demo-tool",
+        intents=[Intent(text="Check", evidence="check", explicit=True, note="")],
+        targets="demo",
+    )
+    (directory / "digests.jsonl").write_text(
+        digest.model_dump_json()
+        + "\n"
+        + ThinkingDigest(uuid="tool-msg", summaries=["🧪<check>"]).model_dump_json()
+        + "\n"
+    )
     log.write(
         start_event(
             "pending-result",
@@ -248,9 +265,12 @@ def test_offline_browser_moves_between_retry_and_expanded_evidence(tmp_path: Pat
         if(cy.edges('.answer').length!==(i===1?1:0)) throw Error('evidence request overlay');
         if(cy.nodes('.answer').length!==(i===3?1:0)) throw Error('future answer');
       }
-      const result=document.querySelector('#dag rect.node[data-ask="result"]');
+      const thoughts=document.querySelectorAll('#timeline .thought');
+      if(thoughts.length!==2 || !thoughts[0].open || thoughts[1].open) throw Error('thinking timeline');
+      const result=document.querySelector('#dag rect.node[data-id="tool:demo-tool"][data-ask="result"]');
       if(!result) throw Error('pending L1 result');
       result.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+      if(document.querySelector('#unit .thought mark')?.textContent!=='check') throw Error('thinking evidence');
       if(!result.classList.contains('running') || !document.querySelector('#verdict .verdict-running')
         || document.getElementById('bench')._cyreg.cy.edges().length) throw Error('pending L1 frame');
       document.body.dataset.testResult='ok';

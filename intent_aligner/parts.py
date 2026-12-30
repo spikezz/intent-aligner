@@ -71,7 +71,7 @@ def unit_start(merged: Path, items: Sequence[Item]) -> int:
 
 def record_line(merged: Path, uuid: str) -> int:
     """The 0-based line of the Claude record `uuid` in `merged`."""
-    record = re.sub(r"#(?:rule|push|speech)-\d+$", "", uuid)
+    record = re.sub(r"#(?:rule|push|speech|thinking)-\d+$", "", uuid)
     part = part_of(merged)
     offset = part.first_line - 1 if part else 0
     for entry in read_jsonl(merged):

@@ -1,6 +1,6 @@
 """The conversation window an LLM call sees around the unit it judges.
 
-Tool calls, results and pushed observations enter the window as their level-1 digests (intent_aligner.compress),
+AI thinking, tool calls, results and pushes enter as their level-1 digests (intent_aligner.compress),
 each in its place on the timeline. When a prompt would not fit, the main loop replaces
 the oldest tool records by a passage (ToolCompression). Pushes keep their own digests.
 Only user and AI speech open rounds. Standing rules stay out of both windows.
@@ -21,6 +21,8 @@ from intent_aligner.intent import Intent
 from intent_aligner.jsonl import checkpoint_lines
 from intent_aligner.llm import HIVE_THINKING_BUDGET
 from intent_aligner.units import (
+    THINKING_SEPARATOR,
+    AIThinking,
     Item,
     Observation,
     Segmentable,
@@ -29,6 +31,7 @@ from intent_aligner.units import (
     ToolCall,
     UserSignal,
     speaker_label,
+    thinking_before,
 )
 
 # The smaller slot of qwen38-27b-pool-medium: pc-qwen38-np5 gives each slot 36,864 tokens,
@@ -55,8 +58,8 @@ class CallDigest(BaseModel):
     """A tool call compressed to what it is for and the concrete things it acts on.
 
     `intents` are the call's intents for the main loop as well, so each carries its
-    evidence in the rendered call text. A valid capped answer carries a
-    `review_reason` into the main loop.
+    evidence in the thinking or rendered call. `thinking_start` preserves the cut
+    across session slices whose timeline indices differ from the original's.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -65,6 +68,7 @@ class CallDigest(BaseModel):
     tool_use_id: str
     intents: list[Intent] = Field(min_length=1)
     targets: str
+    thinking_start: int = Field(default=0, ge=0)
     review_reason: str | None = None
 
     @property
@@ -98,17 +102,31 @@ class PushedDigest(BaseModel):
     review_reason: str | None = None
 
 
-Digest = Annotated[CallDigest | ResultDigest | PushedDigest, Field(discriminator="kind")]
+class ThinkingDigest(BaseModel):
+    """AI thinking kept separate from pushes even when both share one record UUID."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["thinking"] = "thinking"
+    uuid: str
+    summaries: list[str]
+    review_reason: str | None = None
+
+
+Digest = Annotated[
+    CallDigest | ResultDigest | PushedDigest | ThinkingDigest, Field(discriminator="kind")
+]
 DIGEST_ADAPTER: TypeAdapter[Digest] = TypeAdapter(Digest)
 
 
 @attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
 class Digests:
-    """Level-1 digests keyed by tool id for tool work and by UUID for pushes."""
+    """Level-1 digests keyed by tool id for tool work and by UUID for pushes and thinking."""
 
     calls: dict[str, CallDigest] = attrs.field(factory=dict)
     results: dict[str, ResultDigest] = attrs.field(factory=dict)
     pushed: dict[str, PushedDigest] = attrs.field(factory=dict)
+    thinking: dict[str, ThinkingDigest] = attrs.field(factory=dict)
 
     def result(self, item: Observation) -> ResultDigest | PushedDigest:
         """Look up the representation used by the window, evidence and call D."""
@@ -122,6 +140,8 @@ class Digests:
             self.calls[digest.tool_use_id] = digest
         elif isinstance(digest, ResultDigest):
             self.results[digest.tool_use_id] = digest
+        elif isinstance(digest, ThinkingDigest):
+            self.thinking[digest.uuid] = digest
         else:
             self.pushed[digest.uuid] = digest
 
@@ -151,7 +171,7 @@ class FixedWindowError(WindowError):
 
 
 class ToolCompression(BaseModel):
-    """The tool calls and results among items[begin:through], as one passage.
+    """The thinking, tool calls and results among items[begin:through], as one passage.
 
     Each passage covers records no earlier passage covers, and stays in the window.
     """
@@ -177,7 +197,7 @@ def render_items(
     *,
     omit_compressible: bool = False,
 ) -> str:
-    """Render the window without rules, with calls and observations as level-1 digests.
+    """Render the window without rules, with thinking, calls and observations as level-1 digests.
 
     The tool records a compression covers are replaced by its passage, put where the
     first of them shows; everything else keeps its place.
@@ -228,28 +248,51 @@ def raw_text(item: Item) -> str:
     return item.text
 
 
-def displayed_source(index: int, item: Item, digests: Digests) -> tuple[str, SourceText]:
-    """The window label and text of items[index]: calls and observations as `d` digests, the rest `r`."""
+def call_sources(items: Sequence[Item], index: int, thinking_start: int = 0) -> list[SourceText]:
+    """Keep offsets local to each block even when the prompt starts partway through one."""
+    sources = []
+    for pos in thinking_before(items, index):
+        text = raw_text(items[pos])
+        if thinking_start < len(text):
+            sources.append(SourceText(pos, "r", text[thinking_start:], thinking_start))
+        thinking_start = max(0, thinking_start - len(text) - len(THINKING_SEPARATOR))
+    sources.append(SourceText(index, "r", raw_text(items[index])))
+    return sources
+
+
+def item_label(item: Item) -> str:
+    """Replay needs labels even while level-1 jobs are still running."""
+    if isinstance(item, AIThinking):
+        return "AI 的思考"
     if isinstance(item, ToolCall):
-        call = digests.calls[item.tool_use_id]
-        return "AI 的工具调用", SourceText(
-            index, "d", f"{item.name} 意图：{call.purpose} 对象：{call.targets}"
-        )
+        return "AI 的工具调用"
     if isinstance(item, Observation):
-        label = {"tool_result": "工具结果", "task_notification": "任务通知", "system": "系统"}[
+        return {"tool_result": "工具结果", "task_notification": "任务通知", "system": "系统"}[
             item.origin
         ]
-        return label, SourceText(index, "d", " ".join(digests.result(item).summaries))
     if isinstance(item, UserSignal):
-        label = {
+        return {
             "approval": "用户批准",
             "correction": "用户修改",
             "rejection": "用户拒绝",
             "interrupt": "用户中断",
         }[item.signal]
+    return speaker_label(item)
+
+
+def displayed_source(index: int, item: Item, digests: Digests) -> tuple[str, SourceText]:
+    """Use the exact text shown in the window so digest evidence can be resolved later."""
+    label = item_label(item)
+    if isinstance(item, AIThinking):
+        text = " ".join(digests.thinking[item.source.uuid].summaries)
+    elif isinstance(item, ToolCall):
+        call = digests.calls[item.tool_use_id]
+        text = f"{item.name} 意图：{call.purpose} 对象：{call.targets}"
+    elif isinstance(item, Observation):
+        text = " ".join(digests.result(item).summaries)
     else:
-        label = speaker_label(item)
-    return label, SourceText(index, "r", raw_text(item))
+        return label, SourceText(index, "r", raw_text(item))
+    return label, SourceText(index, "d", text)
 
 
 def resolve_address(
@@ -265,7 +308,7 @@ def resolve_address(
     if basis == "r":
         text = raw_text(items[index])
     elif basis == "d":
-        if not isinstance(items[index], ToolCall | Observation):
+        if not isinstance(items[index], ToolCall | Observation | AIThinking):
             raise ValueError(f"item {index} has no level-1 digest")
         text = displayed_source(index, items[index], digests)[1].text
     else:
@@ -285,12 +328,13 @@ def round_entry(item: Item, digests: Digests) -> str:
 
 
 def render_following(items: Sequence[Item], index: int, digests: Digests, count: Count) -> str:
-    """What comes after items[index], at most FOLLOWING_ITEMS entries in FOLLOWING_BUDGET tokens.
+    """Thinking uses the following window's token budget without taking an item slot.
 
     Entries are whole and in order, so the first one over the budget ends the text.
     """
     entries: list[str] = []
     used = 0
+    remaining = FOLLOWING_ITEMS
     for n in range(index + 1, len(items)):
         item = items[n]
         if isinstance(item, SystemRules):
@@ -300,14 +344,16 @@ def render_following(items: Sequence[Item], index: int, digests: Digests, count:
         if used > FOLLOWING_BUDGET:
             break
         entries.append(entry)
-        if len(entries) == FOLLOWING_ITEMS:
-            break
+        if not isinstance(item, AIThinking):
+            remaining -= 1
+            if not remaining:
+                break
     return "\n\n".join(entries)
 
 
 def is_tool_record(item: Item) -> bool:
-    """Return whether an item is tool work. User signals stay verbatim in the window."""
-    return isinstance(item, ToolCall) or _is_tool_result(item)
+    """Thinking must fit in the same compression passage as the surrounding tool work."""
+    return isinstance(item, ToolCall | AIThinking) or _is_tool_result(item)
 
 
 def _is_tool_result(item: Item) -> bool:

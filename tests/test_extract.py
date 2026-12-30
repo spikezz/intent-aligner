@@ -27,6 +27,7 @@ from intent_aligner.extract import (
     load_segments,
     log_lines,
     topics_from,
+    walk_so_far,
     write_topic_files,
 )
 from intent_aligner.intent import Intent, StatedIntent
@@ -52,17 +53,18 @@ from intent_aligner.store import (
     load_store,
     write_evidence,
 )
-from intent_aligner.units import AIText, Item, Observation, SystemRules, UserSignal
+from intent_aligner.units import AIText, AIThinking, Item, Observation, SystemRules, UserSignal
 from intent_aligner.window import (
     PROMPT_BUDGET,
     Count,
     Digests,
     PushedDigest,
     ResultDigest,
+    ThinkingDigest,
     ToolCompression,
     render_items,
 )
-from tests.test_segment import _Script, _whole_rest
+from tests.test_segment import _answer, _Script, _whole_rest
 from tests.test_window import TIMELINE, _call, _call_digest, _result, _source, _user
 
 FULL = Digests(
@@ -2171,3 +2173,85 @@ def test_correction_gets_intents_and_approves_the_original_call(separate_topic: 
     replayed = Stores(merged_file="demo", items=items)
     _assignments(items, {}, FULL, _not_asked, done=done, stores=replayed, signal=_not_asked)
     assert replayed.stores == stores.stores
+
+
+def test_thinking_in_speech_windows_never_becomes_a_unit() -> None:
+    items: list[Item] = [
+        AIText(source=_source("first"), text="开始"),
+        AIThinking(source=_source("plan"), text="先找依据"),
+        AIText(source=_source("second"), text="结束"),
+        AIThinking(source=_source("last"), text="还要核对"),
+    ]
+    digests = Digests(
+        thinking={
+            i.source.uuid: ThinkingDigest(uuid=i.source.uuid, summaries=[i.text])
+            for i in items
+            if isinstance(i, AIThinking)
+        }
+    )
+    segments: dict[str, list[Segment]] = {}
+    seg = _Script(_answer("开始"), _answer("结束"))
+    topics: list[str] = []
+    registry = _Script('{"answers":[{"match":"NEW","complete":true}]}')
+    edge = {"from": "I002", "to": "I001", "relation": "serves", "evidence": "先找依据"}
+    relation = _Script('{"edges":[]}', json.dumps({"edges": [edge]}))
+    stores = Stores(merged_file="demo", items=items)
+    records = _assignments(
+        items,
+        segments,
+        digests,
+        _new_then_first(topics),
+        segment=seg,
+        registry=registry,
+        relation=relation,
+        stores=stores,
+    )
+    assert [a.unit.uuid for a in records] == ["first", "second"]
+    assert [(s.index, s.round_start) for s in walk_so_far(items, segments, digests)] == [
+        (0, 0),
+        (2, 2),
+    ]
+    assert len(stores.stores["T001"].meta.graph.nodes) == 2
+    assert len(stores.stores["T001"].spans) == 2
+    assert records[1].edges[0].evidence == (Address(1, "d", 0, 4),)
+    assert stores.resolve(records[1].edges[0].evidence) == "先找依据"
+    for prompt in [seg.prompts[1], topics[1], registry.prompts[0], relation.prompts[1]]:
+        assert prompt.count("【AI 的思考】\n先找依据") == 1
+        assert "<思考>" not in prompt and "还要核对" not in prompt
+        assert "I001" in str(_header(prompt))
+    assert not _assignments(items, segments, digests, _not_asked, done=records)
+
+
+def test_compression_passage_includes_thinking_and_surrounding_tools(no_following: None) -> None:
+    items: list[Item] = [
+        _call("c1"),
+        AIThinking(source=_source("why"), text="接着查"),
+        _result("c1"),
+        _user("last", "汇报"),
+    ]
+    digests = attrs.evolve(FULL, thinking={"why": ThinkingDigest(uuid="why", summaries=["接着查"])})
+    stores = Stores(merged_file="demo", items=items)
+    rounds = _Script('{"summary":"查完"}')
+    prompts: list[str] = []
+
+    def count(text: str) -> int:
+        return len(text) + (
+            PROMPT_BUDGET
+            if "【工具结果】\n结果c1" in text and "【AI 的思考】\n接着查" in text
+            else 0
+        )
+
+    records = _assignments(
+        items,
+        {"last": [_segment(0, 2)]},
+        digests,
+        _new_then_first(prompts),
+        count=count,
+        round_ask=rounds,
+        stores=stores,
+    )
+    assert not any(a.needs_review for a in records), [r.review_reason for r in records]
+    assert stores.compressions == [ToolCompression(begin=0, through=3, summary="查完")]
+    assert "【AI 的思考】 接着查" in rounds.prompts[0]
+    assert "【AI 的工具调用】" in rounds.prompts[0] and "【工具结果】" in rounds.prompts[0]
+    assert "查完" in prompts[-1] and "接着查" not in prompts[-1]

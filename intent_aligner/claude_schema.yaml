@@ -561,13 +561,22 @@ block:assistant:text:
     type: &type_2_0_74 {since: 2.0.74, owner: none, handling: bookkeeping, note: "A routing label without message text."}
 
 block:assistant:thinking:
-  what: Reasoning is outside the speech pass. Synthetic partial reasoning is a repeat.
+  what: Readable AI thinking that provides context for the following action.
   since: 2.1.29
   owner: ai
   fields:
     signature: {since: 2.1.29, owner: none, handling: bookkeeping, note: "A verification value for a reasoning block."}
-    thinking: {since: 2.1.29, owner: ai, handling: repeats, note: "Synthetic fragments repeat interrupted reasoning. Other reasoning stays outside the speech cutter and is left in the transcript."}
+    thinking: {since: 2.1.29, owner: ai, handling: captured, note: "Keep nonblank blocks as AI thinking. Skip synthetic text found anywhere in the session’s earlier thinking, including across blocks."}
     type: &type_2_1_29 {since: 2.1.29, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+# Use the thinking family's baseline because the redacted example lacks a CLI version.
+block:assistant:redacted_thinking:
+  what: Opaque AI thinking with no readable text.
+  since: 2.1.29
+  owner: ai
+  fields:
+    data: {since: 2.1.29, owner: none, handling: bookkeeping, note: "The opaque payload contains no readable text."}
+    type: *type_2_1_29
 
 block:assistant:tool_use:
   what: An assistant tool invocation.
@@ -620,10 +629,10 @@ message:assistant:
   owner: ai
   fields:
     container: {since: 2.1.32, owner: none, handling: bookkeeping, note: "API response identity, termination, accounting or context processing metadata. Refusal wording lives in stop_details."}
-    content: {since: 2.0.74, owner: ai, handling: captured, note: "Emit response text as AI speech and route API errors and CLI filler to the system."}
+    content: {since: 2.0.74, owner: ai, handling: captured, note: "Keep thinking, speech and calls in order. Route API errors and CLI filler to the system."}
     context_management: {since: 2.1.29, owner: none, handling: bookkeeping, note: "API response identity, termination, accounting or context processing metadata. Refusal wording lives in stop_details."}
     diagnostics: {since: 2.1.147, owner: none, handling: bookkeeping, note: "API response identity, termination, accounting or context processing metadata. Refusal wording lives in stop_details."}
-    id: {since: 2.0.74, owner: none, handling: bookkeeping, note: "API response identity, termination, accounting or context processing metadata. Refusal wording lives in stop_details."}
+    id: {since: 2.0.74, owner: none, handling: captured, note: "Identifies thinking and parallel calls in separate fragments of one assistant message."}
     input_transformations: {since: 2.1.280, owner: none, handling: bookkeeping, note: "API response identity, termination, accounting or context processing metadata. Refusal wording lives in stop_details."}
     model: {since: 2.0.74, owner: ai, handling: captured, note: "Selects synthetic filler handling. A partial reply retains AI authorship."}
     role: &role_2_0_74 {since: 2.0.74, owner: none, handling: bookkeeping, note: "A routing label without message text."}
@@ -765,7 +774,7 @@ record:assistant:
     isApiErrorMessage: {since: 2.1.32, owner: system, handling: captured, note: "Selects error observations even for synthetic responses."}
     isSidechain: &isSidechain_2_0_74 {since: 2.0.74, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
     madeBy: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Observed only as model. Any other author raises before attribution."}
-    message: {since: 2.0.74, owner: ai, handling: captured, note: "Emit response text as AI speech and route API errors and CLI filler to the system."}
+    message: {since: 2.0.74, owner: ai, handling: captured, note: "Keep thinking, speech and calls in order. Route API errors and CLI filler to the system."}
     nestedSession: &nestedSession_2_1_353 {since: 2.1.353, owner: none, handling: bookkeeping, note: "Session nesting metadata. The associated message is classified in its own record."}
     parentUuid: &parentUuid_2_0_74 {since: 2.0.74, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
     perTurnEffort: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Turn settings, positions and provenance. Turn origin cannot establish authorship of individual messages."}

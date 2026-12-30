@@ -45,7 +45,16 @@ class SourceText(NamedTuple):
 
 def locate_quote(quote: str, sources: Sequence[SourceText], *, unique: bool = True) -> Pointers:
     """Find the ordered excerpts. The earliest and latest valid matches detect ambiguity."""
-    pieces = [s.strip() for s in quote.split("…") if s.strip()]
+    pieces: list[str] = []
+    for excerpt in quote.split("…"):
+        piece = excerpt.strip()
+        if not piece:
+            continue
+        # A blank line can belong to one source or separate two blocks in the prompt.
+        if "\n\n" in piece and not any(piece in source.text for source in sources):
+            pieces.extend(part.strip() for part in piece.split("\n\n") if part.strip())
+        else:
+            pieces.append(piece)
     if not pieces:
         raise ValueError("evidence 必须包含可定位的文字。")
 
@@ -70,10 +79,10 @@ def locate_quote(quote: str, sources: Sequence[SourceText], *, unique: bool = Tr
                 pos += 1
                 limit = None
             else:
-                raise ValueError(f"evidence {quote!r} 不是所示记录中按顺序出现的原文摘录。")
+                raise ValueError(f"evidence {quote[:200]!r} 不是所示记录中按顺序出现的原文摘录。")
         return tuple(reversed(found)) if backwards else tuple(found)
 
     result = scan(False)
     if unique and result != scan(True):
-        raise ValueError(f"evidence {quote!r} 有多个可能的出处。请加上能区分出处的上下文。")
+        raise ValueError(f"evidence {quote[:200]!r} 有多个可能的出处。请加上能区分出处的上下文。")
     return result
