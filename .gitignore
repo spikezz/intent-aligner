@@ -10,6 +10,7 @@
 !/.github/
 !/.githooks/
 !/intent_aligner/
+!/cli_tracking/
 !/tests/
 !/scripts/
 !/examples/

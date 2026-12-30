@@ -1,0 +1,14 @@
+[Unit]
+Description=Check Claude Code session formats and prepare a review
+After=network-online.target
+Wants=network-online.target
+OnFailure=cli-tracking-failure.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=8h
+SuccessExitStatus=3
+UMask=0077
+Environment={path}
+Environment={module}
+{update}ExecStart={command}

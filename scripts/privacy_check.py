@@ -37,6 +37,8 @@ EXACT_FILES = {
     "examples/topic.yaml",
     "intent_aligner/claude_schema.yaml",
     "intent_aligner/py.typed",
+    "cli_tracking/systemd/cli-tracking.service",
+    "cli_tracking/systemd/cli-tracking.timer",
     "intent_aligner/graph_layout.js",
     "intent_aligner/join.html",
     "intent_aligner/replay.html",
@@ -72,7 +74,7 @@ def allowed_path(path: str) -> bool:
     p = PurePosixPath(path)
     if path in ROOT_FILES | EXACT_FILES:
         return True
-    if p.suffix == ".py" and p.parts[0] in {"intent_aligner", "tests"}:
+    if p.suffix == ".py" and p.parts[0] in {"intent_aligner", "tests", "cli_tracking"}:
         return not any(part.startswith(".") for part in p.parts)
     return path.startswith("docs/public/") and p.suffix == ".md"
 

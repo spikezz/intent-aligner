@@ -403,11 +403,26 @@ attachment:queued_command:
     delivery_id: {since: 2.1.299, owner: none, handling: captured, note: "Matches the delivery identifier on the queue exit."}
     forwardedIntent: {since: 2.1.358, owner: system, handling: captured, note: "The coordinator supplies lineage and authorship. Compare both lineage and prompt across compaction."}
     forwardedIntent.source: {since: 2.1.358, owner: system, handling: captured, values: ["typed", "unattributed"], note: "Typed prompts are user speech. Unattributed context retains the rendered warning."}
+    forwardedIntent.lineage: {since: 2.1.358, owner: none, handling: captured, note: "Groups deliveries of the same forwarded prompt."}
     humanTurn: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Delivery identifiers, routing flags or timestamps. Original text is read from prompt."}
     imagePasteIds: {since: 2.1.158, owner: none, handling: bookkeeping, note: "Image identifiers. The source paths arrive in separate meta records."}
     isMeta: &isMeta_2_1_147 {since: 2.1.147, owner: none, handling: captured, values: boolean, note: "Selects harness content after checking explicit authorship."}
     origin: {since: 2.1.147, owner: user, handling: captured, note: "Route by origin or task notification marker. Keep each channel sender, envelope and image path separate from their text."}
     origin.kind: {since: 2.1.147, owner: none, handling: captured, values: ["human", "channel", "peer", "task-notification", "auto-continuation", "unclassified", "coordinator"], note: "Checked within the enclosing field."}
+    origin.producer: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Fork copies can omit the producer code. The kind and sender carry authorship."}
+    origin.hopChain: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Route of a forwarded message."}
+    origin.server: {since: 2.1.147, owner: none, handling: repeats, note: "The delivered channel markup names the same source."}
+    origin.body: {since: 2.1.299, owner: ai, handling: repeats, note: "The delivered message content contains the peer's text."}
+    origin.handbackReportText: {since: 2.1.322, owner: ai, handling: repeats, note: "The delivered message content contains the report."}
+    origin.from: {since: 2.1.299, owner: none, handling: repeats, note: "The delivered message names the same sender."}
+    origin.name: {since: 2.1.299, owner: none, handling: captured, note: "Identifies the sending agent."}
+    origin.fromMode: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Permission mode of the sending process."}
+    origin.msg_id: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Transport identifiers of the sending process."}
+    origin.senderTaskId: {since: 2.1.322, owner: none, handling: bookkeeping, note: "Transport identifiers of the sending process."}
+    origin.handbackToolUseId: {since: 2.1.358, owner: none, handling: bookkeeping, note: "Transport identifiers of the sending process."}
+    origin.verifiedPeerPid: {since: 2.1.299, owner: none, handling: bookkeeping, values: integer, note: "Transport identifiers of the sending process."}
+    origin.verifiedPeerProcStart: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Transport identifiers of the sending process."}
+    origin.handback: {since: 2.1.322, owner: none, handling: bookkeeping, values: boolean, note: "Marks the final report of a subagent. The delivered text says so."}
     prompt: {since: 2.1.112, owner: user, handling: captured, note: "Route by origin or task notification marker. Keep each channel sender, envelope and image path separate from their text."}
     reminderId: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Delivery identifiers, routing flags or timestamps. Original text is read from prompt."}
     reportPointer: {since: 2.1.358, owner: system, handling: repeats, note: "Check the report note against the prompt and retain it separately when absent."}
@@ -736,6 +751,11 @@ record:artifact-autoreact-ledger:
     accountUuid: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Account, artifact and thread tracking keys. No comment text was observed."}
     artifacts: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Account, artifact and thread tracking keys. No comment text was observed."}
     artifacts.*.threads: {since: 2.1.252, owner: none, handling: bookkeeping, values: empty, note: "Checked within the enclosing field."}
+    artifacts.*.stampHighWater: {since: 2.1.252, owner: none, handling: bookkeeping, note: "State of artifact comment reactions."}
+    artifacts.*.everBaselined: {since: 2.1.252, owner: none, handling: bookkeeping, note: "State of artifact comment reactions."}
+    artifacts.*.turnTimestamps: {since: 2.1.252, owner: none, handling: bookkeeping, note: "State of artifact comment reactions."}
+    artifacts.*.savedAt: {since: 2.1.252, owner: none, handling: bookkeeping, note: "State of artifact comment reactions."}
+    artifacts.*.everHadThreads: {since: 2.1.252, owner: none, handling: bookkeeping, note: "State of artifact comment reactions."}
     sessionId: &sessionId_2_1_252 {since: 2.1.252, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
     type: *type_2_1_252
     v: &v_2_1_252 {since: 2.1.252, owner: none, handling: bookkeeping, note: "A format or software version number."}
@@ -1204,10 +1224,29 @@ record:user:
     origin: {since: 2.1.92, owner: user, handling: captured, note: "Selects the author and peer name. Channel messages are user speech. The channel source and user, user_id or sender_id go into relay metadata."}
     origin.producer: {since: 2.1.92, owner: none, handling: bookkeeping, note: "Fork copies can omit the producer code. The kind and sender carry authorship."}
     origin.kind: {since: 2.1.92, owner: none, handling: captured, values: ["human", "channel", "peer", "task-notification", "auto-continuation"], note: "Checked within the enclosing field."}
+    origin.server: {since: 2.1.114, owner: none, handling: repeats, note: "The delivered channel markup names the same source."}
+    origin.runId: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Groups notifications of one background run."}
+    origin.body: {since: 2.1.299, owner: ai, handling: repeats, note: "The delivered message content contains the peer's text."}
+    origin.handbackReportText: {since: 2.1.358, owner: ai, handling: repeats, note: "The delivered message content contains the report."}
+    origin.from: {since: 2.1.299, owner: none, handling: repeats, note: "The delivered message names the same sender."}
+    origin.name: {since: 2.1.299, owner: none, handling: captured, note: "Identifies the sending agent."}
+    origin.fromMode: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Permission mode of the sending process."}
+    origin.msg_id: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Transport identifiers of the sending process."}
+    origin.senderTaskId: {since: 2.1.358, owner: none, handling: bookkeeping, note: "Transport identifiers of the sending process."}
+    origin.handbackToolUseId: {since: 2.1.358, owner: none, handling: bookkeeping, note: "Transport identifiers of the sending process."}
+    origin.verifiedPeerPid: {since: 2.1.299, owner: none, handling: bookkeeping, values: integer, note: "Transport identifiers of the sending process."}
+    origin.verifiedPeerProcStart: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Transport identifiers of the sending process."}
+    origin.handback: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Marks the final report of a subagent. The delivered text says so."}
     parentUuid: *parentUuid_2_0_74
     permissionDecision: {since: 2.1.299, owner: user, handling: captured, note: "Explicit acceptance gives one approval unless the user answered a question or changed the proposal. A correction already includes approval."}
     permissionDecision.source: {since: 2.1.299, owner: none, handling: captured, values: ["user_temporary", "user_abort", "user_reject", "config"], note: "Checked within the enclosing field."}
     permissionDecision.decision: {since: 2.1.299, owner: none, handling: captured, values: ["accept", "reject", "cancelled"], note: "Checked within the enclosing field."}
+    permissionDecision.reasonType: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Explains an automatic or remembered permission. decision and source carry the act."}
+    permissionDecision.ruleSource: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Explains an automatic or remembered permission. decision and source carry the act."}
+    permissionDecision.reasonCode: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Explains an automatic or remembered permission. decision and source carry the act."}
+    permissionDecision.grantScope: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Explains an automatic or remembered permission. decision and source carry the act."}
+    permissionDecision.circuitBreaker: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Explains an automatic or remembered permission. decision and source carry the act."}
+    permissionDecision.classifierCategory: {since: 2.1.358, owner: none, handling: bookkeeping, note: "Explains an automatic or remembered permission. decision and source carry the act."}
     permissionMode: {since: 2.1.32, owner: none, handling: bookkeeping, values: ["default", "auto", "plan", "bypassPermissions", "acceptEdits", "dontAsk"], note: "A mode value on a message. Mode changes have separate state records."}
     promptId: {since: 2.1.91, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
     promptSource: {since: 2.1.162, owner: user, handling: captured, values: ["typed", "queued", "sdk", "suggestion_accepted", "system"], note: "A queued source marks the delivery as queued. The source alone does not determine the author."}

@@ -38,7 +38,7 @@ jobs:
           ruff format --check .
           shellcheck scripts/*.sh
       - name: Type check
-        run: mypy intent_aligner tests
+        run: mypy intent_aligner tests cli_tracking
       - name: Test
         # The corpus tests skip without a built corpus and the live LLM tests skip
         # without INTENT_ALIGNER_LIVE=1, so CI runs the offline suite only.
