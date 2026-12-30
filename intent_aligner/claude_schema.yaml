@@ -1226,7 +1226,7 @@ record:queue-operation:
     content: {since: 2.1.91, owner: user, handling: captured, note: "Pair exits with one entry and deliveries by ID or sender and normalized utterance. Retain drafts in typing order."}
     deliveryId: {since: 2.1.299, owner: none, handling: captured, note: "Identifies the delivering attachment for this exit."}
     operation: {since: 2.1.91, owner: user, handling: captured, values: ["enqueue", "remove", "dequeue", "popAll"], note: "Pair exits with one entry and deliveries by ID or sender and normalized utterance. Retain drafts in typing order."}
-    reason: {since: 2.1.252, owner: none, handling: bookkeeping, values: ["absorbed_mid_turn"], note: "Queue routing information outside the submitted text."}
+    reason: {since: 2.1.252, owner: none, handling: bookkeeping, values: ["absorbed_mid_turn", "delivered_to_agent"], note: "Records why the entry left the queue. The reason is a routing code without speech. The submitted words are in content or the matching delivery."}
     sessionId: *sessionId_2_1_91
     timestamp: *timestamp_2_1_91
     type: *type_2_1_91
@@ -1368,6 +1368,9 @@ record:user:
     isSidechain: *isSidechain_2_0_74
     isVirtual: {since: 2.1.322, owner: none, handling: captured, values: boolean, note: "A display flag. A virtual notice is marked outside the model context."}
     isVisibleInTranscriptOnly: {since: 2.1.91, owner: none, handling: bookkeeping, values: boolean, note: "A visibility flag on compaction recaps."}
+    joinedNoticeLengths: {since: 2.1.358, owner: none, handling: captured, note: "Keep notice lengths in source order. The counting unit is unknown, so retain the message intact."}
+    joinedNoticeOwn: {since: 2.1.358, owner: none, handling: captured, note: "Keep the ownership flags on the source in notice order. They do not establish who wrote the message."}
+    joinedNoticeRunIds: {since: 2.1.358, owner: none, handling: captured, note: "Keep the run identifiers in order so each notice can be associated with its run without changing the message."}
     mcpCallNotReadOnly: {since: 2.1.358, owner: none, handling: captured, note: "Retain the MCP call’s read-only classification with the tool details. It does not establish a user decision."}
     mayBeFromLink: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "The user sent the message even if a link prefilled it."}
     mayNotBeTyped: {since: 2.1.352, owner: none, handling: captured, values: boolean, note: "Remote Control may mark typed messages this way. Suppress the textNotTyped inference when true."}

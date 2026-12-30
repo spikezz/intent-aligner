@@ -225,6 +225,23 @@ def test_note_flag_preserves_relay_authorship(tmp_path: Path, own_note: bool) ->
     assert item.source.own_note is own_note
 
 
+def test_joined_notice_metadata_stays_with_the_notification(tmp_path: Path) -> None:
+    row = _claude_user(
+        "n",
+        "Done",
+        origin={"kind": "task-notification"},
+        joinedNoticeLengths=[4],
+        joinedNoticeOwn=[False],
+        joinedNoticeRunIds=["run-1"],
+    )
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "observation" and item.origin == "task_notification"
+    assert item.text == "Done"
+    assert item.source.joined_notice_lengths == (4,)
+    assert item.source.joined_notice_own == (False,)
+    assert item.source.joined_notice_run_ids == ("run-1",)
+
+
 @pytest.mark.parametrize("field", ["interruptedByCancel", "ownNote"])
 def test_user_flags_require_booleans(tmp_path: Path, field: str) -> None:
     row = _claude_user("u", "text", **{field: 1})
@@ -486,6 +503,39 @@ def test_coordinator_keeps_user_relays(tmp_path: Path) -> None:
     assert queued.kind == "user_message" and queued.queued and queued.body == "One more step"
     assert queued.relay == Relay(via="coordinator", sender=None, envelope="")
     assert typed.kind == "user_message" and typed.body == "<example>quoted" and not typed.queued
+
+
+def test_queue_delivery_to_agent_keeps_the_user_message(tmp_path: Path) -> None:
+    exit_row = _queue("remove", "Check the draft")
+    row = exit_row | {"reason": "delivered_to_agent"}
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "user_message" and item.queued and item.delivered
+    assert item.body == "Check the draft"
+    assert conversation_payload(row) == conversation_payload(exit_row)
+    with pytest.raises(ValueError, match=r"record:queue-operation\.reason: outside enumeration"):
+        list(claude_units(_write(tmp_path, exit_row | {"reason": "unexpected"})))
+
+
+def test_agent_delivery_matches_the_queue_copy_of_a_relay(tmp_path: Path) -> None:
+    envelope = '<channel source="telegram" user="Sam">'
+    text = envelope + "Done\nReady</channel>"
+    delivery = _claude_user(
+        "u",
+        text,
+        origin={"kind": "channel"},
+        promptSource="queued",
+        joinedNoticeLengths=[4, 5],
+        joinedNoticeOwn=[True, False],
+        joinedNoticeRunIds=[None, "run-2"],
+    )
+    rows = [_queue("enqueue", text), _queue("remove") | {"reason": "delivered_to_agent"}, delivery]
+    (item,) = claude_units(_write(tmp_path, *rows))
+    assert item.kind == "user_message" and item.queued and item.delivered
+    assert item.body == "Done\nReady" and item.source.uuid == "u"
+    assert item.relay == Relay(via="telegram", sender="Sam", envelope=envelope)
+    assert item.source.joined_notice_lengths == (4, 5)
+    assert item.source.joined_notice_own == (True, False)
+    assert item.source.joined_notice_run_ids == (None, "run-2")
 
 
 @pytest.mark.parametrize("op", ["remove", "dequeue", "popAll"])

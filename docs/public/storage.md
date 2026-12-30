@@ -71,6 +71,8 @@ Claude 同一条记录里第一块思考沿用记录 UUID，后续各块追加 `
 
 Claude Code 的 `interruptedByCancel` 为真时，中断信号带有 `interrupted_by_cancel: true`。工具结果和中断标记记录同一次取消时，只保留带调用编号的信号。用户记录中的 `ownNote` 和 `acceptedSuggestion` 布尔值分别保存在切分条目的 `source.own_note` 和 `source.accepted_suggestion` 中。这两个标记不改变正文、发言者或送达状态。
 
+Claude Code 用户记录中的 `joinedNoticeLengths`、`joinedNoticeOwn` 和 `joinedNoticeRunIds` 分别保存在 `source.joined_notice_lengths`、`source.joined_notice_own` 和 `source.joined_notice_run_ids` 中。每个列表保留原顺序。切分器不根据这些列表拆分正文或判断发言者。
+
 转发的 `user_message` 仍属于用户。`relay.via` 保留渠道的原始 `source`、`bridge` 或 `coordinator`，`relay.sender` 依次取 `user`、`user_id`、`sender_id`，缺失时为空。`relay.envelope` 原样保存 `channel` 起始标签或整个 `bridge_context` 块，协调器直接转发时为空字符串。普通消息的 `relay` 为空。`image_path` 加入 `images`。分段字符位置以去掉封装后的正文为准，封装不参与证据定位。
 
 来源包含合并文件、会话编号、时间戳，以及消息编号或工具调用编号。

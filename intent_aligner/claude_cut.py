@@ -274,6 +274,9 @@ def _source(record: dict[str, Any]) -> Source:
         timestamp=stamp,
         own_note=record.get("ownNote"),
         accepted_suggestion=record.get("acceptedSuggestion"),
+        joined_notice_lengths=record.get("joinedNoticeLengths"),
+        joined_notice_own=record.get("joinedNoticeOwn"),
+        joined_notice_run_ids=record.get("joinedNoticeRunIds"),
     )
 
 
