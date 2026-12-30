@@ -367,13 +367,15 @@ def _resolve_prompts(
         if _prompt_key(prompt) in words:
             continue
         opening = max(prompt.rfind("<system-reminder"), prompt.rfind("<", -len("<system-reminder")))
-        if opening >= 0 and prompt.endswith("…"):
-            # The preview can end inside a reminder, which then has no closing tag.
-            before = _prompt_key(split_reminders(prompt[:opening])[1])
-            if (not before or before in words) and any(
-                note.startswith(_prompt_key(prompt[opening:-1])) for note in reminders
-            ):
-                continue
+        # The CLI cuts after 200 characters and trims. The preview can end inside a known
+        # reminder, which then has no closing tag.
+        if (
+            opening >= 0
+            and prompt.endswith("…")
+            and len(prompt.encode("utf-16-le")) > 2 * 190
+            and any(note.startswith(_prompt_key(prompt[opening:-1])) for note in reminders)
+        ):
+            prompt = prompt[:opening]
         leading, middle, trailing = split_reminders(prompt)
         occurrences: Counter[str] = Counter()
         for span in leading + trailing:

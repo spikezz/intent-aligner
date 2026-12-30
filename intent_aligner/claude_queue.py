@@ -87,7 +87,9 @@ def _reserve(entries: list[_Entry], deliveries: list[_Delivery]) -> dict[Positio
     for i in sorted(range(len(deliveries)), key=lambda i: bool(deliveries[i].wholes)):
         delivery = deliveries[i]
         source, target = delivery.ids
-        for ids in {delivery.ids, (source, None), (None, target)}:
+        # The empty string marks an identifier that the delivery lacks.
+        exact = source or "", target or ""
+        for ids in {delivery.ids, (source, None), (None, target), exact}:
             if any(ids):
                 index[ids, None].append(i)
                 for key in delivery.wholes or (delivery.key,):
@@ -97,15 +99,17 @@ def _reserve(entries: list[_Entry], deliveries: list[_Delivery]) -> dict[Positio
     reserved: dict[Position, list[int]] = {}
 
     def claim(entry: _Entry, key: Key | str | None) -> None:
-        candidates = index.get((entry.ids, key))
-        while candidates:
-            i = candidates.popleft()
-            if deliveries[i].key[0] == "reminder" and deliveries[i].line <= entry.line:
-                continue
-            if i not in used:
-                reserved.setdefault(entry.line, []).append(i)
-                used.add(i)
-                break
+        source, target = entry.ids
+        for ids in (entry.ids, (source, ""), ("", target)) if source and target else (entry.ids,):
+            candidates = index.get((ids, key))
+            while candidates:
+                i = candidates.popleft()
+                if deliveries[i].key[0] == "reminder" and deliveries[i].line <= entry.line:
+                    continue
+                if i not in used:
+                    reserved.setdefault(entry.line, []).append(i)
+                    used.add(i)
+                    return
 
     for entry in entries:
         if entry.operation not in ("remove", "dequeue") or not any(entry.ids):
@@ -235,16 +239,23 @@ class Ledger:
             return candidate if candidate < end else None
 
         def system_copy(entry: _Entry, exit_row: _Entry) -> int | None:
-            """Typed words that the system repeats after another user turn are a later prompt."""
+            """An earlier delivery by the user takes the copy.
+
+            Typed words that the system repeats after any other user turn are a later prompt.
+            """
             if not entry.whole:
                 return None
             if matches := reserved.get(exit_row.line):
                 return next((i for i in matches if entry.whole in deliveries[i].wholes), None)
             found = first(entry.whole, exit_row)
-            typed = any(p.kind in UTTERANCES for p in entry.pieces)
-            if found is not None and typed and found > front(unclaimed, exit_row.line):
+            if found is None:
                 return None
-            return found
+            if any(p.kind in UTTERANCES for p in entry.pieces):
+                rival = front(unclaimed, exit_row.line)
+            else:
+                pasted = first(("user", None, entry.whole), exit_row)
+                rival = end if pasted is None else pasted
+            return found if found < rival else None
 
         def finish(entry: _Entry, exit_row: _Entry | None = None, withdrawn: bool = False) -> None:
             removed = exit_row is not None and exit_row.operation == "remove"
@@ -304,9 +315,14 @@ class Ledger:
         named = _named(self._entries)
         leaves_by_name = set(named.values())
         pending: OrderedDict[Position, _Entry] = OrderedDict()
-        unnamed: OrderedDict[Position, None] = OrderedDict()
+        unnamed: list[Position] = []
         texts: dict[str, OrderedDict[Position, None]] = defaultdict(OrderedDict)
         waiting: dict[Key | str, OrderedDict[Position, None]] = defaultdict(OrderedDict)
+
+        def oldest_unnamed() -> Position | None:
+            while unnamed and (unnamed[0] not in pending or unnamed[0] in leaves_by_name):
+                heappop(unnamed)
+            return unnamed[0] if unnamed else None
 
         def next_position(exit_row: _Entry, oldest: Position) -> Position:
             if matches := reserved.get(exit_row.line):
@@ -337,7 +353,6 @@ class Ledger:
 
         def take(position: Position) -> _Entry:
             item = pending.pop(position)
-            unnamed.pop(position, None)
             del texts[item.text][position]
             del waiting[item.whole][position]
             for key in set(item.keys):
@@ -348,7 +363,7 @@ class Ledger:
             if e.operation == "enqueue":
                 pending[e.line] = e
                 if e.line not in leaves_by_name:
-                    unnamed[e.line] = None
+                    heappush(unnamed, e.line)
                 texts[e.text][e.line] = None
                 waiting[e.whole][e.line] = None
                 for key in e.keys:
@@ -363,13 +378,21 @@ class Ledger:
                 continue
             if e.text:
                 same = texts[e.text]
-                position = named.get(e.line, e.line)
-                q = take(position if position in same else next(iter(same))) if same else e
+                position = next(iter(same), e.line)
+                partner = named.get(e.line)
+                if partner and partner in same:
+                    if e.operation == "popAll":
+                        position = partner
+                    elif position not in leaves_by_name:
+                        # The oldest of equal entries leaves first. The other one stays queued.
+                        leaves_by_name.discard(partner)
+                        heappush(unnamed, partner)
+                q = take(position) if same else e
             elif pending:
                 # An entry that a later exit names is still in the queue now.
-                position = next_position(e, next(iter(unnamed or pending)))
+                position = next_position(e, oldest_unnamed() or next(iter(pending)))
                 if e.operation == "dequeue" and e.line not in reserved:
-                    while unnamed and (stale := next(iter(unnamed))) < position:
+                    while (stale := oldest_unnamed()) and stale < position:
                         finish(take(stale), withdrawn=True)
                 q = take(position)
             else:

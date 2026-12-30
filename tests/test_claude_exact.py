@@ -1727,6 +1727,40 @@ _META = {"isMeta": True}
             [("user_message", "run"), ("user_message", "hello"), ("observation", "run")],
             id="typed-words-do-not-match-a-prompt-after-another-turn",
         ),
+        pytest.param(
+            [
+                *(_enqueue(words) for words in "aba"),
+                _queue("remove", "a"),
+                _attachment("queued_command", prompt="a"),
+                _queue("dequeue"),
+                user("b", "b"),
+                _queue("dequeue"),
+                user("a", "a"),
+            ],
+            [("user_message", "a"), ("user_message", "b"), ("user_message", "a")],
+            id="removal-takes-the-oldest-of-equal-entries",
+        ),
+        pytest.param(
+            [
+                _enqueue(_NOTE),
+                _enqueue(_NOTE),
+                _queue("dequeue"),
+                user("u", _NOTE, origin={"kind": "human"}),
+                _queue("dequeue"),
+                user("n", _NOTE, origin={"kind": "task-notification"}),
+            ],
+            [("user_message", _NOTE), ("observation", _NOTE)],
+            id="a-pasted-notification-precedes-the-real-one",
+        ),
+        pytest.param(
+            [
+                _enqueue("a"),
+                _queue("remove", "a") | {"commandUuid": "c", "deliveryId": "d"},
+                _attachment("queued_command", prompt="a", source_uuid="c"),
+            ],
+            [("user_message", "a")],
+            id="a-delivery-can-lack-one-identifier",
+        ),
     ],
 )
 def test_queue_copy_and_delivery_agree_on_the_author(
@@ -1740,3 +1774,20 @@ def test_cached_reminder_is_compared_without_line_breaks(tmp_path: Path) -> None
     cache = {"type": "last-prompt", "sessionId": "s", "lastPrompt": "run " + " ".join(note.split())}
     items = list(claude_units(_write(tmp_path, user("u", f"run\n{note}"), cache)))
     assert sorted(_texts(items)) == [("observation", note), ("user_message", "run")]
+
+
+@pytest.mark.parametrize("cut", ["<", "a <s", "a <system-reminder"])
+def test_short_prompt_with_an_ellipsis_is_not_a_preview(tmp_path: Path, cut: str) -> None:
+    cache = {"type": "last-prompt", "sessionId": "s", "lastPrompt": cut + "…"}
+    items = list(claude_units(_write(tmp_path, user("u", "a\n" + _REM), cache)))
+    assert ("user_message", cut + "…") in _texts(items)
+
+
+def test_clipped_preview_keeps_its_unknown_complete_reminder(tmp_path: Path) -> None:
+    note = "<system-reminder>" + "note " * 80 + "</system-reminder>"
+    preview = (_REM + "run" + note)[:200] + "…"
+    cache = {"type": "last-prompt", "sessionId": "s", "lastPrompt": preview}
+    items = list(claude_units(_write(tmp_path, user("u", "run" + note), cache)))
+    assert sorted(_texts(items)) == sorted(
+        [("observation", note), ("observation", _REM), ("user_message", "run")]
+    )
