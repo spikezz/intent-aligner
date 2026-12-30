@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict
 
 from intent_aligner.claude_relay import bridge, channels
-from intent_aligner.units import _SYSTEM_REMINDER, INTERRUPT_MARKERS, Relay, strip_system_reminders
+from intent_aligner.units import INTERRUPT_MARKERS, Relay, split_reminders
 
 type Row = dict[str, Any]
 UTTERANCES = frozenset({"speech", "command", "shell", "goal"})
@@ -42,6 +42,7 @@ class Part(BaseModel):
     kind: Kind
     body: str
     raw: str
+    text_only: str | None = None
     relay: Relay | None = None
     images: tuple[str, ...] = ()
     queued: bool = False
@@ -51,6 +52,9 @@ class Part(BaseModel):
 _IMAGE = re.compile(r"\[Image: source: (.+)\]")
 _COMMAND = re.compile(r"<command-(name|message|args)>")
 _LOCAL_OUT = re.compile(r"<local-command-(stdout|stderr)>(.*?)</local-command-\1>", re.S)
+MACHINE_MESSAGE = re.compile(
+    r"<(task-notification|cross-session-message|agent-message)\b[^>]*>.*</\1>", re.S
+)
 _LEADING = re.compile(r"<[\w-]+[\s>]")
 _CHANNEL = re.compile(r"<channel\s")
 _IDE = ("<ide_opened_file>", "<ide_selection>", "<pasted_content>", "<pasted_content ")
@@ -128,35 +132,26 @@ def _command(raw: str, queued: bool) -> list[Part]:
     return result
 
 
-def _trailing_reminders(text: str) -> list[re.Match[str]]:
-    result: list[re.Match[str]] = []
-    end = len(text)
-    for block in reversed(list(_SYSTEM_REMINDER.finditer(text))):
-        if text[block.end() : end].strip():
-            break
-        result.insert(0, block)
-        end = block.start()
-    return result
+def _reminders(text: str, spans: list[slice]) -> list[Part]:
+    return [Part(kind="reminder", body=text[span], raw=text[span]) for span in spans]
 
 
 def _plain(raw: str, queued: bool, literal: bool) -> list[Part]:
-    result: list[Part] = []
     original = raw
-    if literal or queued:
-        # A quoted example in the middle of a sentence belongs to its author.
-        if trailing := _trailing_reminders(raw):
-            result.extend(Part(kind="reminder", body=b[0], raw=b[0]) for b in trailing)
-            raw = raw[: trailing[0].start()].rstrip()
-    elif blocks := _SYSTEM_REMINDER.findall(raw):
-        result.append(Part(kind="reminder", body="\n".join(blocks), raw=raw))
-        raw = strip_system_reminders(raw)
+    leading, raw, trailing = split_reminders(original)
+    result = _reminders(original, leading + trailing)
     if not raw:
         return result
     kind: Kind = "speech"
     if not literal:
         if raw in INTERRUPT_MARKERS:
             kind = "interrupt"
-        elif raw.startswith("<task-notification>") and "</task-notification>" in raw:
+        elif (
+            raw.startswith("<task-notification>")
+            and "</task-notification>" in raw
+            # Words after a quoted notification in the queue are the user's.
+            and (not queued or MACHINE_MESSAGE.fullmatch(raw))
+        ):
             kind = "task_notification"
         elif any(
             raw.startswith(f"<{tag}>") and f"</{tag}>" in raw
@@ -170,10 +165,11 @@ def _plain(raw: str, queued: bool, literal: bool) -> list[Part]:
 
 
 def _typed(raw: str, queued: bool, human: bool, channel: bool) -> list[Part]:
-    result = []
-    while match := _SYSTEM_REMINDER.match(raw.lstrip()):
-        result.append(Part(kind="reminder", body=match[0], raw=match[0]))
-        raw = match.string[match.end() :].lstrip()
+    leading, _, _ = split_reminders(raw)
+    result = _reminders(raw, leading)
+    if leading:
+        # A bridge owns its entire payload, including any final reminder.
+        raw = raw[leading[-1].stop :].lstrip()
     if raw:
         try:
             result.extend(_markup(raw, queued, human, channel))
@@ -207,7 +203,7 @@ def _markup(raw: str, queued: bool, human: bool, channel: bool) -> list[Part]:
                     result.extend(_plain(original, queued, channel))
             return result
     if channel:
-        return [Part(kind="speech", body=raw, raw=raw, queued=queued)]
+        return _plain(raw, queued, True)
     if _COMMAND.match(raw.lstrip()):
         return _command(raw.lstrip(), queued)
     if raw.startswith("<bash-input>"):
@@ -218,8 +214,13 @@ def _markup(raw: str, queued: bool, human: bool, channel: bool) -> list[Part]:
             Part(kind="shell", body=command + end, raw=command + end, queued=queued),
             *_plain(tail.lstrip(), queued, True),
         ]
-    if raw.startswith("/goal ") and raw[6:].strip():
-        return [Part(kind="goal", body=raw[6:], raw=raw, queued=queued)]
+    if raw.startswith("/goal "):
+        _, command, trailing = split_reminders(raw)
+        if command[6:].strip():
+            return [
+                *_reminders(raw, trailing),
+                Part(kind="goal", body=command[6:], raw=command, queued=queued),
+            ]
     if not human and (output := _LOCAL_OUT.match(raw)):
         return [
             Part(kind="shell_output", raw=output[0], body=output[2]),
@@ -332,7 +333,8 @@ def _run(row: Row, content: str | list[Row], queued: bool) -> list[Part]:
     if not human and origin != "channel":
         if coordinator:
             # Context also travels in the user role. Look for an actual submission or relay.
-            body = strip_system_reminders(text_of(content)).lstrip()
+            _, body, _ = split_reminders(text_of(content))
+            body = body.lstrip()
             if not (
                 _CHANNEL.match(body)
                 or body.startswith(("<bridge_context>", "/goal "))
@@ -405,7 +407,11 @@ def _non_speech(kind: Kind, blocks: list[Row], lead: str | None) -> list[Part]:
     body = text
     if lead and not lead.startswith("Stop hook feedback") and text.lstrip().startswith(lead):
         body = text.lstrip().removeprefix(lead).lstrip()
-    return [Part(kind=kind, raw=text, body=body)]
+    # Only real attachments add placeholders. A literal "[image]" is part of the words.
+    text_only = None
+    if any(b["type"] in ("image", "document") for b in blocks):
+        text_only = text_of([b for b in blocks if b["type"] not in ("image", "document")])
+    return [Part(kind=kind, raw=text, body=body, text_only=text_only)]
 
 
 def _speech(
@@ -420,9 +426,16 @@ def _speech(
     result: list[Part] = []
     buffered: list[str] = []
     after_speech: list[Part] = []
+    trim_start = trim_end = False
 
     def flush() -> None:
+        nonlocal trim_start, trim_end
         text = "\n".join(buffered)
+        if trim_start:
+            text = text.lstrip()
+        if trim_end:
+            text = text.rstrip()
+        trim_start = trim_end = False
         if buffered and (text.strip() or not attributed):
             result.extend(_typed(text, queued, human, channel))
         buffered.clear()
@@ -430,28 +443,35 @@ def _speech(
         after_speech.clear()
 
     for index, block in texts:
-        if attributed and _SYSTEM_REMINDER.fullmatch(block.strip()):
-            notes = after_speech if buffered else result
-            notes.extend(_typed(block, queued, human, channel))
-            continue
+        leading, middle, trailing = split_reminders(block)
+        if leading and (not middle or (not attributed and not buffered)):
+            notes = after_speech if attributed and buffered else result
+            notes.extend(_reminders(block, leading))
+            if not middle:
+                trim_start |= not any(word.strip() for word in buffered)
+                trim_end = True
+                continue
+            block = block[leading[-1].stop :].lstrip()
         if _COMMAND.match(block.lstrip()) or (
             not human and block.lstrip().startswith("<bridge_context>")
         ):
             flush()
             result.extend(_typed(block, queued, human, channel))
             continue
+        if block.strip():
+            trim_end = False
         if index not in spans:
             buffered.append(block)
             continue
 
-        trailing = _trailing_reminders(block)
-        end = trailing[0].start() if trailing else len(block)
+        end = len(middle)
         cursor = 0
         kept = marked = ""
         for left, right, author in spans[index]:
-            body = block[left:right]
             if author == "pressed" or left >= end or not block[left:end].strip():
                 continue
+            right = min(right, end)
+            body = block[left:right]
             kept += block[cursor:left]
             marked += f"{block[cursor:left]}[text by {AUTHORS[author]}]"
             notes = after_speech if "".join([*buffered, kept]).strip() else result
@@ -461,16 +481,10 @@ def _speech(
             buffered.append(marked + block[cursor:])
         else:
             notes = after_speech if "".join(buffered).strip() else result
-            notes.extend(_typed(block[max(cursor, end) :], queued, True, False))
+            notes.extend(_reminders(block, trailing))
 
     images = [b for b in blocks if b["type"] != "text"]
-    if (
-        attributed
-        and images
-        and not "".join(buffered).strip()
-        and not any(p.kind in UTTERANCES for p in result)
-    ):
-        # The user attached the images even when the app wrote all the text.
+    if images and not "".join(buffered).strip() and not any(p.kind in UTTERANCES for p in result):
         buffered[:] = [text_of(images)]
     flush()
     return result
@@ -518,7 +532,7 @@ def _inline_images(a: Row, pieces: list[Part]) -> None:
         if piece.kind in UTTERANCES:
             pieces[index] = piece.model_copy(update={"images": (*piece.images, *extra)})
             return
-    if not pieces:
+    if all(piece.kind == "reminder" for piece in pieces):
         pieces.append(Part(kind="speech", body="", raw="", images=extra, queued=True))
     else:
         text = "\n".join(f"[Image: source: {path}]" for path in extra)
@@ -540,12 +554,10 @@ def parts(record: Row) -> list[Part]:
         return _typed(record["content"], False, False, False)
     if kind == "queue-operation":
         raw = record.get("content") or ""
-        if re.fullmatch(r"<(cross-session-message|agent-message)\b[^>]*>.*</\1>", raw, re.S):
-            return [Part(kind="peer", body=raw, raw=raw)]
-        pieces = _typed(raw, True, False, False)
-        if pieces and pieces[-1].kind == "task_notification":
-            return [Part(kind="task_notification", body=raw, raw=raw)]
-        return pieces
+        if element := MACHINE_MESSAGE.fullmatch(split_reminders(raw)[1]):
+            sender: Kind = "task_notification" if element[1] == "task-notification" else "peer"
+            return [Part(kind=sender, body=raw, raw=raw)]
+        return _typed(raw, True, False, False)
     if kind != "user":
         return []
     content = record["message"]["content"]

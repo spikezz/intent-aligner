@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import doctest
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -176,7 +177,7 @@ def test_image_source_without_a_message_raises(tmp_path: Path) -> None:
         list(claude_units(_write(tmp_path, orphan)))
 
 
-def _queued(prompt: str, **extra: Any) -> dict[str, Any]:
+def _queued(prompt: str | list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
     return {
         "type": "attachment",
         "uuid": "a1",
@@ -643,7 +644,22 @@ def cut(request: pytest.FixtureRequest) -> tuple[list[dict[str, Any]], list[unit
 def test_every_human_message_and_tool_block_appears_once(
     cut: tuple[list[dict[str, Any]], list[units.Item]],
 ) -> None:
-    records, items = cut
+    _check_record_coverage(*cut)
+
+
+def _only_reminders(text: str) -> bool:
+    depth = 0
+    for i, token in enumerate(re.split(r"(</?system-reminder(?:\s[^>]*)?>)", text)):
+        if i % 2:
+            depth += -1 if token.startswith("</") else 1
+            if depth < 0:
+                return False
+        elif not depth and token.strip():
+            return False
+    return depth == 0 and bool(text.strip())
+
+
+def _check_record_coverage(records: list[dict[str, Any]], items: list[units.Item]) -> None:
     records = list(
         {
             r["uuid"]: r for r in records if "uuid" in r and "missing" not in r.get("_merge", {})
@@ -651,16 +667,24 @@ def test_every_human_message_and_tool_block_appears_once(
     )
     # Only labelled messages can be counted from the records: unlabelled text is the
     # user's or not by the cutter's own rules.
-    labelled = {
-        r["uuid"]
-        for r in records
-        if (r.get("origin") or {}).get("kind") == "human"
-        or (
-            r["type"] == "attachment"
-            and r["attachment"]["type"] == "queued_command"
-            and (r["attachment"].get("origin") or {}).get("kind") == "human"
-        )
-    }
+    labelled = set()
+    reminders = set()
+    for record in records:
+        queued = record["type"] == "attachment" and record["attachment"]["type"] == "queued_command"
+        row = record["attachment"] if queued else record
+        if (row.get("origin") or {}).get("kind") != "human":
+            continue
+        content = row["prompt"] if queued else row["message"]["content"]
+        if isinstance(content, str):
+            only_reminders = _only_reminders(content)
+        else:
+            only_reminders = all(b["type"] == "text" for b in content) and _only_reminders(
+                "\n".join(b["text"] for b in content)
+            )
+        if only_reminders and not row.get("inlinedImagePaths"):
+            reminders.add(record["uuid"])
+        else:
+            labelled.add(record["uuid"])
     blocks = Counter(
         b["type"]
         for r in records
@@ -678,9 +702,49 @@ def test_every_human_message_and_tool_block_appears_once(
 
     sources = Counter(x.source.uuid for x in items if isinstance(x, UserMessage))
     assert labelled <= sources.keys(), (labelled - sources.keys(), kinds)
+    assert reminders.isdisjoint(sources)
+    assert reminders <= {
+        x.source.uuid for x in items if isinstance(x, Observation) and x.origin == "system"
+    }
     assert max(sources.values(), default=1) == 1, sources.most_common(3)
     assert kinds["ToolCall"] == blocks["tool_use"], (kinds, blocks)
     assert stopped + results == blocks["tool_result"], (stopped, results, blocks)
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_labelled_record_coverage_offline(tmp_path: Path, queued: bool) -> None:
+    reminder = "<system-reminder>context</system-reminder>"
+    quoted = f"Explain {reminder} here."
+    image = {"type": "image", "source": {"type": "base64", "data": ""}}
+    human = {"kind": "human"}
+
+    def message(key: str, content: str | list[dict[str, Any]]) -> dict[str, Any]:
+        if queued:
+            return _queued(content, origin=human) | {"uuid": key}
+        return _claude_user(key, content, origin=human)
+
+    records = [
+        message("alone", reminder),
+        message("words", reminder + "\nRead this."),
+        message("photo", [image, {"type": "text", "text": reminder}]),
+        _claude_user("source", "[Image: source: photo.png]", isMeta=True, parentUuid="photo"),
+        message("quote", quoted),
+    ]
+    items = list(claude_units(_write(tmp_path, *records)))
+    _check_record_coverage(records, items)
+    assert len(items) == 6
+    assert [(i.source.uuid, i.text) for i in items if isinstance(i, Observation)] == [
+        ("alone", reminder),
+        ("words", reminder),
+        ("photo", reminder),
+    ]
+    assert [
+        (i.source.uuid, i.body, i.images, i.queued) for i in items if isinstance(i, UserMessage)
+    ] == [
+        ("words", "Read this.", (), queued),
+        ("photo", "[image]", ("photo.png",), queued),
+        ("quote", quoted, (), queued),
+    ]
 
 
 @pytest.mark.parametrize("path", MERGED + CODEX_MERGED, ids=lambda p: p.name)

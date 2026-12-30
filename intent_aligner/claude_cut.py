@@ -215,12 +215,15 @@ class _ClaudeState:
         return True
 
     def cite_goals(self, text: str) -> str:
-        """Only harness check-ins and feedback quote objectives."""
-        if text.lstrip().startswith(("Goal check-in:", "Stop hook feedback")):
-            for goal in sorted(self.goals, key=len, reverse=True):
-                cited, count = self.goals[goal].subn(_GOAL_CITATION, text, count=1)
-                if count:
-                    return cited
+        """The objective itself may contain the closing delimiter."""
+        opening = re.match(r"Goal check-in:\s*«|Stop hook feedback:\s*\[", text)
+        if not opening:
+            return text
+        close = "»" if opening[0].endswith("«") else "]:"
+        for goal in sorted(self.goals, key=len, reverse=True):
+            match = self.goals[goal].match(text, opening.end())
+            if match and text.startswith(close, match.end()):
+                return opening[0] + _GOAL_CITATION + text[match.end() :]
         return text
 
 
@@ -315,6 +318,8 @@ def _record_items_as_written(
     record: dict[str, Any], where: str, state: _ClaudeState
 ) -> Iterator[Item]:
     kind = record.get("type")
+    for note in state.timeline.prompt_reminders.get(state.line, ()):
+        yield _observation(record, "system", note)
     for fields in state.timeline.tool_logs.get(state.line, ()):
         if not fields:
             continue
@@ -1131,7 +1136,7 @@ def _emit(
                     continue
                 if delivered and text not in state.goals:
                     pattern = r"\s+".join(map(re.escape, text.split()))
-                    state.goals[text] = re.compile(r"(?<!\w)" + pattern + r"(?!\w)")
+                    state.goals[text] = re.compile(r"\s*" + pattern + r"\s*")
                 text = part.raw
                 # The first status supplies the words, the matching command supplies delivery details.
                 part = state.timeline.goal_deliveries.get(state.line, part)

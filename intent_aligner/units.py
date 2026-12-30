@@ -261,28 +261,81 @@ INTERRUPT_MARKERS = (
     "[Request interrupted by user]",
     "[Request interrupted by user for tool use]",
 )
-# Context the CLI injects into user text; the user never typed it.
-_SYSTEM_REMINDER = re.compile(r"<system-reminder\b[^>]*>.*?</system-reminder>", re.DOTALL)
+_REMINDER_TAG = re.compile(r"<system-reminder(?:\s[^<>]*)?>|</system-reminder>")
 
 
-def strip_system_reminders(text: str) -> str:
-    """Remove the <system-reminder> blocks the CLI injects into user text.
+def split_reminders(text: str) -> tuple[list[slice], str, list[slice]]:
+    """Return reminder spans in the original text and the words between them.
 
-    Only the blocks go: the text around them keeps its own line breaks, and the
-    ends are trimmed only when a block was removed.
+    Only whitespace next to an extracted reminder goes with it. A quoted
+    opening tag in the middle must not claim the closing tag of a later note.
 
     Examples:
-        >>> strip_system_reminders("fix it<system-reminder>be brief</system-reminder>")
+        >>> note = "<system-reminder>context</system-reminder>"
+        >>> split_reminders("fix it" + note)[1]
         'fix it'
-        >>> strip_system_reminders("<system-reminder>a</system-reminder>\\nhi")
+        >>> split_reminders(note + "\\nhi")[1]
         'hi'
-        >>> strip_system_reminders("a<system-reminder>x</system-reminder>\\n\\nb")
-        'a\\n\\nb'
-        >>> strip_system_reminders("  typed as is  ")
+        >>> split_reminders("a" + note + "\\n\\nb")[1]
+        'a<system-reminder>context</system-reminder>\\n\\nb'
+        >>> split_reminders("  typed as is  ")[1]
         '  typed as is  '
     """
-    stripped = _SYSTEM_REMINDER.sub("", text)
-    return text if stripped == text else stripped.strip()
+    if "<system-reminder" not in text:
+        return [], text, []
+    tags = list(_REMINDER_TAG.finditer(text))
+    partner: dict[int, int] = {}
+    unclosed: list[int] = []
+    for i, tag in enumerate(tags):
+        if not tag[0].startswith("</"):
+            unclosed.append(i)
+        elif unclosed:
+            partner[i] = unclosed.pop()
+            partner[partner[i]] = i
+
+    leading: list[slice] = []
+    trailing: list[slice] = []
+    start, end = 0, len(text)
+    first, last = 0, len(tags) - 1
+
+    def at_start() -> bool:
+        return (
+            first <= last
+            and not tags[first][0].startswith("</")
+            and not text[start : tags[first].start()].strip()
+        )
+
+    def take_leading(close: int) -> None:
+        nonlocal first, start
+        opening = tags[first].start()
+        first, start = close + 1, tags[close].end()
+        leading.append(slice(opening, start))
+
+    while at_start() and first in partner:
+        take_leading(partner[first])
+    unbalanced = at_start()
+    while last > first and last in partner and tags[last][0].startswith("</"):
+        opening = tags[partner[last]].start()
+        if text[tags[last].end() : end].strip():
+            break
+        # A real leading note can mention the tag in a sentence. A note after typed
+        # words begins on its own line.
+        if unbalanced and not text[:opening].rstrip(" \t").endswith(("\n", "</system-reminder>")):
+            break
+        trailing.append(slice(opening, tags[last].end()))
+        last, end = partner[last] - 1, opening
+    trailing.reverse()
+    if unbalanced and not trailing:
+        close = next((i for i in range(first, last + 1) if tags[i][0].startswith("</")), None)
+        if close is not None:
+            take_leading(close)
+
+    middle = text[start:end]
+    if leading:
+        middle = middle.lstrip()
+    if trailing:
+        middle = middle.rstrip()
+    return leading, middle, trailing
 
 
 def render_tool_call(name: str, args: dict[str, Any]) -> str:

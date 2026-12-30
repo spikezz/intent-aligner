@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-import re
-from collections import OrderedDict, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
+from heapq import heappop, heappush
 from typing import Any
 
 import attrs
 
-from intent_aligner.claude_speech import Part, parts
+from intent_aligner.claude_speech import MACHINE_MESSAGE, UTTERANCES, Part, parts
+from intent_aligner.units import split_reminders
 
 type Position = tuple[int, int]
 type Key = tuple[str, str | None, str]
 type Ids = tuple[str | None, str | None]
-_PEER = re.compile(r"<(cross-session-message|agent-message)\b[^>]*>(.*)</\1>", re.S)
+SYSTEM_DELIVERIES = frozenset({"scheduled", "meta", "skill", "task_notification", "peer"})
 
 
 def canonical(piece: Part) -> str:
@@ -24,20 +25,38 @@ def canonical(piece: Part) -> str:
         return "! " + piece.body.removeprefix("<bash-input>").removesuffix("</bash-input>")
     if piece.kind == "speech" and piece.relay is None and piece.body.startswith("!"):
         return "! " + piece.body[1:].lstrip()
-    if piece.kind == "peer" and (match := _PEER.fullmatch(piece.body)):
-        return match[2]
     return piece.body
 
 
+def emitted_reminders(part: Part) -> list[str]:
+    """Speech can retain a trailing reminder in raw after splitting it off."""
+    if part.kind in SYSTEM_DELIVERIES or part.kind in ("reminder", "host"):
+        text = part.text_only or part.body
+        leading, _, trailing = split_reminders(text)
+        return [text[span] for span in leading + trailing]
+    return []
+
+
+def _whole(text: str) -> str:
+    leading, middle, _ = split_reminders(text)
+    if not middle and leading:
+        middle = " ".join(text[span] for span in leading)
+    return " ".join(middle.split())
+
+
 def _key(part: Part) -> Key:
-    via = part.kind if part.kind in ("task_notification", "peer", "scheduled") else "user"
+    if part.kind in SYSTEM_DELIVERIES or part.kind == "reminder":
+        words = _whole(part.raw)
+        if words.startswith("<system-reminder") and not split_reminders(words)[1]:
+            return "reminder", None, words
+        return part.kind, None, words
     # A coordinator adds its relay label after enqueue. Channel headers already
     # identify the sender in the submission and must still match the delivery.
     relay = part.relay
     if relay and relay.via == "coordinator" and not relay.sender and not relay.envelope:
         relay = None
     return (
-        relay.via if relay else via,
+        f"relay:{relay.via}" if relay else "user",
         relay.sender if relay else None,
         " ".join(canonical(part).split()),
     )
@@ -49,6 +68,7 @@ class _Entry:
     text: str
     pieces: tuple[Part, ...]
     keys: tuple[Key, ...]
+    whole: str
     ids: Ids
     operation: str
 
@@ -58,12 +78,73 @@ class _Delivery:
     line: Position
     key: Key
     ids: Ids
+    wholes: tuple[str, ...]
 
 
-def _submission_key(delivery: _Delivery) -> Key:
-    # An automatic continuation looks like a plain user submission at enqueue time.
-    via, sender, body = delivery.key
-    return ("user" if via == "scheduled" else via, sender, body)
+def _reserve(entries: list[_Entry], deliveries: list[_Delivery]) -> dict[Position, list[int]]:
+    """An identified user delivery takes precedence over a system copy with the same IDs."""
+    index: dict[tuple[Ids, Key | str | None], deque[int]] = defaultdict(deque)
+    for i in sorted(range(len(deliveries)), key=lambda i: bool(deliveries[i].wholes)):
+        delivery = deliveries[i]
+        source, target = delivery.ids
+        # The empty string marks an identifier that the delivery lacks.
+        exact = source or "", target or ""
+        for ids in {delivery.ids, (source, None), (None, target), exact}:
+            if any(ids):
+                index[ids, None].append(i)
+                for key in delivery.wholes or (delivery.key,):
+                    index[ids, key].append(i)
+
+    used: set[int] = set()
+    reserved: dict[Position, list[int]] = {}
+
+    def claim(entry: _Entry, key: Key | str | None) -> None:
+        source, target = entry.ids
+        for ids in (entry.ids, (source, ""), ("", target)) if source and target else (entry.ids,):
+            candidates = index.get((ids, key))
+            while candidates:
+                i = candidates.popleft()
+                if deliveries[i].key[0] == "reminder" and deliveries[i].line <= entry.line:
+                    continue
+                if i not in used:
+                    reserved.setdefault(entry.line, []).append(i)
+                    used.add(i)
+                    return
+
+    for entry in entries:
+        if entry.operation not in ("remove", "dequeue") or not any(entry.ids):
+            continue
+        if not entry.text:
+            claim(entry, None)
+        else:
+            for key in entry.keys:
+                claim(entry, key)
+            if entry.line not in reserved and entry.whole:
+                claim(entry, entry.whole)
+    return reserved
+
+
+def _named(entries: list[_Entry]) -> dict[Position, Position]:
+    """Pair each exit that states its text with the latest earlier entry of that text."""
+    pairs: dict[Position, Position] = {}
+    exits: dict[str, deque[Position]] = defaultdict(deque)
+    for entry in reversed(entries):
+        if entry.operation == "enqueue":
+            if waiting := exits.get(entry.text):
+                pairs[waiting.popleft()] = entry.line
+        elif entry.text:
+            exits[entry.text].append(entry.line)
+        elif entry.operation == "popAll":
+            exits.clear()
+    return pairs
+
+
+@attrs.frozen(kw_only=True)
+class _Available:
+    """Deliveries that an exit may search, with a heap for exits that omit the text."""
+
+    queues: dict[Key | str, deque[int]] = attrs.Factory(lambda: defaultdict(deque))
+    ready: list[int] = attrs.Factory(list)
 
 
 @attrs.frozen(kw_only=True)
@@ -72,18 +153,23 @@ class Ledger:
 
     _entries: list[_Entry] = attrs.Factory(list)
     _deliveries: list[_Delivery] = attrs.Factory(list)
+    reminders: dict[Position, Counter[str]] = attrs.Factory(dict)
     fallback: dict[Position, list[tuple[Part, bool]]] = attrs.Factory(dict)
     matched: set[Position] = attrs.Factory(set)
 
     def operation(self, line: Position, row: dict[str, Any]) -> None:
         """Empty enqueues still occupy a slot for positional exits."""
         pieces = tuple(parts(row))
+        text = row.get("content") or ""
+        # A named sender in the queue needs a delivery that names the sender too.
+        whole = "" if any(p.relay for p in pieces) else _whole(text)
         self._entries.append(
             _Entry(
                 line=line,
-                text=row.get("content") or "",
+                text=text,
                 pieces=pieces,
                 keys=tuple(_key(p) for p in pieces if p.kind != "reminder"),
+                whole=whole,
                 ids=(row.get("commandUuid"), row.get("deliveryId")),
                 operation=row["operation"],
             )
@@ -91,10 +177,22 @@ class Ledger:
 
     def delivery(self, line: Position, piece: Part, attachment: dict[str, Any]) -> None:
         """Each sender in a batch owns one independently consumable delivery."""
+        key = _key(piece)
+        wholes: tuple[str, ...] = ()
+        if piece.kind in SYSTEM_DELIVERIES or piece.kind == "reminder":
+            wholes = (key[2],)
+            if piece.text_only and split_reminders(piece.text_only)[1]:
+                wholes += (_whole(piece.text_only),)
+            # The CLI frames a peer message with instructions that the queue does not have.
+            if piece.kind == "peer" and (element := MACHINE_MESSAGE.search(piece.raw)):
+                wholes += (_whole(element[0]),)
+            if notes := emitted_reminders(piece):
+                self.reminders.setdefault(line, Counter()).update(notes)
         self._deliveries.append(
             _Delivery(
                 line=line,
-                key=_key(piece),
+                key=key,
+                wholes=wholes,
                 ids=(attachment.get("source_uuid"), attachment.get("delivery_id")),
             )
         )
@@ -105,128 +203,206 @@ class Ledger:
 
     def resolve(self) -> None:
         """Reserve identified deliveries before resolving any positional exits."""
-        by_id: dict[tuple[int, str], list[int]] = defaultdict(list)
-        self._deliveries.sort(key=lambda d: d.line)
-        for i, d in enumerate(self._deliveries):
-            for j, value in enumerate(d.ids):
-                if value:
-                    by_id[j, value].append(i)
-        used: set[int] = set()
-        reserved: dict[Position, list[int]] = {}
-        for e in self._entries:
-            if e.operation not in ("remove", "dequeue") or not any(e.ids):
+        deliveries = self._deliveries
+        deliveries.sort(key=lambda d: d.line)
+        reserved = _reserve(self._entries, deliveries)
+        used = {i for group in reserved.values() for i in group}
+        end = len(deliveries)
+        # An identified exit without a reservation can only mean a record without identifiers.
+        everything, unidentified = _Available(), _Available()
+
+        unclaimed: deque[int] = deque()
+        sleeping: dict[Key, list[_Available]] = defaultdict(list)
+        for i, d in enumerate(deliveries):
+            if i in used:
                 continue
-            for j, value in enumerate(e.ids):
-                if not value:
-                    continue
-                keys = list(e.keys)
-                for i in by_id[j, value]:
-                    d = self._deliveries[i]
-                    if i in used or any(v and v != d.ids[k] for k, v in enumerate(e.ids)):
-                        continue
-                    key = _submission_key(d)
-                    if e.text:
-                        if key not in keys:
-                            continue
-                        keys.remove(key)
-                    reserved.setdefault(e.line, []).append(i)
-                    used.add(i)
-                    if not keys:
-                        break
-                break
+            if not d.wholes:
+                unclaimed.append(i)
+            for group in (everything,) if any(d.ids) else (everything, unidentified):
+                if not group.queues[d.key]:
+                    sleeping[d.key].append(group)
+                group.queues[d.key].append(i)
+                for whole in dict.fromkeys(d.wholes):
+                    if whole:
+                        group.queues[whole].append(i)
 
-        by_key: dict[Key, deque[int]] = defaultdict(deque)
-        scheduled: dict[Key, deque[int]] = defaultdict(deque)
-        for i, d in enumerate(self._deliveries):
-            if i not in used:
-                index = scheduled if d.key[0] == "scheduled" else by_key
-                index[_submission_key(d)].append(i)
+        def front(queue: deque[int], after: Position) -> int:
+            while queue and (queue[0] in used or deliveries[queue[0]].line <= after):
+                queue.popleft()
+            return queue[0] if queue else end
 
-        def next_match(key: Key, after: Position, exiting: bool) -> int | None:
-            # Exits advance in order. Never consume a scheduled event for a draft.
-            for candidates in (by_key, scheduled) if exiting else (by_key,):
-                queue = candidates.get(key)
-                if queue is None:
-                    continue
-                while queue and (queue[0] in used or self._deliveries[queue[0]].line <= after):
-                    queue.popleft()
-                if queue:
-                    return queue[0]
-            return None
+        def first(key: Key | str, origin: _Entry) -> int | None:
+            identified = origin.operation != "enqueue" and any(origin.ids)
+            group = unidentified if identified else everything
+            queue = group.queues.get(key)
+            candidate = front(queue, origin.line) if queue else end
+            return candidate if candidate < end else None
+
+        def system_copy(entry: _Entry, exit_row: _Entry) -> int | None:
+            """An earlier delivery by the user takes the copy.
+
+            Typed words that the system repeats after any other user turn are a later prompt.
+            """
+            if not entry.whole:
+                return None
+            if matches := reserved.get(exit_row.line):
+                return next((i for i in matches if entry.whole in deliveries[i].wholes), None)
+            found = first(entry.whole, exit_row)
+            if found is None:
+                return None
+            if any(p.kind in UTTERANCES for p in entry.pieces):
+                rival = front(unclaimed, exit_row.line)
+            else:
+                pasted = first(("user", None, entry.whole), exit_row)
+                rival = end if pasted is None else pasted
+            return found if found < rival else None
 
         def finish(entry: _Entry, exit_row: _Entry | None = None, withdrawn: bool = False) -> None:
             removed = exit_row is not None and exit_row.operation == "remove"
             line = exit_row.line if exit_row and removed else entry.line
-            matches = reserved.get(exit_row.line, []) if exit_row else []
-            for piece in entry.pieces:
-                found = None
-                if not withdrawn and piece.kind != "reminder":
-                    key = _key(piece)
-                    found = next(
-                        (i for i in matches if _submission_key(self._deliveries[i]) == key), None
-                    )
-                    if found is not None:
-                        matches.remove(found)
-                    else:
-                        found = next_match(
-                            key, exit_row.line if exit_row else entry.line, exit_row is not None
-                        )
-                if found is None:
-                    self.fallback.setdefault(line, []).append((piece, removed))
-                else:
-                    used.add(found)
-                    self.matched.add(self._deliveries[found].line)
+            matches = reserved.get(exit_row.line) if exit_row else None
+            delivered: dict[Position, None] = {}
 
+            def consume(i: int) -> None:
+                used.add(i)
+                delivered[deliveries[i].line] = None
+                self.matched.add(deliveries[i].line)
+
+            if exit_row and not withdrawn and (copy := system_copy(entry, exit_row)) is not None:
+                consume(copy)
+                leading, _, trailing = split_reminders(entry.text)
+                notes = [entry.text[span] for span in leading + trailing]
+            else:
+                notes = []
+                identified: dict[Key, deque[int]] = defaultdict(deque)
+                for i in matches or ():
+                    if not deliveries[i].wholes:
+                        identified[deliveries[i].key].append(i)
+                for piece in entry.pieces:
+                    if piece.kind == "reminder":
+                        notes.append(piece.raw)
+                        continue
+                    found = None
+                    if not withdrawn:
+                        # The user can paste a notification. Only the delivery tells.
+                        pasted = piece.kind in SYSTEM_DELIVERIES
+                        key = ("user", None, entry.whole) if pasted else _key(piece)
+                        if identified[key]:
+                            found = identified[key].popleft()
+                        elif not matches:
+                            found = first(key, exit_row or entry)
+                    if found is None:
+                        self.fallback.setdefault(line, []).append((piece, removed))
+                    else:
+                        consume(found)
+
+            # A batch shares the record's reminder parts across all of its senders.
+            needed = Counter(notes)
+            covered: Counter[str] = Counter()
+            for source in delivered:
+                if available := self.reminders.get(source):
+                    for note in needed.keys() & available.keys():
+                        count = min(needed[note] - covered[note], available[note])
+                        covered[note] += count
+                        available[note] -= count
+            for note in notes:
+                if covered[note]:
+                    covered[note] -= 1
+                else:
+                    part = Part(kind="reminder", raw=note, body=note)
+                    self.fallback.setdefault(line, []).append((part, removed))
+
+        named = _named(self._entries)
+        leaves_by_name = set(named.values())
         pending: OrderedDict[Position, _Entry] = OrderedDict()
+        unnamed: list[Position] = []
         texts: dict[str, OrderedDict[Position, None]] = defaultdict(OrderedDict)
-        keys_pending: dict[Key, OrderedDict[Position, None]] = defaultdict(OrderedDict)
+        waiting: dict[Key | str, OrderedDict[Position, None]] = defaultdict(OrderedDict)
+
+        def oldest_unnamed() -> Position | None:
+            while unnamed and (unnamed[0] not in pending or unnamed[0] in leaves_by_name):
+                heappop(unnamed)
+            return unnamed[0] if unnamed else None
+
+        def next_position(exit_row: _Entry, oldest: Position) -> Position:
+            if matches := reserved.get(exit_row.line):
+                delivery = deliveries[matches[0]]
+                for key in delivery.wholes or (delivery.key,):
+                    if waiting[key]:
+                        return next(iter(waiting[key]))
+                return oldest
+
+            # Only the oldest entry competes on words alone. The heap covers
+            # matches with sender or notification evidence, one head per key.
+            copy = system_copy(pending[oldest], exit_row)
+            best = (copy if copy is not None else end, oldest)
+            group = unidentified if any(exit_row.ids) else everything
+            while group.ready and group.ready[0] < best[0]:
+                i = heappop(group.ready)
+                key = deliveries[i].key
+                if not waiting[key]:
+                    sleeping[key].append(group)
+                    continue
+                candidate = front(group.queues[key], exit_row.line)
+                if candidate < end:
+                    heappush(group.ready, candidate)
+                if candidate == i:
+                    best = i, next(iter(waiting[key]))
+                    break
+            return best[1]
 
         def take(position: Position) -> _Entry:
             item = pending.pop(position)
             del texts[item.text][position]
+            del waiting[item.whole][position]
             for key in set(item.keys):
-                del keys_pending[key][position]
-                if not keys_pending[key]:
-                    del keys_pending[key]
+                del waiting[key][position]
             return item
 
         for e in self._entries:
             if e.operation == "enqueue":
                 pending[e.line] = e
+                if e.line not in leaves_by_name:
+                    heappush(unnamed, e.line)
                 texts[e.text][e.line] = None
+                waiting[e.whole][e.line] = None
                 for key in e.keys:
-                    keys_pending[key][e.line] = None
+                    waiting[key][e.line] = None
+                    for group in sleeping.pop(key, ()):
+                        if queue := group.queues[key]:
+                            heappush(group.ready, queue[0])
                 continue
             if e.operation == "popAll" and not e.text:
                 while pending:
                     finish(take(next(iter(pending))), withdrawn=True)
                 continue
             if e.text:
-                q = take(next(iter(texts[e.text]))) if texts[e.text] else e
+                same = texts[e.text]
+                position = next(iter(same), e.line)
+                partner = named.get(e.line)
+                if partner and partner in same:
+                    if e.operation == "popAll":
+                        position = partner
+                    elif position not in leaves_by_name:
+                        # The oldest of equal entries leaves first. The other one stays queued.
+                        leaves_by_name.discard(partner)
+                        heappush(unnamed, partner)
+                q = take(position) if same else e
             elif pending:
-                oldest = next(iter(pending))
-                if e.line in reserved:
-                    key = _submission_key(self._deliveries[reserved[e.line][0]])
-                    position = next(iter(keys_pending.get(key, ())), oldest)
-                else:
-                    candidates = (
-                        (candidate, next(iter(group)))
-                        for key, group in keys_pending.items()
-                        if (candidate := next_match(key, e.line, True)) is not None
-                    )
-                    _, position = min(candidates, default=(len(self._deliveries), oldest))
-                    if e.operation == "dequeue":
-                        while (stale := next(iter(pending))) != position:
-                            finish(take(stale), withdrawn=True)
+                # An entry that a later exit names is still in the queue now.
+                position = next_position(e, oldest_unnamed() or next(iter(pending)))
+                if e.operation == "dequeue" and e.line not in reserved:
+                    while (stale := oldest_unnamed()) and stale < position:
+                        finish(take(stale), withdrawn=True)
                 q = take(position)
             else:
                 continue
             finish(q, e, e.operation == "popAll")
         if pending:
             # Enqueue positions can precede the last exit. Rewind the unused deliveries once.
-            by_key.clear()
-            for i, d in enumerate(self._deliveries):
-                if i not in used and d.key[0] != "scheduled":
-                    by_key[d.key].append(i)
+            everything.queues.clear()
+            for i, d in enumerate(deliveries):
+                if i not in used and not d.wholes:
+                    everything.queues[d.key].append(i)
             for q in pending.values():
                 finish(q)

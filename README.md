@@ -89,7 +89,7 @@ Ordinary graph prompts, including checks and expansion rounds, list prior system
 
 After step 1 finishes, `corpus/index.json` lists each merged conversation, including its member sessions, record count, number of discarded fork copies, and malformed lines.
 
-Step 2 writes the original record with indentation added. Field values are unchanged.
+In step 2, `turns` writes the selected `user_message` as it appears in the units file, including its body, source, `queued` and `delivered` flags, image paths and relay information.
 
 ### Result directories and reruns
 
@@ -175,7 +175,7 @@ You can also try `claude --plugin-dir /path/to/intent-aligner` without installin
 
 At the end of each turn (`Stop`) and session (`SessionEnd`), the hook starts a detached worker. Neither event waits for the cut or graph build. At `SessionEnd`, the shell starts uv in a new session with `setsid` when available. The `nohup` fallback protects against hangups but leaves uv in the hook's process group until the worker detaches. The hook, worker and graph commands use isolated Python (`-I`) so the open repository and `PYTHONPATH` cannot supply imported modules.
 
-The worker merges the main transcript and cuts it into processing units offline, without model calls or telemetry. It reuses the last successful cut if the transcript is unchanged. If the last line is incomplete, the worker waits up to two seconds for a newline or a complete JSON value, then tries to recover the available records. For subagent sidecars and related forks, use `intent_aligner.corpus`.
+The worker merges the main transcript and cuts it into processing units offline, without model calls or telemetry. It reuses a successful cut only when the transcript size, modification time and cutter digest in `status.json` all match. The worker computes the digest from the Python and YAML files in the installed `intent_aligner` package. If the last line is incomplete, the worker waits up to two seconds for a newline or a complete JSON value, then tries to recover the available records. For subagent sidecars and related forks, use `intent_aligner.corpus`.
 
 ### Session files and failures
 
@@ -193,7 +193,7 @@ If the hook cannot start at Stop, Claude Code warns you immediately. Check that 
 
 Leave `INTENT_ALIGNER_BACKEND` empty for offline capture only. To build a graph at `SessionEnd`, choose `hive`, `claude` or `codex`. Hive sends requests to your gateway and defaults to `deployment/local-model`. Claude and Codex send requests to their providers and require `INTENT_ALIGNER_MODEL`.
 
-Each build uses a snapshot under `runs/<backend>-<sanitized-model>-<hash>/` inside the session directory. The hash is the first 12 hexadecimal digits of SHA-256 over the backend, a NUL byte, the exact model name, a NUL byte and the merged transcript bytes. Identical inputs resume the same run. Changing any input starts a separate run. Builds for one session run one at a time, while new turns can still be cut. On POSIX, the build shell keeps the lock if its worker is killed. Other builds wait and Stop defers any interruption notice until the lock is released.
+Each build uses a snapshot under `runs/<backend>-<sanitized-model>-<hash>-<cutter>/` inside the session directory. The hash is the first 12 hexadecimal digits of SHA-256 over the backend, a NUL byte, the exact model name, a NUL byte and the merged transcript bytes. The last part of the name is the first 12 digits of the cutter digest, so a build never resumes results from another cutter, and an older `run.sh` stops. After a plugin update, the next `SessionEnd` therefore builds the graph again and repeats the model calls, even if the session has not changed. Builds for one session run one at a time, while new turns can still be cut. On POSIX, the build shell keeps the lock if its worker is killed. Other builds wait and Stop defers any interruption notice until the lock is released.
 
 The run contains `run.sh`, the snapshot, digests, segments, the graph in `extract/` and model call records in `llm-home/`. Set `RUN` to the directory listed in `build.json`. Open the replay with `"$PY" -P -m intent_aligner.replay "$RUN"`. **Only when no build is running for this session**, run `bash "$RUN/run.sh"` to resume compression and extraction by hand. Manual runs bypass the automatic build lock and do not update `build.json`.
 

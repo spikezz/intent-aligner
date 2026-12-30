@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
@@ -13,6 +12,7 @@ import attrs
 
 from intent_aligner.claude_schema import unclassified
 from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
+from intent_aligner.units import split_reminders
 
 
 def aside_records(path: Path) -> Iterator[Record | DamagedLine]:
@@ -40,13 +40,8 @@ def aside_records(path: Path) -> Iterator[Record | DamagedLine]:
                 ):
                     continue
                 content = "\n".join(block["text"] for block in content if block["type"] == "text")
-            question = re.sub(
-                r"^<system-reminder[^>]*>.*?</system-reminder>\s*",
-                "",
-                content,
-                count=1,
-                flags=re.DOTALL,
-            )
+            leading, _, _ = split_reminders(content)
+            question = content[leading[0].stop :].lstrip() if leading else content
             if not question:
                 continue
             message = {**record["message"], "content": question}

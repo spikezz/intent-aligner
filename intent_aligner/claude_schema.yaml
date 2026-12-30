@@ -1157,9 +1157,11 @@ record:last-prompt:
   since: 2.1.91
   owner: user
   fields:
+    cutUuid: {since: 2.1.358, owner: none, handling: bookkeeping, note: "Names the message that a rewind replaced. The record of that message stays in the session."}
     explicit: {since: 2.1.299, owner: none, handling: bookkeeping, values: boolean, note: "Execution state flag outside the conversation."}
     lastPrompt: {since: 2.1.91, owner: user, handling: captured, note: "Check the cache against delivered and queued words across the merged file. Keep each unmatched prompt once."}
     leafUuid: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    rewound: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "The prompt replaced an earlier one after a rewind. Both prompts keep their own records."}
     sessionId: *sessionId_2_1_91
     type: *type_2_1_91
 

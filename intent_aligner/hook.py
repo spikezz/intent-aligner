@@ -119,6 +119,7 @@ class _CutStatus(_Status):
     ok: bool
     seconds: float = 0
     fingerprint: tuple[int, int] | None = None
+    cutter: str | None = None
     units: dict[str, int] | None = None
     damaged: int = 0
     salvaged: int = 0
@@ -249,14 +250,40 @@ def _complete_tail(transcript: Path, size: int) -> bool:
     return True
 
 
-def _new_fingerprint(transcript: Path, previous: _CutStatus | None) -> tuple[int, int] | None:
+def _cutter_digest() -> str:
+    """Include the installed schema and code, independent of the installation path."""
+    package = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for path in sorted(package.rglob("*")):
+        if path.suffix in {".py", ".yaml", ".yml"} and path.is_file():
+            digest.update(path.relative_to(package).as_posix().encode() + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def check_build_cutter() -> None:
+    """A manual run.sh can start long after the worker selected the directory."""
+    if os.environ.get(CHILD_ENV) and not Path.cwd().name.endswith(f"-{_cutter_digest()[:12]}"):
+        raise ValueError(
+            "The installed cutter does not match this run. Start a new build at SessionEnd."
+        )
+
+
+def _new_fingerprint(
+    transcript: Path, previous: _CutStatus | None, cutter: str
+) -> tuple[int, int] | None:
     """Skip a cached cut. Give a writer two seconds before salvaging a torn last line."""
     deadline = time.monotonic() + 2
     checked = None
     while True:
         stat = transcript.stat()
         current = stat.st_size, stat.st_mtime_ns
-        if previous and previous.ok and previous.fingerprint == current:
+        if (
+            previous
+            and previous.ok
+            and previous.cutter == cutter
+            and previous.fingerprint == current
+        ):
             return None
         if current != checked and stat.st_size and _complete_tail(transcript, stat.st_size):
             return current
@@ -267,8 +294,8 @@ def _new_fingerprint(transcript: Path, previous: _CutStatus | None) -> tuple[int
         time.sleep(min(0.05, remaining))
 
 
-def _cut(directory: Path, request: _Request) -> bool:
-    """The session lock protects the cache check, both file swaps and the status."""
+def _cut(directory: Path, request: _Request) -> str | None:
+    """Return the cutter used for the snapshot while the session lock is held."""
     path = directory / "status.json"
     previous = _CutStatus.read(path)
     transcript = request.transcript_path
@@ -282,9 +309,10 @@ def _cut(directory: Path, request: _Request) -> bool:
     try:
         for stale in directory.glob("*.partial"):
             stale.unlink()
-        fingerprint = _new_fingerprint(transcript, previous)
+        cutter = _cutter_digest()
+        fingerprint = _new_fingerprint(transcript, previous, cutter)
         if fingerprint is None:
-            return True
+            return cutter
 
         stamp = _now()
         _CutStatus(
@@ -320,6 +348,7 @@ def _cut(directory: Path, request: _Request) -> bool:
             event=event,
             ok=True,
             fingerprint=fingerprint,
+            cutter=cutter,
             units=dict(counts),
             damaged=len(result.damage),
             salvaged=result.salvaged,
@@ -337,17 +366,18 @@ def _cut(directory: Path, request: _Request) -> bool:
     status.write(path, previous)
     merged_partial.unlink(missing_ok=True)
     units_partial.unlink(missing_ok=True)
-    return status.ok
+    return status.cutter
 
 
-def _snapshot(directory: Path, session: str, backend: str, model: str) -> Path:
+def _snapshot(directory: Path, session: str, backend: str, model: str, cutter: str) -> Path:
     """Hash and copy under the same session lock before another cut can replace the source."""
     merged = directory / f"claude-{session}.jsonl"
     prefix = f"{backend}\0{model}\0".encode()
     with merged.open("rb") as stream:
         digest = hashlib.file_digest(stream, lambda: hashlib.sha256(prefix)).hexdigest()[:12]
     name = re.sub(r"[^A-Za-z0-9._-]", "_", model)
-    run = directory / "runs" / f"{backend}-{name}-{digest}"
+    # Another cutter must never resume these digests, segments or intents.
+    run = directory / "runs" / f"{backend}-{name}-{digest}-{cutter[:12]}"
     run.mkdir(parents=True, exist_ok=True)
     # A previous build of these same bytes may still be reading its copy.
     temporary = directory / "snapshot.partial"
@@ -410,7 +440,8 @@ def _build(
 
 def _work(directory: Path, request: _Request) -> None:
     with _session_lock(directory / ".lock"):
-        if not _cut(directory, request) or request.hook_event_name != "SessionEnd":
+        cutter = _cut(directory, request)
+        if not cutter or request.hook_event_name != "SessionEnd":
             return
         backend = option("INTENT_ALIGNER_BACKEND", os.environ)
         if not backend:
@@ -426,7 +457,7 @@ def _work(directory: Path, request: _Request) -> None:
                 if backend != "hive":
                     raise ValueError(f"Set INTENT_ALIGNER_MODEL for {backend}.")
                 model = "deployment/local-model"
-            run = _snapshot(directory, request.session_id, backend, model)
+            run = _snapshot(directory, request.session_id, backend, model, cutter)
         except (OSError, ValueError) as error:
             status = _BuildStatus(directory=None, state="failed", error=_error_text(error))
 

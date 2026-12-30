@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 import pytest
 
-from intent_aligner import hook, replay
+from intent_aligner import hook, merge, replay
 from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -485,6 +485,24 @@ def test_cached_cut_reuses_status_and_cleans_partials(directory: Path, transcrip
     assert json.loads(path.read_bytes())["units"] == {**UNIT_COUNTS, "user_message": 2}
 
 
+@pytest.mark.parametrize("old", [None, "other"])
+def test_cut_requires_the_same_cutter(directory: Path, transcript: Path, old: str | None) -> None:
+    """A valid transcript fingerprint alone cannot establish a cache hit."""
+    _work(directory, transcript)
+    path = directory / "status.json"
+    saved = json.loads(path.read_bytes())
+    cutter = saved.pop("cutter")
+    if old:
+        saved["cutter"] = old
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    with patch.object(merge, "merge", wraps=merge.merge) as recut:
+        _work(directory, transcript)
+        recut.assert_called_once()
+        assert json.loads(path.read_bytes())["cutter"] == cutter
+        _work(directory, transcript)
+        recut.assert_called_once()
+
+
 def test_damaged_and_salvaged_counts(directory: Path, transcript: Path) -> None:
     """Keep the lost line count separate from the number of recovered records."""
     transcript.write_bytes(b'{"type":"assistant","message":\n' + b"\x00" + transcript.read_bytes())
@@ -734,13 +752,14 @@ def test_run_identity_includes_backend_exact_model_and_merged_bytes(
     snapshot = initial / f"claude-{SESSION}.jsonl"
     original = snapshot.read_bytes()
     suffix = hashlib.sha256(b"hive\0deployment/local-model\0" + original).hexdigest()[:12]
-    assert initial.name == f"hive-deployment_local-model-{suffix}"
+    cutter = json.loads((graph / "status.json").read_bytes())["cutter"]
+    assert initial.name == f"hive-deployment_local-model-{suffix}-{cutter[:12]}"
     assert replay.parse_run(initial).model == "deployment/local-model"
     assert _run(graph, transcript) == initial
 
     monkeypatch.setenv("INTENT_ALIGNER_MODEL", "deployment:local-model")
     collision = _run(graph, transcript)
-    assert collision.name[:-12] == initial.name[:-12] and collision != initial
+    assert collision.name[:-25] == initial.name[:-25] and collision != initial
     monkeypatch.setenv("INTENT_ALIGNER_MODEL", "different")
     different = _run(graph, transcript)
     assert different != collision
@@ -754,6 +773,67 @@ def test_run_identity_includes_backend_exact_model_and_merged_bytes(
     assert (longer / snapshot.name).read_bytes() != original
     assert snapshot.read_bytes() == original
     assert _run(graph, transcript) == longer
+
+
+def test_rule_changes_isolate_resumable_build_files(
+    graph: Path, transcript: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker reads installed files even when the merged snapshot stays identical."""
+    package = tmp_path / "package"
+    (package / "rules").mkdir(parents=True)
+    code = package / "hook.py"
+    schema = package / "rules" / "schema.yaml"
+    code.write_bytes(b"first")
+    schema.write_bytes(b"first")
+    monkeypatch.setattr(hook, "__file__", str(code))
+    initial = _run(graph, transcript)
+    saved = initial / "digests.jsonl"
+    saved.write_bytes(b"previous output")
+    (package / "page.html").touch()
+    assert _run(graph, transcript) == initial
+    status = graph / "status.json"
+    cutters = {json.loads(status.read_bytes())["cutter"]}
+    runs = {initial}
+    for changed in (code, schema):
+        changed.write_bytes(b"second")
+        current = _run(graph, transcript)
+        cutter = json.loads(status.read_bytes())["cutter"]
+        assert cutter not in cutters and current not in runs
+        assert (current / f"claude-{SESSION}.jsonl").read_bytes() == (
+            initial / f"claude-{SESSION}.jsonl"
+        ).read_bytes()
+        assert not (current / saved.name).exists()
+        assert _run(graph, transcript) == current
+        cutters.add(cutter)
+        runs.add(current)
+    assert saved.read_bytes() == b"previous output"
+
+
+@pytest.mark.parametrize("command", ["compress", "extract"])
+def test_manual_build_checks_the_installed_cutter_before_loading_results(
+    graph: Path, transcript: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """A saved run.sh sets the child flag even when invoked outside the worker."""
+    from intent_aligner import compress, extract
+
+    run = _run(graph, transcript)
+    monkeypatch.chdir(run)
+    monkeypatch.setenv(hook.CHILD_ENV, "1")
+    hook.check_build_cutter()
+    monkeypatch.setattr(hook, "_cutter_digest", lambda: "different")
+    args = [command, f"claude-{SESSION}.jsonl", "--out", "output"]
+    if command == "extract":
+        args.extend(["--digests", "digests.jsonl", "--segments", "segments.jsonl"])
+    module = compress if command == "compress" else extract
+    monkeypatch.setattr(sys, "argv", args)
+    with (
+        patch.object(module, "conversation_units") as read,
+        pytest.raises(ValueError, match="cutter"),
+    ):
+        module.main()
+    read.assert_not_called()
+    monkeypatch.delenv(hook.CHILD_ENV)
+    hook.check_build_cutter()
 
 
 @pytest.mark.parametrize("backend", ["claude", "codex", "other"])

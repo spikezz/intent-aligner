@@ -28,6 +28,7 @@ import attrs
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 from intent_aligner.evidence import locate_quote
+from intent_aligner.hook import check_build_cutter
 from intent_aligner.intent import INTENT_SCHEMA, Intent
 from intent_aligner.llm import (
     CALL_SUBJECT,
@@ -562,6 +563,7 @@ def main() -> None:
         help="hive only: read the reply as a stream or as one block",
     )
     args = parser.parse_args()
+    check_build_cutter()
 
     items = _until(list(conversation_units(args.merged)), args.until)
     done = load_digests(args.out) if args.out.exists() else Digests()
