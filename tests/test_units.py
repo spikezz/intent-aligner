@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import doctest
 import json
+import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from intent_aligner import claude_cut, units
+from intent_aligner import claude_cut, turns, units
 from intent_aligner.claude_schema import SCHEMA
 from intent_aligner.corpus import TOOL_ROOT
 from intent_aligner.parts import record_line, unit_start, write_part
-from intent_aligner.turns import human_prompts
 from intent_aligner.units import (
     Observation,
     SystemRules,
@@ -115,19 +115,18 @@ def test_a_queued_message_holding_only_system_reminders_is_a_system_observation(
     assert item.text == "<system-reminder>ctx</system-reminder>", item.text
 
 
-def test_human_prompts_skips_a_record_holding_only_system_reminders(tmp_path: Path) -> None:
-    human = {"kind": "human"}
-    reminder = _claude_user("u1", "<system-reminder>ctx</system-reminder>", origin=human)
-    typed = _claude_user("u2", "<system-reminder>ctx</system-reminder>hi", origin=human)
-
-    image = {"type": "image", "source": {"type": "base64", "data": ""}}
-    image_only = _claude_user("u3", [image], origin=human)
-    two_blocks = _claude_user(
-        "u4", [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}], origin=human
+def test_relocated_between_messages_emits_no_unit(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        _claude_user("u1", "before"),
+        {"type": "relocated", "relocatedCwd": "/new project", "sessionId": "s"},
+        _claude_user("u2", "after"),
     )
 
-    records = _write(tmp_path, reminder, typed, image_only, two_blocks)
-    assert list(human_prompts(records)) == [typed, image_only, two_blocks]
+    assert _texts(list(claude_units(path))) == [
+        ("user_message", "before"),
+        ("user_message", "after"),
+    ]
 
 
 def test_new_cli_state_records_are_known(tmp_path: Path) -> None:
@@ -185,6 +184,62 @@ def _queued(prompt: str, **extra: Any) -> dict[str, Any]:
         "timestamp": "2026-01-01T00:00:00Z",
         "attachment": {"type": "queued_command", "prompt": prompt, **extra},
     }
+
+
+@pytest.fixture
+def prompt_session(tmp_path: Path) -> Path:
+    human = {"kind": "human"}
+    return _write(
+        tmp_path,
+        _claude_user("u1", "<system-reminder>ctx</system-reminder>", origin=human),
+        _claude_user("u2", "SDK prompt"),
+        _queued("queued prompt", origin=human),
+        _claude_user("u3", "host prompt", hostSaysNotTyped=True),
+        _claude_user("u4", "labelled prompt", origin=human),
+    )
+
+
+def test_human_prompts_follows_the_units_file(prompt_session: Path) -> None:
+    messages = list(turns.human_prompts(prompt_session))
+
+    assert messages == [
+        item for item in claude_units(prompt_session) if isinstance(item, UserMessage)
+    ]
+    assert [message.body for message in messages] == [
+        "SDK prompt",
+        "queued prompt",
+        "labelled prompt",
+    ]
+
+
+def test_turns_writes_the_indexed_user_message(
+    prompt_session: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "turn.json"
+    monkeypatch.setattr(
+        sys, "argv", ["turns", str(prompt_session), "--index", "1", "--out", str(out)]
+    )
+
+    turns.main()
+
+    messages = [item for item in claude_units(prompt_session) if isinstance(item, UserMessage)]
+    assert messages[1].queued and messages[1].body == "queued prompt"
+    assert out.read_text() == messages[1].model_dump_json(indent=2) + "\n"
+
+
+def test_turns_reports_the_user_message_count_for_an_invalid_index(
+    prompt_session: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "turn.json"
+    monkeypatch.setattr(
+        sys, "argv", ["turns", str(prompt_session), "--index", "3", "--out", str(out)]
+    )
+
+    with pytest.raises(SystemExit) as error:
+        turns.main()
+
+    assert error.value.code == f"{prompt_session} has 3 human prompts; --index 3 is out of range."
+    assert not out.exists()
 
 
 # Shapes seen in local sessions from CLI 2.0-2.1.358: -p and VS Code prompts, typed

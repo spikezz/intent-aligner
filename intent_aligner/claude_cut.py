@@ -14,7 +14,14 @@ from typing import Any
 import attrs
 
 from intent_aligner.claude_schema import EDIT_FIELDS, SCHEMA, question_notes, same_json
-from intent_aligner.claude_speech import LINE_NUMBER, UTTERANCES, Part, parts, rendered_text
+from intent_aligner.claude_speech import (
+    AUTHORS,
+    LINE_NUMBER,
+    UTTERANCES,
+    Part,
+    parts,
+    rendered_text,
+)
 from intent_aligner.claude_timeline import Timeline, scan, timeline_rows
 from intent_aligner.seeds import BERLIN
 from intent_aligner.units import (
@@ -884,6 +891,16 @@ def _emit(
                 record,
                 "system",
                 f"Message from {origin.get('name') or 'another Claude session'}:\n{text}",
+            )
+        elif kind == "host":
+            yield _observation(
+                record,
+                "system",
+                f"Message from the host application, not typed by a person:\n{text}",
+            )
+        elif kind in AUTHORS:
+            yield _observation(
+                record, "system", f"Text in the user's message written by {AUTHORS[kind]}:\n{text}"
             )
         elif kind == "task_notification":
             yield _observation(record, "task_notification", text if delivered else _UNSEEN + text)
