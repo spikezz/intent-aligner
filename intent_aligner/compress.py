@@ -43,13 +43,14 @@ from intent_aligner.llm import (
     qwen_tokens,
 )
 from intent_aligner.units import (
-    SPEAKER_NAMES,
     Item,
     Observation,
     Speech,
     ToolCall,
     UserMessage,
+    UserSignal,
     conversation_units,
+    speaker_label,
 )
 from intent_aligner.window import (
     DIGEST_ADAPTER,
@@ -90,7 +91,7 @@ CALL_SYSTEM_PROMPT = """\
 """
 
 RESULT_SYSTEM_PROMPT = """\
-你在压缩工具结果、系统推送或任务通知，让后面读对话的人不看原文也知道它说了什么。工具结果前的 <调用> 是产生它的那次调用，包括意图和原文。<结果> 是观测的原文；结果太长时，<结果> 只是其中一段，会注明是第几段。
+你在压缩工具结果、系统推送或任务通知，让后面读对话的人不看原文也知道它说了什么。工具结果前的 <调用> 给出 AI 的意图和调用原文。若有 <用户修改>，用户改动提议后才批准，理解结果时以修改后的内容为准。<结果> 是观测的原文；结果太长时，<结果> 只是其中一段，会注明是第几段。
 
 回答 summary：<结果> 说了什么，一句话。只保留这个结论直接依据的具体信息，例如决定结论的数值、状态、报错的关键原文；其余细节归纳进结论，不逐项列出。
 """
@@ -173,10 +174,22 @@ def compress_conversation(
         for item in items
         if isinstance(item, Observation) and item.origin == "tool_result"
     }
+    corrections = {
+        item.tool_use_id: item.text
+        for item in items
+        if isinstance(item, UserSignal) and item.signal == "correction"
+    }
     pending = results.keys() - done.results.keys()
     jobs: list[Callable[[], list[Digest]]] = [
         partial(
-            _compress_pair, item, results.get(item.tool_use_id), done, ask_call, ask_result, count
+            _compress_pair,
+            item,
+            results.get(item.tool_use_id),
+            corrections.get(item.tool_use_id),
+            done,
+            ask_call,
+            ask_result,
+            count,
         )
         for item in items
         if isinstance(item, ToolCall)
@@ -217,6 +230,7 @@ def _run_jobs(
 def _compress_pair(
     call: ToolCall,
     result: Observation | None,
+    correction: str | None,
     done: Digests,
     ask_call: Ask,
     ask_result: Ask,
@@ -231,6 +245,16 @@ def _compress_pair(
         made.append(digest)
     if result is not None and call.tool_use_id not in done.results:
         head = f"<调用>\n意图：{digest.purpose}\n原文：\n{call.text}\n</调用>\n\n"
+        if correction:
+            context = f"<用户修改>\n{correction}\n</用户修改>\n\n"
+            if _result_room(head + context, count) >= MIN_RESULT_ROOM:
+                head += context
+            else:
+                head = f"<调用>\n意图：{digest.purpose}\n</调用>\n\n"
+                if _result_room(head + context, count) >= MIN_RESULT_ROOM:
+                    head += context
+                else:
+                    head += "<用户修改>用户修改提议后才批准，原文过长，详见用户修改信号。</用户修改>\n\n"
         made.append(_compress_result(result, head, ask_result, count))
     return made
 
@@ -260,10 +284,14 @@ def _compress_push(item: Observation, ask: Ask, count: Count) -> list[Digest]:
     return [_compress_result(item, f"【{label}】\n", ask, count)]
 
 
+def _result_room(head: str, count: Count) -> int:
+    return PROMPT_BUDGET - count(RESULT_SYSTEM_PROMPT) - count(head) - FEEDBACK_ROOM - LABEL_ROOM
+
+
 def _compress_result(
     item: Observation, head: str, ask: Ask, count: Count
 ) -> ResultDigest | PushedDigest:
-    room = PROMPT_BUDGET - count(RESULT_SYSTEM_PROMPT) - count(head) - FEEDBACK_ROOM - LABEL_ROOM
+    room = _result_room(head, count)
     if room < MIN_RESULT_ROOM:
         raise LLMError(
             f"Observation {item.digest_key} leaves {room:,} tokens for each chunk of its result, "
@@ -323,8 +351,8 @@ def _speech_block(speech: Speech | None, count: Count) -> str:
     if speech is None:
         return ""
     text = speech.body + "".join(f"\n[图片] {path}" for path in speech.images)
-    queued = isinstance(speech, UserMessage) and speech.queued
-    label = f"（{SPEAKER_NAMES[speech.speaker]}）" + ("（AI 工作时发出）" if queued else "")
+    queued = isinstance(speech, UserMessage) and speech.queued and speech.delivered
+    label = f"（{speaker_label(speech)}）" + ("（AI 工作时发出）" if queued else "")
     if count(text) > MESSAGE_ROOM:
         text, label = chunks(text, MESSAGE_ROOM, count)[0], f"{label}（太长，只保留开头）"
     return f"<发言>{label}\n{text}\n</发言>\n"

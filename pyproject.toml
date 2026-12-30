@@ -34,7 +34,15 @@ build-backend = "setuptools.build_meta"
 packages = ["intent_aligner"]
 
 [tool.setuptools.package-data]
-intent_aligner = ["py.typed", "replay.html", "vendor/*.js"]
+intent_aligner = [
+    "py.typed",
+    "claude_schema.yaml",
+    "replay.html",
+    "join.html",
+    "graph_layout.js",
+    "undo.js",
+    "vendor/*.js",
+]
 
 # ================================================================
 # Ruff

@@ -11,7 +11,13 @@ const COL_GAP = 170, BOW_CLEAR = 24, ROW_GAP = 18, KINDS = ["I", "A", "S", "G", 
 const INTENT_KINDS = {user: "I", ai: "A", system: "S"};
 const KIND_NAMES = {I: "用户意图", A: "AI 意图", S: "系统意图", G: "聚合", O: "观测"};
 const kindOf = n => n.type === "intent" ? INTENT_KINDS[n.actor] : n.type === "aggregate" ? "G" : "O";
+function nodeDetails(n) {
+  const calls = n.approved_tool_use_ids;
+  return (n.label ?? "") + (calls?.length ? "\n用户已批准的调用\n" + calls.join("\n") : "");
+}
 function nodeKindName(n) {
+  if (n.type === "aggregate" && n.approved_tool_use_ids?.length)
+    return "聚合 · 已批准 " + n.approved_tool_use_ids.length;
   if (n.type === "aggregate_observation") return n.aggregate + " 的观测";
   if (n.type === "observation") {
     if (n.source.tool_use_id) return "工具结果";

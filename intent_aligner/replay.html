@@ -375,7 +375,9 @@ document.getElementById("meta").innerHTML =
   `运行目录 ${esc(PAGE.directory)}<br>对话 ${esc(PAGE.merged)}<br>模型 ${esc(PAGE.backend)} / ${esc(PAGE.model)} · ` +
   "调用来自 calls.jsonl" +
   Object.entries(calls.reduce((m, c) => (c.origin && (m[c.origin] = (m[c.origin] ?? 0) + 1), m), {}))
-    .map(([dir, n]) => `<br>其中 ${n} 次调用由运行目录 ${esc(dir)} 发出，这次运行沿用了它写出的结果`).join("");
+    .map(([dir, n]) => `<br>其中 ${n} 次调用由运行目录 ${esc(dir)} 发出，这次运行沿用了它写出的结果`).join("") +
+  Object.entries(PAGE.empty_relays).map(([round, [sender, envelope]]) =>
+    `<details class="more"><summary>第 ${round} 轮 · ${esc(sender)} · 正文为空，查看转发封装</summary><pre>${esc(envelope)}</pre></details>`).join("");
 
 (function summary() {
   const picks = [];
@@ -793,7 +795,9 @@ function drawHead(f, job) {
       : a?.topic ? `它的 topic ${a.topic} 由代码直接确定，没有需要模型判断的内容。` : "它不属于任何 topic，代码直接写下空记录。")}</div>`;
   }
   $("freason").insertAdjacentHTML("afterbegin", reviewBanner(job, current));
-  $("unit").innerHTML = unitHtml(c, job);
+  $("unit").innerHTML = unitHtml(c, job) + (job?.envelope
+    ? `<details class="more"><summary>查看转发封装原文</summary><pre>${esc(job.envelope)}</pre></details>`
+    : "");
 }
 
 function unitHtml(c, job) {
@@ -1298,7 +1302,7 @@ function frameGraph(record, header, reply, ask, prompt, verdict) {
     if (!Object.keys(nodes).length) return;
     group("topic:" + topic, `${topic} ${PAGE.topics[topic] ?? titles.get(topic) ?? ""}`);
     for (const [id, n] of Object.entries(nodes))
-      node(id, nameOf(id, n), n.label, n.label ?? "", "topic:" + topic,
+      node(id, nameOf(id, n), n.label, nodeDetails(n), "topic:" + topic,
         [extra(id), candidates.has(id) ? "hot" : "", isDone(id, n) ? "done" : ""].join(" "), cssVar("--" + kindOf(n)), kindOf(n));
   }
   /* An aggregate's observation names its aggregate in a field, not through an edge; the page draws that tie

@@ -12,7 +12,7 @@ import pytest
 from intent_aligner import compress
 from intent_aligner.compress import compress_conversation, summarize_trajectory
 from intent_aligner.llm import TRUNCATED_FEEDBACK, Ask, LLMError, ThinkingCapped, TruncatedReply
-from intent_aligner.units import Item, Observation
+from intent_aligner.units import Item, Observation, Relay, UserSignal
 from intent_aligner.window import (
     PROMPT_BUDGET,
     CallDigest,
@@ -291,3 +291,38 @@ def test_a_large_notification_uses_the_result_chunker() -> None:
     assert all(len(p) < PROMPT_BUDGET and "任务通知" in p for p in prompts)
     assert sum(p.count("x") for p in prompts) == len(notice.text)
     assert digests.result(notice).summaries == [str(i + 1) for i in range(len(prompts))]
+
+
+def test_result_compression_uses_the_correction_without_changing_the_proposal() -> None:
+    call = _call("c1").model_copy(update={"name": "Write", "text": "Write:\ncontent: draft"})
+    signal = UserSignal(
+        source=_source("s"), signal="correction", text="Final: green", tool_use_id="c1"
+    )
+    calls = _Script(_call_answer("<调用>\nWrite:"))
+    results = _Script(_result_answer(""))
+    done = Digests()
+    _run([call, signal, _result("c1")], done, calls, results)
+    assert "green" not in calls.prompts[0]
+    assert "<用户修改>\nFinal: green\n</用户修改>" in results.prompts[0]
+    assert render_items([signal], 0, 1, done, []) == "【用户修改】\nFinal: green"
+
+
+def test_relay_label_reaches_trajectory_compression_without_the_envelope() -> None:
+    relay = Relay(via="plugin:telegram:telegram", sender="Sam", envelope="<channel hidden>")
+    speech = _user("u", "start").model_copy(update={"relay": relay})
+    rounds = _Script(_round_answer(""))
+    summarize_trajectory(speech, ["step"], rounds, len, "demo")
+    assert "用户，经 telegram 转达，发送者 Sam" in rounds.prompts[0]
+    assert "start" in rounds.prompts[0] and "hidden" not in rounds.prompts[0]
+
+
+def test_oversize_correction_stays_in_the_window_and_the_result_still_compresses() -> None:
+    signal = UserSignal(
+        source=_source("s"), signal="correction", text="a" * PROMPT_BUDGET, tool_use_id="c1"
+    )
+    results = _Script(_result_answer(""))
+    done = Digests()
+    _run([_call("c1"), signal, _result("c1")], done, _call_answer, results)
+    assert "原文过长" in results.prompts[0]
+    assert "c1" in done.results
+    assert render_items([signal], 0, 1, done, []) == "【用户修改】\n" + signal.text

@@ -21,7 +21,6 @@ from intent_aligner.intent import Intent
 from intent_aligner.jsonl import checkpoint_lines
 from intent_aligner.llm import HIVE_THINKING_BUDGET
 from intent_aligner.units import (
-    SPEAKER_NAMES,
     Item,
     Observation,
     Segmentable,
@@ -29,6 +28,7 @@ from intent_aligner.units import (
     SystemRules,
     ToolCall,
     UserSignal,
+    speaker_label,
 )
 
 # The smaller slot of qwen38-27b-pool-medium: pc-qwen38-np5 gives each slot 36,864 tokens,
@@ -240,7 +240,15 @@ def displayed_source(index: int, item: Item, digests: Digests) -> tuple[str, Sou
             item.origin
         ]
         return label, SourceText(index, "d", " ".join(digests.result(item).summaries))
-    label = "用户信号" if isinstance(item, UserSignal) else SPEAKER_NAMES[item.speaker]
+    if isinstance(item, UserSignal):
+        label = {
+            "approval": "用户批准",
+            "correction": "用户修改",
+            "rejection": "用户拒绝",
+            "interrupt": "用户中断",
+        }[item.signal]
+    else:
+        label = speaker_label(item)
     return label, SourceText(index, "r", raw_text(item))
 
 
@@ -298,7 +306,7 @@ def render_following(items: Sequence[Item], index: int, digests: Digests, count:
 
 
 def is_tool_record(item: Item) -> bool:
-    """A tool call or its result; a rejection is the user's and is not one."""
+    """Return whether an item is tool work. User signals stay verbatim in the window."""
     return isinstance(item, ToolCall) or _is_tool_result(item)
 
 

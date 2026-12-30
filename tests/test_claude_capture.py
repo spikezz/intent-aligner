@@ -1,0 +1,857 @@
+"""Synthetic Claude transcripts covering attribution, lookahead and preservation."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from intent_aligner import claude, corpus
+from intent_aligner.claude_schema import unclassified
+from intent_aligner.jsonl import Record, read_jsonl
+from intent_aligner.merge import Source, merge
+from intent_aligner.parts import record_line, write_part
+from intent_aligner.seeds import SessionSeed
+from intent_aligner.units import (
+    AIText,
+    Observation,
+    Relay,
+    SystemRules,
+    ToolCall,
+    UserMessage,
+    UserSignal,
+    claude_units,
+    speaker_label,
+)
+from intent_aligner.window import Digests, raw_text, round_entry
+from tests.test_units import _attachment, _claude_user, _queued, _system, _texts, _write
+
+type Row = dict[str, Any]
+
+
+def _assistant(*blocks: Row, uuid: str = "a", model: str = "demo", **fields: Any) -> Row:
+    return {
+        **_claude_user(uuid, ""),
+        "type": "assistant",
+        "message": {"model": model, "content": list(blocks)},
+        **fields,
+    }
+
+
+def _call(name: str, **args: Any) -> Row:
+    return _assistant({"type": "tool_use", "id": "tx", "name": name, "input": args})
+
+
+def _result(text: str, **fields: Any) -> Row:
+    return _claude_user(
+        "r", [{"type": "tool_result", "tool_use_id": "tx", "content": text}], **fields
+    )
+
+
+def _text(text: str) -> Row:
+    return {"type": "text", "text": text}
+
+
+def _queue(op: str, text: str = "") -> Row:
+    return {"type": "queue-operation", "sessionId": "s", "operation": op, "content": text}
+
+
+_ACCEPT = {"source": "user_temporary", "decision": "accept"}
+
+
+def test_answers_are_verbatim_and_the_result_stays_paired(tmp_path: Path) -> None:
+    reply = _result(
+        "rendered answers",
+        toolUseResult={"answers": {"A?": 'X\n"Y"', "B?": "Z"}},
+        permissionDecision=_ACCEPT,
+    )
+    _, ack, answer = claude_units(_write(tmp_path, _call("AskUserQuestion"), reply))
+    assert isinstance(ack, Observation) and ack.tool_use_id == "tx"
+    assert ack.text == "The user answered in the following message."
+    assert (
+        isinstance(answer, UserMessage)
+        and answer.body == '问题：A?\n回答：X\n"Y"\n\n问题：B?\n回答：Z'
+    )
+
+
+def test_legacy_question_without_answers_preserves_result(tmp_path: Path) -> None:
+    _, reply = claude_units(
+        _write(
+            tmp_path, _call("AskUserQuestion"), _result("incomplete", permissionDecision=_ACCEPT)
+        )
+    )
+    assert isinstance(reply, Observation) and reply.text == "incomplete"
+
+
+_REJECT = (
+    "The user doesn't want to proceed with this tool use. The following is what the user said:\n"
+)
+
+
+@pytest.mark.parametrize("suffix", ["", "\n\nNote: retry later"])
+def test_rejection_words_leave_the_template(tmp_path: Path, suffix: str) -> None:
+    signal, words = claude_units(_write(tmp_path, _result(_REJECT + "wait\nhere" + suffix)))
+    assert isinstance(signal, UserSignal) and signal.signal == "rejection"
+    assert "wait" not in signal.text and suffix.strip() in signal.text
+    assert isinstance(words, UserMessage) and words.body == "wait\nhere"
+
+
+def test_partial_clarification_only_moves_supplied_answers(tmp_path: Path) -> None:
+    template = 'The user wants to clarify these questions.\n- "Color?"\n  Answer: blue\n- "Shape?"\n  (No answer provided)'
+    signal, words = claude_units(_write(tmp_path, _result(_REJECT + template)))
+    assert isinstance(signal, UserSignal) and "blue" not in signal.text
+    assert isinstance(words, UserMessage) and words.body == "问题：Color?\n回答：blue"
+
+
+@pytest.mark.parametrize(
+    ("text", "flags", "signal"),
+    [
+        ("User denied this tool use.", {}, "rejection"),
+        (_REJECT, {"toolDenialKind": "cancelled"}, "interrupt"),
+        (_REJECT, {"interruptedBySendNow": True}, "interrupt"),
+        ("Claude in Chrome tool call aborted", {"toolDenialKind": "interrupted"}, "interrupt"),
+        ("Interrupted by classifier", {"toolDenialKind": "interrupted"}, None),
+        ("Claude in Chrome tool call aborted", {}, None),
+    ],
+)
+def test_interrupt_conditions(tmp_path: Path, text: str, flags: Row, signal: str | None) -> None:
+    (item,) = claude_units(_write(tmp_path, _result(text, **flags)))
+    if signal:
+        assert isinstance(item, UserSignal) and item.signal == signal and item.tool_use_id == "tx"
+    else:
+        assert isinstance(item, Observation)
+
+
+@pytest.mark.parametrize("queued", [True, False])
+def test_bash_abort_depends_on_next_user_input(tmp_path: Path, queued: bool) -> None:
+    abort = _result(
+        "Error: Command was aborted before completion", toolUseResult={"interrupted": True}
+    )
+    prompt = _claude_user("next", "go", promptSource="queued" if queued else "typed")
+    _, item, _, speech = claude_units(
+        _write(tmp_path, _call("Bash"), abort, _attachment("date", date="Monday"), prompt)
+    )
+    assert isinstance(item, UserSignal if queued else Observation)
+    assert isinstance(speech, UserMessage) and speech.queued == queued
+
+
+def test_stopped_call_and_harness_marker_are_one_interrupt(tmp_path: Path) -> None:
+    result = _result(_REJECT, toolCallEnded="stopped_during_run")
+    marker = _claude_user("m", [_text("[Request interrupted by user]")])
+    (signal,) = claude_units(_write(tmp_path, result, marker))
+    assert (
+        isinstance(signal, UserSignal)
+        and signal.signal == "interrupt"
+        and signal.tool_use_id == "tx"
+    )
+
+
+@pytest.mark.parametrize("plan", [False, True])
+def test_explicit_approval_is_alongside_the_tool_result(tmp_path: Path, plan: bool) -> None:
+    call = _call("ExitPlanMode", plan="build") if plan else _call("Write")
+    result = (
+        _result("User has approved your plan.", toolUseResult={"plan": "build"})
+        if plan
+        else _result("saved", permissionDecision=_ACCEPT)
+    )
+    _, signal, obs = claude_units(_write(tmp_path, call, result))
+    assert (
+        isinstance(signal, UserSignal)
+        and signal.signal == "approval"
+        and signal.tool_use_id == "tx"
+    )
+    assert isinstance(obs, Observation) and obs.tool_use_id == "tx"
+
+
+def test_config_accept_is_automatic(tmp_path: Path) -> None:
+    (obs,) = claude_units(
+        _write(
+            tmp_path, _result("ok", permissionDecision={"source": "config", "decision": "accept"})
+        )
+    )
+    assert isinstance(obs, Observation)
+
+
+@pytest.mark.parametrize("system", [False, True])
+def test_command_and_clean_output(tmp_path: Path, system: bool) -> None:
+    def command(key: str, text: str) -> Row:
+        return _system("local_command", key, content=text) if system else _claude_user(key, text)
+
+    path = _write(
+        tmp_path,
+        command("a", "<command-name>/style</command-name><command-args>small</command-args>"),
+        command("b", "<local-command-stdout>\x1b[31mred\x1b[0m</local-command-stdout>"),
+        command("c", "<local-command-stdout> </local-command-stdout>"),
+    )
+    assert _texts(list(claude_units(path))) == [
+        ("user_message", "/style small"),
+        ("observation", "red"),
+    ]
+
+
+def test_unknown_command_and_last_prompt(tmp_path: Path) -> None:
+    shell = {"type": "last-prompt", "sessionId": "s", "lastPrompt": "! whoami"}
+    path = _write(
+        tmp_path,
+        _system("informational", "a", content="Unknown command: /demo"),
+        _system("informational", "b", content="Args from unknown skill: hi"),
+        shell,
+        shell,
+        {**shell, "lastPrompt": "! pwd"},
+        _claude_user("c", "<bash-input>pwd</bash-input>"),
+    )
+    assert _texts(list(claude_units(path))) == [
+        ("user_message", "/demo hi"),
+        ("user_message", "! whoami"),
+        ("user_message", "<bash-input>pwd</bash-input>"),
+    ]
+
+
+@pytest.mark.parametrize("op", ["remove", "dequeue", "popAll"])
+def test_queue_fallback_is_addressable_across_parts(tmp_path: Path, op: str) -> None:
+    path = _write(tmp_path, _queue("enqueue", "line"), _queue(op), name="claude-demo.jsonl")
+    (item,) = claude_units(path)
+    assert isinstance(item, UserMessage) and item.queued and item.delivered == (op == "remove")
+    assert ("AI 未收到" in round_entry(item, Digests())) == (op != "remove")
+    assert record_line(path, item.source.uuid) == 1
+    part = write_part(path, 1, None, item.source.uuid, tmp_path / "part", None, "test")
+    assert list(claude_units(part)) == [item] and record_line(part, item.source.uuid) == 0
+
+
+def test_fifo_distinct_queued_deliveries_and_notifications(tmp_path: Path) -> None:
+    task = "<task-notification>finished</task-notification>"
+    path = _write(
+        tmp_path,
+        _queue("enqueue", "one"),
+        _queue("enqueue", "two"),
+        _queue("dequeue"),
+        _claude_user("u", "one", promptSource="queued"),
+        _queue("remove"),
+        _queue("enqueue", task),
+        _queue("remove"),
+    )
+    first, second, notification = claude_units(path)
+    assert isinstance(first, UserMessage) and first.body == "one" and first.queued
+    assert isinstance(second, UserMessage) and second.body == "two" and second.delivered
+    assert isinstance(notification, Observation) and notification.origin == "task_notification"
+
+
+def test_later_attachment_takes_priority_over_queue_copy(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        _queue("enqueue", "hi there"),
+        _queue("remove"),
+        _queued("hi\nthere") | {"rendered": [{"content": "harness"}]},
+    )
+    (item,) = claude_units(path)
+    assert isinstance(item, UserMessage) and item.body == "hi\nthere" and item.queued
+
+
+@pytest.mark.parametrize("as_blocks", [False, True])
+def test_aside_only_merges_the_question_and_answer_in_time_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, as_blocks: bool
+) -> None:
+    projects = tmp_path / "projects"
+    folder = projects / "sample"
+    aside = folder / "demo" / "subagents"
+    aside.mkdir(parents=True)
+
+    def at(row: Row, second: int) -> Row:
+        return {**row, "timestamp": f"2026-01-01T00:00:0{second}Z", "sessionId": "demo"}
+
+    _write(
+        folder,
+        at(_claude_user("a", "start"), 1),
+        at(_claude_user("b", "middle"), 3),
+        name="demo.jsonl",
+    )
+    question = "<system-reminder>aside</system-reminder>Question?"
+    _write(
+        aside,
+        at(_claude_user("old", "copy", isSidechain=True), 1),
+        at(
+            _claude_user("u", [_text(question)] if as_blocks else question, isSidechain=True),
+            2,
+        ),
+        at(_assistant(_text("Answer."), uuid="r", isSidechain=True), 4),
+        at(_result("no tool"), 5),
+        name="agent-aside_question-demo.jsonl",
+    )
+    monkeypatch.setattr(claude, "CLAUDE_PROJECTS", projects)
+    monkeypatch.setattr(corpus, "TOOL_ROOT", tmp_path)
+    index = corpus.build(
+        [SessionSeed(platform="claude", session="demo", intent_start=datetime(2026, 1, 1))],
+        tmp_path / "corpus",
+    )
+    assert _texts(list(claude_units(tmp_path / index.conversations[0].merged_file))) == [
+        ("user_message", "start"),
+        ("user_message", "Question?"),
+        ("user_message", "middle"),
+        ("ai_text", "Answer."),
+    ]
+
+
+def test_synthetic_replies_errors_and_filler(tmp_path: Path) -> None:
+    replies = [
+        _assistant(_text(t), uuid=str(i), model="<synthetic>", isApiErrorMessage=i == 2)
+        for i, t in enumerate(("fragment", "No response requested.", "error"))
+    ]
+    partial, filler, error = claude_units(_write(tmp_path, *replies))
+    assert (
+        isinstance(partial, AIText)
+        and isinstance(filler, Observation)
+        and isinstance(error, Observation)
+    )
+
+
+@pytest.mark.parametrize("tool", ["CronCreate", "ScheduleWakeup"])
+def test_only_a_preceding_matching_schedule_is_cited(tmp_path: Path, tool: str) -> None:
+    path = _write(
+        tmp_path,
+        _claude_user("u", "wake", isMeta=True),
+        _call(tool, prompt="wake"),
+        _claude_user("v", "wake", isMeta=True),
+    )
+    before, _, after = claude_units(path)
+    assert isinstance(before, Observation) and before.text == "wake"
+    assert isinstance(after, Observation) and "tx" in after.text and "wake" not in after.text
+
+
+def test_compaction_carries_a_scheduled_reference(tmp_path: Path) -> None:
+    carry = _attachment("session_cron_carry", "b", tasks=[], wakeup={"prompt": "make tea"})
+    _, note = claude_units(_write(tmp_path, _call("ScheduleWakeup", prompt="make tea"), carry))
+    assert isinstance(note, Observation) and "tx" in note.text and "make tea" not in note.text
+
+
+def test_repeated_summaries_and_read_metadata(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        _claude_user("u", "summary", isCompactSummary=True),
+        _system("away_summary", content="summary"),
+        _attachment("plan_file_reference", planContent="plan"),
+        _assistant({"type": "thinking", "thinking": "partial"}, model="<synthetic>"),
+        _claude_user("i", [{"type": "image", "source": {}}], isMeta=True),
+        _claude_user("d", [{"type": "document", "source": {}}], isMeta=True),
+        _claude_user("n", "[Image: original 1x1]", isMeta=True),
+        _claude_user("c", "<local-command-caveat>fixed</local-command-caveat>", isMeta=True),
+    )
+    assert list(claude_units(path)) == []
+
+
+def test_peer_sender_comes_from_origin(tmp_path: Path) -> None:
+    origin = {"kind": "peer", "name": "Other"}
+    items = list(
+        claude_units(
+            _write(
+                tmp_path,
+                _claude_user("u", "hi", origin=origin, isMeta=True),
+                _queued("hello", origin=origin),
+            )
+        )
+    )
+    assert len(items) == 2 and all(isinstance(i, Observation) and "Other" in i.text for i in items)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "auto_mode",
+        "auto_mode_exit",
+        "auto_mode_rules",
+        "plan_mode",
+        "plan_mode_exit",
+        "plan_mode_reentry",
+        "remote_session_change",
+        "critical_system_reminder",
+        "bash_output_audience_note",
+        "mcp_instructions_delta",
+    ],
+)
+def test_rules_use_every_rendered_block(tmp_path: Path, kind: str) -> None:
+    row = _attachment(kind) | {
+        "rendered": [
+            {"content": '<system-reminder id="abc"># Demo\nFirst'},
+            {"content": [_text("Second</system-reminder>")]},
+        ]
+    }
+    (rule,) = claude_units(_write(tmp_path, row))
+    assert (
+        isinstance(rule, SystemRules)
+        and rule.heading == "Demo"
+        and rule.body == "# Demo\nFirst\nSecond"
+    )
+
+
+def test_verbatim_rule_and_only_new_framing(tmp_path: Path) -> None:
+    def rule(key: str) -> Row:
+        return _attachment(
+            "instructions", key, files=[{"path": "guide", "content": "# Priority\nCheck.\n"}]
+        ) | {
+            "rendered": [
+                {
+                    "content": [
+                        _text("<system-reminder>Read first."),
+                        _text("# Priority\nCheck.\n"),
+                        _text("End.</system-reminder>"),
+                    ]
+                }
+            ]
+        }
+
+    items = list(claude_units(_write(tmp_path, rule("a"), rule("b"))))
+    assert _texts(items) == [
+        ("system_rules", "# Priority\nCheck.\n"),
+        ("observation", "Read first."),
+        ("observation", "End."),
+    ]
+
+
+def test_cross_source_rule_deduplication(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        _call("Skill", skill="demo"),
+        _claude_user("u", "# Rules\nOne.", isMeta=True, sourceToolUseID="tx"),
+        _attachment("invoked_skills", "b", skills=[{"name": "other", "content": "# Rules\nOne."}]),
+        _attachment("prompt_snapshot", "c", systemPrompt=["# Rules\nOne.", "# More\nTwo."]),
+    )
+    rules = [i for i in claude_units(path) if isinstance(i, SystemRules)]
+    assert [(r.name, r.heading, r.body) for r in rules] == [
+        ("demo", "Rules", "# Rules\nOne."),
+        ("systemPrompt", "More", "# More\nTwo."),
+    ]
+    assert rules[-1].source.uuid == "c#rule-2"
+
+
+def test_prompt_prefix_and_request_shape_share_sections(tmp_path: Path) -> None:
+    snapshot = _attachment("prompt_snapshot", cliPrefix="Help.", systemPrompt=["Be clear."])
+    request = {
+        "type": "api-request-shape",
+        "sessionId": snapshot["sessionId"],
+        "shape": {"system": [_text("Help."), _text("Be precise.")]},
+    }
+    assert _texts(list(claude_units(_write(tmp_path, snapshot, request)))) == [
+        ("system_rules", "Help."),
+        ("system_rules", "Be clear."),
+        ("system_rules", "Be precise."),
+    ]
+
+
+def test_companion_keeps_first_and_counts_changes(tmp_path: Path) -> None:
+    counts: Counter[str] = Counter()
+    path = _write(
+        tmp_path,
+        _attachment("companion_intro", "a", name="A"),
+        _attachment("companion_intro", "b", name="B"),
+    )
+    (first,) = claude_units(path, counts)
+    assert isinstance(first, Observation) and "name: A" in first.text
+    assert counts == {"companion_intro": 1}
+
+
+def test_environment_ignores_only_working_directory(tmp_path: Path) -> None:
+    def env(key: str, platform: str) -> Row:
+        return _attachment(
+            "environment", key, snapshot={"workingDirectory": key, "platform": platform}
+        ) | {"rendered": [{"content": key}]}
+
+    assert _texts(
+        list(claude_units(_write(tmp_path, env("A", "x"), env("B", "x"), env("C", "y"))))
+    ) == [("observation", "A"), ("observation", "C")]
+
+
+def test_file_first_content_and_prior_call_citations(tmp_path: Path) -> None:
+    def file(key: str, path: str) -> Row:
+        return _attachment("file", key, filename=path, content="old") | {
+            "rendered": [{"content": "header"}, {"content": "body"}]
+        }
+
+    path = _write(
+        tmp_path,
+        _call("Read", file_path="a.md"),
+        file("x", "a.md"),
+        file("y", "b.md"),
+        file("z", "b.md"),
+    )
+    _, a, b, c = claude_units(path)
+    assert (
+        isinstance(a, Observation) and "a.md" in a.text and "tx" in a.text and "body" not in a.text
+    )
+    assert isinstance(b, Observation) and b.text == "header\nbody"
+    assert (
+        isinstance(c, Observation) and "b.md" in c.text and "y." in c.text and "body" not in c.text
+    )
+
+
+@pytest.mark.parametrize("kind", ["compact_file_reference", "task_status", "edited_text_file"])
+def test_nonconsecutive_event_repeats(tmp_path: Path, kind: str) -> None:
+    def event(key: str, text: str) -> Row:
+        return _attachment(kind, key) | {"rendered": [{"content": text}]}
+
+    assert _texts(
+        list(
+            claude_units(
+                _write(tmp_path, event("a", "first"), event("b", "next"), event("c", "first"))
+            )
+        )
+    ) == [("observation", "first"), ("observation", "next")]
+
+
+def test_deferred_tools_incrementally(tmp_path: Path) -> None:
+    def tools(key: str, names: str) -> Row:
+        return _attachment(
+            "deferred_tools_record",
+            key,
+            entries=[{"name": n, "description": "demo"} for n in names],
+        )
+
+    _, second = claude_units(_write(tmp_path, tools("x", "ab"), tools("y", "bc"), tools("z", "ac")))
+    assert (
+        isinstance(second, Observation)
+        and "c: demo" in second.text
+        and "b: demo" not in second.text
+    )
+
+
+@pytest.mark.parametrize("met", [False, True])
+def test_goal_verdict_looks_ahead(tmp_path: Path, met: bool) -> None:
+    verdict = _attachment("goal_status", condition="build", reason="result", met=met)
+    feedback = _claude_user("f", "Stop hook feedback: result", isMeta=True)
+    items = list(claude_units(_write(tmp_path, verdict, feedback)))
+    assert sum(isinstance(i, Observation) and "goal_status" in i.text for i in items) == int(met)
+
+
+def test_notices_hook_errors_and_untimed_state(tmp_path: Path) -> None:
+    mode = {"type": "permission-mode", "sessionId": "s", "permissionMode": "default"}
+    title = {"type": "custom-title", "sessionId": "s", "customTitle": "Example"}
+    path = _write(
+        tmp_path,
+        mode,
+        mode,
+        {**mode, "permissionMode": "plan"},
+        title,
+        title,
+        _system("informational", "n", content="notice"),
+        _system("stop_hook_summary", "h", hookErrors=["error A", "error B"]),
+        _attachment("hook_system_message", content="hint"),
+    )
+    items = list(claude_units(path))
+    assert len(items) == 7 and len({i.source.uuid for i in items}) == 7
+    assert all(isinstance(i, Observation) and "Not seen by the AI" in i.text for i in items)
+    assert [record_line(path, i.source.uuid) for i in items] == [0, 2, 3, 5, 6, 6, 7]
+
+
+def test_unique_refusal_explanation(tmp_path: Path) -> None:
+    def refusal(key: str, reason: str) -> Row:
+        row = _assistant(uuid=key)
+        row["message"]["stop_details"] = {"explanation": reason}
+        return row
+
+    path = _write(
+        tmp_path,
+        refusal("a", "one"),
+        refusal("b", "two"),
+        _system("model_refusal_no_fallback", content="", apiRefusalExplanation="two"),
+    )
+    assert _texts(list(claude_units(path))) == [
+        ("observation", "[Not seen by the AI] one"),
+        ("observation", "two"),
+    ]
+
+
+def test_damage_and_nul_salvage_survive_merge(tmp_path: Path) -> None:
+    raw = tmp_path / "s.jsonl"
+    raw.write_bytes(
+        b"\x00\x00"
+        + json.dumps(_claude_user("a", "first")).encode()
+        + b'\n{"type":"assistant","message":\n{"type":"user","lost":'
+        + json.dumps(_claude_user("b", "last")).encode()
+        + b"\n"
+    )
+    first = next(read_jsonl(raw))
+    assert isinstance(first, Record) and first.salvaged
+    merged = tmp_path / "claude-demo.jsonl"
+    result = merge([Source(session_id="s", path=raw, label=raw.name)], merged, claude.copy_key)
+    assert result.records == 4 and result.salvaged == 2 and len(result.damage) == 2
+    items = list(claude_units(raw))
+    assert list(claude_units(merged)) == items
+    assert len({i.source.uuid for i in items}) == 4
+    for i, kind in enumerate(("assistant", "user"), 1):
+        item = items[i]
+        assert isinstance(item, Observation) and "missing" in item.text and kind in item.text
+        assert record_line(merged, item.source.uuid) == i
+
+
+def test_pending_images_survive_meta_and_local_output(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        _attachment("goal_status", condition="draft", met=False, sentinel=True),
+        _claude_user("o", "<local-command-stdout>ok</local-command-stdout>"),
+        _claude_user("m", "context", isMeta=True),
+        _claude_user("i", "[Image: source: /demo.png]", isMeta=True),
+    )
+    message, _, _ = claude_units(path)
+    assert isinstance(message, UserMessage) and message.images == ("/demo.png",)
+
+
+def test_mixed_result_precedes_queued_input(tmp_path: Path) -> None:
+    row = _result("output")
+    row["message"]["content"].append(_text("new input"))
+    result, message = claude_units(_write(tmp_path, row))
+    assert isinstance(result, Observation) and result.text == "output"
+    assert isinstance(message, UserMessage) and message.queued and message.body == "new input"
+
+
+def test_unknown_fields_reported_together_before_first_yield(tmp_path: Path) -> None:
+    user = _claude_user("u", [{"type": "novel", "new": 1}], mystery=True)
+    user["message"]["extra"] = 0
+    unknown = _attachment("future", example="unused")
+    with pytest.raises(ValueError) as caught:
+        next(claude_units(_write(tmp_path, _claude_user("first", "hello"), user, unknown)))
+    assert all(
+        k in str(caught.value)
+        for k in [*unclassified(user), *unclassified(unknown), "docs/public/cli-tracking.md"]
+    )
+    assert "block:user:novel.new" in str(caught.value)
+
+
+def test_new_authorship_requires_classification(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="madeBy"):
+        list(claude_units(_write(tmp_path, _assistant(_text("reply"), madeBy="other"))))
+
+
+def test_quoted_rule_does_not_repeat_as_an_observation(tmp_path: Path) -> None:
+    rule = _attachment("instructions", files=[{"path": "guide", "content": "# Demo\n\nCheck."}])
+    rule["rendered"] = [{"content": "Intro\n> # Demo\n> \n> Check."}]
+    assert _texts(list(claude_units(_write(tmp_path, rule)))) == [
+        ("system_rules", "# Demo\n\nCheck."),
+        ("observation", "Intro"),
+    ]
+
+
+def test_stale_draft_does_not_consume_a_later_removal(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        _queue("enqueue", "old"),
+        _queue("enqueue", "new"),
+        _queue("dequeue"),
+        _claude_user("u", "new"),
+        _queue("enqueue", "mid-turn"),
+        _queue("remove"),
+    )
+    old, _, latest = claude_units(path)
+    assert isinstance(old, UserMessage) and old.body == "old" and not old.delivered
+    assert isinstance(latest, UserMessage) and latest.body == "mid-turn" and latest.delivered
+
+
+def test_repeated_uuid_requires_matching_content(tmp_path: Path) -> None:
+    row = _claude_user("u", "one")
+    assert len(list(claude_units(_write(tmp_path, row, {**row, "cwd": "/demo"})))) == 1
+    with pytest.raises(ValueError, match="conflicting content"):
+        list(claude_units(_write(tmp_path, row, _claude_user("u", "two"))))
+
+
+def test_changed_wire_argument_is_retained(tmp_path: Path) -> None:
+    row = _call("Bash", command="normalized")
+    row["wireToolInputs"] = {"tx": {"command": "original"}}
+    (call,) = claude_units(_write(tmp_path, row))
+    assert isinstance(call, ToolCall) and "original" in call.text and "normalized" in call.text
+
+
+def test_damage_without_any_surviving_message_still_merges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    folder = projects / "demo"
+    folder.mkdir(parents=True)
+    (folder / "broken.jsonl").write_bytes(b'{"type":"assistant",')
+    monkeypatch.setattr(claude, "CLAUDE_PROJECTS", projects)
+    monkeypatch.setattr(corpus, "TOOL_ROOT", tmp_path)
+    index = corpus.build(
+        [SessionSeed(platform="claude", session="broken", intent_start=datetime(2026, 1, 1))],
+        tmp_path / "corpus",
+    )
+    (notice,) = claude_units(tmp_path / index.conversations[0].merged_file)
+    assert (
+        isinstance(notice, Observation) and "assistant" in notice.text and "missing" in notice.text
+    )
+
+
+def test_queue_respects_word_boundaries(tmp_path: Path) -> None:
+    path = _write(tmp_path, _queue("enqueue", "a b"), _queue("popAll"), _claude_user("u", "ab"))
+    draft, sent = claude_units(path)
+    assert isinstance(draft, UserMessage) and not draft.delivered
+    assert isinstance(sent, UserMessage) and sent.delivered
+
+
+def test_merged_queue_without_session_field_uses_provenance(tmp_path: Path) -> None:
+    enqueue = _queue("enqueue", "hello")
+    removal = _queue("remove")
+    for row in (enqueue, removal):
+        del row["sessionId"]
+    raw = _write(tmp_path, _claude_user("u", "start"), enqueue, removal)
+    merged = tmp_path / "claude-merged.jsonl"
+    merge([Source(session_id="s", path=raw, label=raw.name)], merged, claude.copy_key)
+    _, message = claude_units(merged)
+    assert isinstance(message, UserMessage) and message.body == "hello"
+    assert message.source.session == "s" and message.source.uuid == "queue-operation:s:2"
+
+
+def test_notes_belong_to_their_questions_and_previews_stay_out(tmp_path: Path) -> None:
+    result = {
+        "answers": {"First?": "Yes", "Next?": "No"},
+        "annotations": {
+            "First?": {"notes": "line 1\nline 2", "preview": "sample"},
+            "Other?": {"notes": "unsure"},
+            "Next?": {"preview": "again"},
+        },
+    }
+    reply = _result("all answers", toolUseResult=result, permissionDecision=_ACCEPT)
+    _, obs, user = claude_units(_write(tmp_path, _call("AskUserQuestion"), reply))
+    assert (
+        isinstance(obs, Observation) and obs.text == "The user answered in the following message."
+    )
+    assert isinstance(user, UserMessage)
+    assert user.body == (
+        "问题：First?\n回答：Yes\n备注：line 1\nline 2\n\n问题：Next?\n回答：No"
+        "\n\n问题：Other?\n回答：\n备注：unsure"
+    )
+
+
+def test_notes_without_an_answers_field_still_reach_the_user_message(tmp_path: Path) -> None:
+    reply = _result("done", toolUseResult={"annotations": {"Q": {"notes": "Later"}}})
+    _, _, answer = claude_units(_write(tmp_path, _call("AskUserQuestion"), reply))
+    assert isinstance(answer, UserMessage) and answer.body == "问题：Q\n回答：\n备注：Later"
+
+
+@pytest.mark.parametrize(
+    ("name", "arg", "field"),
+    [
+        ("Edit", "new_string", "newString"),
+        ("Write", "content", "content"),
+        ("NotebookEdit", "new_source", "new_source"),
+    ],
+)
+def test_user_edits_are_one_correction_and_one_result(
+    tmp_path: Path, name: str, arg: str, field: str
+) -> None:
+    proposed = _call(name, **{arg: "draft", "file_path": "same"})
+    final = {"userModified": True, field: "final\ntext", "filePath": "same", "originalFile": "old"}
+    reply = _result("saved", toolUseResult=final, permissionDecision=_ACCEPT)
+    _, change, obs = claude_units(_write(tmp_path, proposed, reply))
+    assert isinstance(change, UserSignal) and change.signal == "correction"
+    assert change.tool_use_id == "tx" and field in change.text
+    assert "Proposed: draft\nFinal: final\ntext" in change.text
+    assert "same" not in change.text and "old" not in change.text
+    assert round_entry(change, Digests()) == "【用户修改】\n" + change.text
+    assert isinstance(obs, Observation) and obs.tool_use_id == "tx" and obs.text == "saved"
+
+
+def test_all_changed_fields_are_shown_without_a_separate_approval(tmp_path: Path) -> None:
+    proposed = _call("Edit", old_string="first", new_string="second", replace_all=True)
+    final = {"userModified": True, "oldString": "third", "newString": "", "replaceAll": False}
+    _, change, _ = claude_units(_write(tmp_path, proposed, _result("done", toolUseResult=final)))
+    assert isinstance(change, UserSignal) and change.signal == "correction"
+    assert "oldString:\nProposed: first\nFinal: third" in change.text
+    assert "newString:\nProposed: second\nFinal: \n" in change.text
+    assert "replaceAll:\nProposed: true\nFinal: false" in change.text
+
+
+def test_user_modified_without_a_visible_field_change_shows_the_patch(tmp_path: Path) -> None:
+    final = {"userModified": True, "content": "same", "structuredPatch": [{"lines": ["+more"]}]}
+    reply = _result("ok", toolUseResult=final)
+    _, change, _ = claude_units(_write(tmp_path, _call("Write", content="same"), reply))
+    assert isinstance(change, UserSignal) and change.signal == "correction"
+    assert "changed the proposal" in change.text
+    assert 'structuredPatch: [{"lines": ["+more"]}]' in change.text
+
+
+def test_approved_plan_change_is_a_correction(tmp_path: Path) -> None:
+    reply = _result("User has approved your plan.", toolUseResult={"plan": "changed\nplan"})
+    _, change, result = claude_units(_write(tmp_path, _call("ExitPlanMode", plan="first"), reply))
+    assert isinstance(change, UserSignal) and change.signal == "correction"
+    assert change.tool_use_id == "tx" and "changed\nplan" in change.text
+    assert isinstance(result, Observation) and result.tool_use_id == "tx"
+
+
+@pytest.mark.parametrize("already_present", [True, False])
+def test_file_based_plan_approval_retains_the_plan_once(
+    tmp_path: Path, already_present: bool
+) -> None:
+    text = "User has approved your plan." + ("\nFinal text" if already_present else "")
+    reply = _result(text, toolUseResult={"plan": "Final text"})
+    _, signal, result = claude_units(_write(tmp_path, _call("ExitPlanMode"), reply))
+    assert isinstance(signal, UserSignal) and signal.signal == "approval"
+    assert isinstance(result, Observation) and result.text.count("Final text") == 1
+
+
+def test_bridge_context_is_separate_from_user_evidence(tmp_path: Path) -> None:
+    envelope = "<bridge_context>\nchat_id: 15\nchat_type: group\nsender_id: 7\n</bridge_context>"
+    (user,) = claude_units(_write(tmp_path, _claude_user("u", envelope + "\n\n  words ")))
+    assert isinstance(user, UserMessage) and user.speaker == "user"
+    assert user.relay == Relay(via="bridge", sender="7", envelope=envelope)
+    assert user.body == raw_text(user) == "  words "
+    assert speaker_label(user) == "用户，经 bridge 转达，发送者 7"
+
+
+def test_queued_photo_is_matched_with_its_delivery_and_keeps_both_paths(tmp_path: Path) -> None:
+    envelope = '<channel source="telegram" user_id="21" ts="7" image_path="/tmp/image one.png">'
+    text = envelope + "\n(photo)\n</channel>"
+    path = _write(
+        tmp_path,
+        _queue("enqueue", text),
+        _queue("remove"),
+        _queued(text, isMeta=True, origin={"kind": "channel"}),
+        _claude_user("path", "[Image: source: /tmp/two.png]", isMeta=True),
+    )
+    (user,) = claude_units(path)
+    assert isinstance(user, UserMessage) and user.body == "(photo)" and user.queued
+    assert user.relay == Relay(via="telegram", sender="21", envelope=envelope)
+    assert user.images == ("/tmp/image one.png", "/tmp/two.png")
+    assert round_entry(user, Digests()) == (
+        "【用户，经 telegram 转达，发送者 21】\n(photo)\n[图片] /tmp/image one.png\n[图片] /tmp/two.png"
+    )
+
+
+def test_group_deliveries_split_by_sender_and_match_individual_enqueues(tmp_path: Path) -> None:
+    first = '<channel source="telegram" user="A" user_id="9">\n  hi\n</channel>'
+    second = '<channel source="telegram" sender_id="B">there</channel>'
+    path = _write(
+        tmp_path,
+        _queue("enqueue", first),
+        _queue("enqueue", second),
+        _queue("dequeue"),
+        _queue("dequeue"),
+        _claude_user(
+            "u", first + "\n\n" + second, origin={"kind": "channel"}, promptSource="queued"
+        ),
+    )
+    a, b = claude_units(path)
+    assert isinstance(a, UserMessage) and isinstance(b, UserMessage) and a.queued and b.queued
+    assert (a.body, b.body) == ("  hi", "there")
+    assert [speaker_label(i) for i in (a, b)] == [
+        "用户，经 telegram 转达，发送者 A",
+        "用户，经 telegram 转达，发送者 B",
+    ]
+    assert a.source.uuid == "u" and b.source.uuid == "u#speech-2"
+    assert record_line(path, b.source.uuid) == 4
+
+
+def test_same_words_from_another_sender_do_not_erase_a_draft(tmp_path: Path) -> None:
+    first = '<channel source="demo" user="A">yes</channel>'
+    second = '<channel source="demo" user="B">yes</channel>'
+    draft, sent = claude_units(
+        _write(
+            tmp_path,
+            _queue("enqueue", first),
+            _queue("popAll"),
+            _claude_user("b", second),
+        )
+    )
+    assert isinstance(draft, UserMessage) and not draft.delivered and draft.body == "yes"
+    assert isinstance(sent, UserMessage) and sent.delivered and sent.body == "yes"
+    assert "发送者 A" in speaker_label(draft) and "AI 未收到" in speaker_label(draft)
+    assert "发送者 B" in speaker_label(sent)

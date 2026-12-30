@@ -1,0 +1,1505 @@
+attachment:agent_listing_delta:
+  what: Changes to the available agent list.
+  since: 2.1.177
+  owner: system
+  fields:
+    addedLines: {since: 2.1.177, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    addedTypes: {since: 2.1.177, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    builtInPluginTypes: {since: 2.1.318, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    builtInTypes: {since: 2.1.299, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    isInitial: {since: 2.1.177, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    removedTypes: {since: 2.1.177, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    showConcurrencyNote: {since: 2.1.177, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    type: &type_2_1_177 {since: 2.1.177, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+attachment:auto_mode:
+  what: Automatic permission instructions.
+  since: 2.1.177
+  owner: system
+  fields:
+    approvalWording: {since: 2.1.353, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    autoModeConsentFlow: {since: 2.1.252, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    bashFirst: &bashFirst_2_1_252 {since: 2.1.252, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    bashFirstSteer: {since: 2.1.280, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    bypass: {since: 2.1.252, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    carried: {since: 2.1.353, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    finishExposedWork: {since: 2.1.318, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    steerOnly: &steerOnly_2_1_252 {since: 2.1.252, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    stopOwnProgramsOnly: {since: 2.1.353, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    type: *type_2_1_177
+
+attachment:auto_mode_exit:
+  what: End of automatic permissions.
+  since: 2.1.252
+  owner: system
+  fields:
+    bashFirst: *bashFirst_2_1_252
+    steerOnly: *steerOnly_2_1_252
+    type: &type_2_1_252 {since: 2.1.252, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+attachment:auto_mode_rules:
+  what: Permission rules from settings.
+  since: 2.1.353
+  owner: system
+  fields:
+    text: {since: 2.1.353, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    type: &type_2_1_353 {since: 2.1.353, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+attachment:bash_output_audience_note:
+  what: Instructions about who sees command output.
+  since: 2.1.318
+  owner: system
+  fields:
+    toolUseID: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    type: &type_2_1_318 {since: 2.1.318, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+attachment:batching_reminder_sent:
+  what: A reminder to group independent operations.
+  since: 2.1.318
+  owner: system
+  fields:
+    clearAt: {since: 2.1.318, owner: system, handling: captured, note: "Keep the first nudge of this kind and count later occurrences. Prefer the rendered wording."}
+    model: {since: 2.1.318, owner: system, handling: captured, note: "Keep the first nudge of this kind and count later occurrences. Prefer the rendered wording."}
+    text: {since: 2.1.318, owner: system, handling: captured, note: "Keep the first nudge of this kind and count later occurrences. Prefer the rendered wording."}
+    type: *type_2_1_318
+
+attachment:command_permissions:
+  what: Local command grants outside the model context.
+  since: 2.1.112
+  owner: system
+  fields:
+    allowedTools: {since: 2.1.112, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    model: {since: 2.1.114, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    type: &type_2_1_112 {since: 2.1.112, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+attachment:compact_file_reference:
+  what: A reference to a file read before compaction.
+  since: 2.1.112
+  owner: system
+  fields:
+    displayPath: &displayPath_2_1_112 {since: 2.1.112, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    filename: &filename_2_1_112 {since: 2.1.112, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    pathOnly: {since: 2.1.353, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    type: *type_2_1_112
+
+attachment:companion_intro:
+  what: A companion introduction.
+  since: 2.1.91
+  owner: system
+  fields:
+    name: {since: 2.1.91, owner: system, handling: captured, note: "Keep the first nudge of this kind and count later occurrences. Prefer the rendered wording."}
+    species: {since: 2.1.91, owner: system, handling: captured, note: "Keep the first nudge of this kind and count later occurrences. Prefer the rendered wording."}
+    type: &type_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+attachment:credential_org:
+  what: Login organization identifier.
+  since: 2.1.299
+  owner: none
+  fields:
+    organizationUuid: {since: 2.1.299, owner: none, handling: bookkeeping, note: "An account identifier, without message text."}
+    type: &type_2_1_299 {since: 2.1.299, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+attachment:critical_system_reminder:
+  what: Instructions for the next action.
+  since: 2.1.353
+  owner: system
+  fields:
+    content: {since: 2.1.353, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    finishedAgents: {since: 2.1.358, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    onlyAsSystemMessage: {since: 2.1.353, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    slowTurn: {since: 2.1.358, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    type: *type_2_1_353
+
+attachment:date:
+  what: Current date or midnight change.
+  since: 2.1.252
+  owner: system
+  fields:
+    changed: {since: 2.1.252, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    date: {since: 2.1.252, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    type: *type_2_1_252
+
+attachment:date_change:
+  what: A date change in earlier releases.
+  since: 2.1.112
+  owner: system
+  fields:
+    newDate: {since: 2.1.112, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    type: *type_2_1_112
+
+attachment:deferred_tools_delta:
+  what: Changes to available tools and server state.
+  since: 2.1.91
+  owner: system
+  fields:
+    addedLines: {since: 2.1.91, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    addedNames: {since: 2.1.91, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    causeNeutral: {since: 2.1.353, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    failedMcpServers: {since: 2.1.252, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    loadedBeforeSummaryNames: {since: 2.1.322, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    loadedNames: {since: 2.1.322, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    needsAuthMcpServers: {since: 2.1.220, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    pendingMcpServers: {since: 2.1.147, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    readdedNames: {since: 2.1.147, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    removedNames: {since: 2.1.91, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    replacedNames: {since: 2.1.322, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    retractedTools: {since: 2.1.353, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    surfacedDefinitions: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Tool schemas outside the delivered text. The delta retains tool availability changes."}
+    surfacedNames: {since: 2.1.280, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    tellsReplacedAreGone: {since: 2.1.353, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    type: *type_2_1_91
+    wireHiddenNames: {since: 2.1.252, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+
+attachment:deferred_tools_record:
+  what: Deferred tool definitions. Their precise placement in the request is unknown.
+  since: 2.1.280
+  owner: system
+  fields:
+    entries: {since: 2.1.280, owner: system, handling: captured, note: "Emit names and descriptions of newly seen definitions."}
+    nameOnlyAnnouncements: {since: 2.1.280, owner: system, handling: repeats, note: "Invocation copies and tool names without additional description."}
+    toolInputCopies: {since: 2.1.299, owner: system, handling: repeats, note: "Invocation copies and tool names without additional description."}
+    type: &type_2_1_280 {since: 2.1.280, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+attachment:dynamic_skill:
+  what: Skills discovered in a directory.
+  since: 2.1.112
+  owner: system
+  fields:
+    displayPath: *displayPath_2_1_112
+    skillDir: {since: 2.1.112, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    skillNames: {since: 2.1.112, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    type: *type_2_1_112
+
+attachment:edited_text_file:
+  what: A change on disk with no reliable author.
+  since: 2.1.112
+  owner: system
+  fields:
+    displayPath: {since: 2.1.177, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    filename: *filename_2_1_112
+    rereadEntry: {since: 2.1.318, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    snippet: {since: 2.1.112, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    type: *type_2_1_112
+
+attachment:environment:
+  what: Runtime environment and directory changes.
+  since: 2.1.252
+  owner: system
+  fields:
+    changes: {since: 2.1.252, owner: system, handling: captured, note: "Compare environment snapshots without the current directory and prefer the rendered change."}
+    snapshot: {since: 2.1.252, owner: system, handling: captured, note: "Compare environment snapshots without the current directory and prefer the rendered change."}
+    type: *type_2_1_252
+
+attachment:file:
+  what: File content placed into context.
+  since: 2.1.112
+  owner: system
+  fields:
+    content: {since: 2.1.112, owner: system, handling: captured, note: "Show the file on first mention, then cite the earlier call or attachment."}
+    displayPath: {since: 2.1.112, owner: system, handling: captured, note: "Show the file on first mention, then cite the earlier call or attachment."}
+    filename: {since: 2.1.112, owner: system, handling: captured, note: "Show the file on first mention, then cite the earlier call or attachment."}
+    savedCopyFraming: {since: 2.1.318, owner: none, handling: bookkeeping, note: "A framing flag. Sent wording is in rendered."}
+    type: *type_2_1_112
+
+attachment:goal_status:
+  what: A user objective, a sentinel or a verdict from the goal checker.
+  since: 2.1.147
+  owner: system
+  fields:
+    condition: {since: 2.1.147, owner: user, handling: captured, note: "Emit the user objective once and cite it on later mentions."}
+    durationMs: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Verdict cost, elapsed time, iteration count and failure flag. Wording is in reason."}
+    failed: {since: 2.1.177, owner: none, handling: bookkeeping, note: "Verdict cost, elapsed time, iteration count and failure flag. Wording is in reason."}
+    iterations: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Verdict cost, elapsed time, iteration count and failure flag. Wording is in reason."}
+    met: {since: 2.1.147, owner: system, handling: captured, note: "Omit unmet sentinels and unmet reasons repeated by Stop feedback. Keep met verdicts."}
+    reason: {since: 2.1.147, owner: system, handling: captured, note: "Omit unmet sentinels and unmet reasons repeated by Stop feedback. Keep met verdicts."}
+    sentinel: {since: 2.1.147, owner: system, handling: captured, note: "Omit unmet sentinels and unmet reasons repeated by Stop feedback. Keep met verdicts."}
+    tokens: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Verdict cost, elapsed time, iteration count and failure flag. Wording is in reason."}
+    type: &type_2_1_147 {since: 2.1.147, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+attachment:hook_additional_context:
+  what: Hook text sent to the model.
+  since: 2.1.162
+  owner: system
+  fields:
+    content: {since: 2.1.162, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    hookEvent: {since: 2.1.162, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    hookName: {since: 2.1.162, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    toolUseID: {since: 2.1.162, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    type: &type_2_1_162 {since: 2.1.162, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+attachment:hook_cancelled:
+  what: A hook cancellation outside the model context.
+  since: 2.1.114
+  owner: system
+  fields:
+    command: &command_2_1_114 {since: 2.1.114, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    durationMs: &durationMs_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Timing, retry, count or display parameters."}
+    hookEvent: &hookEvent_2_1_114 {since: 2.1.114, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    hookName: &hookName_2_1_114 {since: 2.1.114, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    timedOut: {since: 2.1.299, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    timeoutMs: {since: 2.1.299, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    toolUseID: &toolUseID_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    type: &type_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+attachment:hook_non_blocking_error:
+  what: Hook diagnostics outside the model context.
+  since: 2.1.114
+  owner: system
+  fields:
+    command: *command_2_1_114
+    durationMs: *durationMs_2_1_114
+    exitCode: {since: 2.1.114, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    hookEvent: *hookEvent_2_1_114
+    hookName: *hookName_2_1_114
+    stderr: {since: 2.1.114, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    stdout: {since: 2.1.114, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    toolUseID: *toolUseID_2_1_114
+    type: *type_2_1_114
+
+attachment:hook_system_message:
+  what: A hook notice shown only to the user.
+  since: 2.1.252
+  owner: system
+  fields:
+    content: {since: 2.1.252, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    hookEvent: {since: 2.1.252, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    hookName: {since: 2.1.252, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    toolUseID: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    type: *type_2_1_252
+
+attachment:instructions:
+  what: Verbatim instruction files and the harness framing them.
+  since: 2.1.252
+  owner: system
+  fields:
+    changed: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Change markers and reload reasons. Files and rendered framing supply the text."}
+    files: {since: 2.1.252, owner: system, handling: captured, note: "Section verbatim source text. Retain the additional rendered framing once per session."}
+    reason: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Change markers and reload reasons. Files and rendered framing supply the text."}
+    type: *type_2_1_252
+
+attachment:invoked_skills:
+  what: Previously invoked skill bodies reintroduced after compaction.
+  since: 2.1.114
+  owner: system
+  fields:
+    skills: {since: 2.1.114, owner: system, handling: captured, note: "Section verbatim source text. Retain the additional rendered framing once per session."}
+    type: *type_2_1_114
+
+attachment:mcp_instructions_delta:
+  what: Server instructions and withdrawals.
+  since: 2.1.114
+  owner: system
+  fields:
+    addedBlocks: {since: 2.1.114, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    addedNames: {since: 2.1.114, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    removedNames: {since: 2.1.114, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    type: *type_2_1_114
+
+attachment:model:
+  what: Active model identity.
+  since: 2.1.252
+  owner: system
+  fields:
+    identity: {since: 2.1.252, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    text: {since: 2.1.252, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    type: *type_2_1_252
+
+attachment:nested_memory:
+  what: An instruction file selected by directory.
+  since: 2.1.112
+  owner: system
+  fields:
+    content: {since: 2.1.112, owner: system, handling: captured, note: "Section verbatim source text. Retain the additional rendered framing once per session."}
+    displayPath: {since: 2.1.112, owner: none, handling: bookkeeping, note: "Display spelling of the source path, retained by the rule name or framing."}
+    path: {since: 2.1.112, owner: system, handling: captured, note: "Section verbatim source text. Retain the additional rendered framing once per session."}
+    type: *type_2_1_112
+
+attachment:opened_file_in_ide:
+  what: An IDE file opening by the user.
+  since: 2.1.162
+  owner: user
+  fields:
+    filename: {since: 2.1.162, owner: user, handling: captured, note: "Name the opened file on its first appearance."}
+    type: *type_2_1_162
+
+attachment:output_style:
+  what: Active style announcement.
+  since: 2.1.252
+  owner: system
+  fields:
+    style: {since: 2.1.252, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    type: *type_2_1_252
+
+attachment:output_style_instructions:
+  what: Verbatim style prompt and its framing.
+  since: 2.1.252
+  owner: system
+  fields:
+    style: {since: 2.1.252, owner: system, handling: captured, note: "Section verbatim source text. Retain the additional rendered framing once per session."}
+    type: *type_2_1_252
+
+attachment:plan_file_reference:
+  what: A plan already supplied by a tool call.
+  since: 2.1.112
+  owner: ai
+  fields:
+    planContent: {since: 2.1.112, owner: ai, handling: repeats, note: "Plan and path already supplied in the planning or writing call."}
+    planFilePath: {since: 2.1.112, owner: ai, handling: repeats, note: "Plan and path already supplied in the planning or writing call."}
+    type: *type_2_1_112
+
+attachment:plan_mode:
+  what: Planning constraints.
+  since: 2.1.112
+  owner: system
+  fields:
+    isSubAgent: {since: 2.1.112, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    planExists: &planExists_2_1_112 {since: 2.1.112, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    planFilePath: &planFilePath_2_1_112 {since: 2.1.112, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    reminderType: {since: 2.1.112, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    type: *type_2_1_112
+
+attachment:plan_mode_exit:
+  what: End of planning constraints.
+  since: 2.1.112
+  owner: system
+  fields:
+    planExists: *planExists_2_1_112
+    planFilePath: *planFilePath_2_1_112
+    type: *type_2_1_112
+
+attachment:plan_mode_reentry:
+  what: Reactivation of planning constraints.
+  since: 2.1.112
+  owner: system
+  fields:
+    planFilePath: *planFilePath_2_1_112
+    type: *type_2_1_112
+
+attachment:prompt_snapshot:
+  what: System prompt sections and tool layout.
+  since: 2.1.280
+  owner: system
+  fields:
+    cliPrefix: {since: 2.1.280, owner: system, handling: captured, note: "The CLI can supply a separate system instruction before systemPrompt. Section nonempty prefixes once per session."}
+    contextRendering: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Rendering mode label. System prompt words are stored separately."}
+    cutAtBoundary: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Boolean request construction flag without text."}
+    echoWireToolInputs: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Boolean request construction flag without text."}
+    inlineTools: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Boolean request construction flag without text."}
+    keptReminders: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Boolean request construction flag without text."}
+    leadingTools: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Tool name list for request assembly. No tool arguments or dialogue."}
+    reminderFold: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Boolean request construction flag without text."}
+    systemPrompt: {since: 2.1.280, owner: system, handling: captured, note: "Section each system prompt string and retain new sections across sources."}
+    systemTurns: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Boolean request construction flag without text."}
+    toolChangeHeader: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Boolean request construction flag without text."}
+    tools: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Tool names, descriptions and schemas define the API. This is a reference catalog without conversation turns."}
+    type: *type_2_1_280
+
+attachment:queued_command:
+  what: A delivered prompt, notification or peer message.
+  since: 2.1.112
+  owner: user
+  fields:
+    commandMode: {since: 2.1.112, owner: user, handling: captured, note: "Route by origin or task notification marker. Keep each channel sender, envelope and image path separate from their text."}
+    delivery_id: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Delivery identifiers, routing flags or timestamps. Original text is read from prompt."}
+    humanTurn: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Delivery identifiers, routing flags or timestamps. Original text is read from prompt."}
+    imagePasteIds: {since: 2.1.158, owner: none, handling: bookkeeping, note: "Image identifiers. The source paths arrive in separate meta records."}
+    isMeta: &isMeta_2_1_147 {since: 2.1.147, owner: none, handling: bookkeeping, note: "A harness routing flag with no message text."}
+    origin: {since: 2.1.147, owner: user, handling: captured, note: "Route by origin or task notification marker. Keep each channel sender, envelope and image path separate from their text."}
+    prompt: {since: 2.1.112, owner: user, handling: captured, note: "Route by origin or task notification marker. Keep each channel sender, envelope and image path separate from their text."}
+    reminderId: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Delivery identifiers, routing flags or timestamps. Original text is read from prompt."}
+    reportPointer: {since: 2.1.358, owner: system, handling: repeats, note: "The note occurs in the prompt. The accompanying flag carries no words."}
+    rowSource: &rowSource_2_1_353 {since: 2.1.353, owner: none, handling: bookkeeping, note: "Turn settings, positions and provenance. Turn origin cannot establish authorship of individual messages."}
+    runId: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Delivery identifiers, routing flags or timestamps. Original text is read from prompt."}
+    source_uuid: {since: 2.1.158, owner: none, handling: bookkeeping, note: "Delivery identifiers, routing flags or timestamps. Original text is read from prompt."}
+    timestamp: &timestamp_2_1_220 {since: 2.1.220, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_112
+    usage: {since: 2.1.358, owner: none, handling: bookkeeping, note: "Token, tool and elapsed time counters only."}
+
+attachment:read_truncation_notice:
+  what: Partial file read notice.
+  since: 2.1.280
+  owner: system
+  fields:
+    banner: {since: 2.1.280, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    toolUseID: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    type: *type_2_1_280
+
+attachment:remote_session_change:
+  what: Commit and pull request attribution instructions.
+  since: 2.1.280
+  owner: system
+  fields:
+    commit: {since: 2.1.280, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    managedCommit: {since: 2.1.280, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    managedPr: {since: 2.1.280, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    pr: {since: 2.1.280, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    sendUserFileHint: {since: 2.1.280, owner: system, handling: captured, note: "Section the rendered rule. Older formats expose only the recorded fields."}
+    type: *type_2_1_280
+    url: {since: 2.1.280, owner: system, handling: captured, note: "Bridge status and supplemental UI information."}
+
+attachment:session_context:
+  what: Account and repository context.
+  since: 2.1.252
+  owner: system
+  fields:
+    changed: {since: 2.1.299, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    context: {since: 2.1.252, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    reason: {since: 2.1.299, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    type: *type_2_1_252
+
+attachment:session_cron_carry:
+  what: Schedule state across compaction. Delivery is unknown.
+  since: 2.1.322
+  owner: system
+  fields:
+    tasks: {since: 2.1.322, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    type: &type_2_1_322 {since: 2.1.322, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+    wakeup: {since: 2.1.322, owner: system, handling: captured, note: "Keep the wakeup details and cite matching earlier scheduled prompts. Delivery in model context is unproven."}
+
+attachment:silent_turn_reminder:
+  what: A nudge to report progress.
+  since: 2.1.280
+  owner: system
+  fields:
+    text: {since: 2.1.280, owner: system, handling: captured, note: "Keep the first nudge of this kind and count later occurrences. Prefer the rendered wording."}
+    type: *type_2_1_280
+
+attachment:skill_listing:
+  what: Skill names and descriptions.
+  since: 2.1.112
+  owner: system
+  fields:
+    content: {since: 2.1.112, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    contentWithoutServedSkills: {since: 2.1.353, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    digests: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Hashes of listed skills, outside the announcement."}
+    isInitial: {since: 2.1.112, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    listedServers: {since: 2.1.353, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    markedAsMcpSkillListing: {since: 2.1.353, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    names: {since: 2.1.147, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    skillCount: {since: 2.1.112, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    type: *type_2_1_112
+
+attachment:task_reminder:
+  what: A task management nudge and a view of existing tasks.
+  since: 2.1.112
+  owner: system
+  fields:
+    content: {since: 2.1.112, owner: system, handling: captured, note: "Keep the first nudge of this kind and count later occurrences. Prefer the rendered wording."}
+    itemCount: {since: 2.1.112, owner: system, handling: captured, note: "Keep the first nudge of this kind and count later occurrences. Prefer the rendered wording."}
+    type: *type_2_1_112
+
+attachment:task_status:
+  what: A background task update.
+  since: 2.1.299
+  owner: system
+  fields:
+    canContinueAgent: {since: 2.1.358, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    deltaSummary: {since: 2.1.299, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    description: {since: 2.1.299, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    outputFilePath: {since: 2.1.299, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    shell: {since: 2.1.299, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    status: {since: 2.1.299, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    taskId: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    taskType: {since: 2.1.299, owner: system, handling: captured, note: "Use the rendered announcement when present, otherwise render the recorded fields."}
+    type: *type_2_1_299
+
+attachment:thinking_drop:
+  what: Identifiers and counts of removed reasoning blocks.
+  since: 2.1.280
+  owner: none
+  fields:
+    blockHashes: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Hashes, identifiers and counts only. No reasoning text is stored here."}
+    clientChange: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Hashes, identifiers and counts only. No reasoning text is stored here."}
+    firstReportForThreadInProcess: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Hashes, identifiers and counts only. No reasoning text is stored here."}
+    model: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Hashes, identifiers and counts only. No reasoning text is stored here."}
+    newlyDropped: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Hashes, identifiers and counts only. No reasoning text is stored here."}
+    querySource: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Hashes, identifiers and counts only. No reasoning text is stored here."}
+    requestId: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    thinkingBlocksSent: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Hashes, identifiers and counts only. No reasoning text is stored here."}
+    thinkingTurnsSent: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Hashes, identifiers and counts only. No reasoning text is stored here."}
+    type: *type_2_1_280
+
+attachment:todo_reminder:
+  what: A reminder about the task list.
+  since: 2.1.158
+  owner: system
+  fields:
+    content: {since: 2.1.158, owner: system, handling: captured, note: "Keep the first nudge of this kind and count later occurrences. Prefer the rendered wording."}
+    itemCount: {since: 2.1.158, owner: system, handling: captured, note: "Keep the first nudge of this kind and count later occurrences. Prefer the rendered wording."}
+    type: {since: 2.1.158, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+attachment:total_tokens_reminder:
+  what: A remaining budget nudge.
+  since: 2.1.220
+  owner: system
+  fields:
+    text: {since: 2.1.220, owner: system, handling: captured, note: "Keep the first nudge of this kind and count later occurrences. Prefer the rendered wording."}
+    type: &type_2_1_220 {since: 2.1.220, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+attachment:ultrathink_effort:
+  what: A turn-specific effort request.
+  since: 2.1.114
+  owner: system
+  fields:
+    type: *type_2_1_114
+
+block:assistant:fallback:
+  what: A switch between models.
+  since: 2.1.170
+  owner: system
+  fields:
+    from: {since: 2.1.170, owner: system, handling: captured, note: "The switch observation names both models."}
+    to: {since: 2.1.170, owner: system, handling: captured, note: "The switch observation names both models."}
+    type: &type_2_1_170 {since: 2.1.170, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+block:assistant:text:
+  what: A reply fragment, or a CLI error or filler.
+  since: 2.0.74
+  owner: ai
+  fields:
+    text: {since: 2.0.74, owner: ai, handling: captured, note: "Emit response text as AI speech and route API errors and CLI filler to the system."}
+    type: &type_2_0_74 {since: 2.0.74, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+block:assistant:thinking:
+  what: Reasoning is outside the speech pass. Synthetic partial reasoning is a repeat.
+  since: 2.1.29
+  owner: ai
+  fields:
+    signature: {since: 2.1.29, owner: none, handling: bookkeeping, note: "A verification value for a reasoning block."}
+    thinking: {since: 2.1.29, owner: ai, handling: repeats, note: "Synthetic fragments repeat interrupted reasoning. Other reasoning stays outside the speech cutter and is left in the transcript."}
+    type: &type_2_1_29 {since: 2.1.29, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+block:assistant:tool_use:
+  what: An assistant tool invocation.
+  since: 2.1.32
+  owner: ai
+  fields:
+    caller: {since: 2.1.32, owner: none, handling: bookkeeping, note: "Tool caller provenance. The tool arguments are in input."}
+    id: {since: 2.1.32, owner: ai, handling: captured, note: "Tool call identity, name and complete arguments."}
+    input: {since: 2.1.32, owner: ai, handling: captured, note: "Tool call identity, name and complete arguments."}
+    name: {since: 2.1.32, owner: ai, handling: captured, note: "Tool call identity, name and complete arguments."}
+    type: &type_2_1_32 {since: 2.1.32, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+block:user:document:
+  what: Binary document data. Meta blocks after Read repeat the returned document.
+  since: 2.1.177
+  owner: none
+  fields:
+    source: {since: 2.1.177, owner: none, handling: repeats, note: "Binary data contains no transcript text. Read meta blocks repeat the tool output. Pasted images are linked by path."}
+    type: *type_2_1_177
+
+block:user:image:
+  what: Binary image data. Pasted paths are attached separately. Read pages repeat the returned document.
+  since: 2.1.91
+  owner: none
+  fields:
+    source: {since: 2.1.91, owner: none, handling: repeats, note: "Binary data contains no transcript text. Read meta blocks repeat the tool output. Pasted images are linked by path."}
+    type: *type_2_1_91
+
+block:user:text:
+  what: A text block whose author depends on the enclosing message.
+  since: 2.1.29
+  owner: user
+  fields:
+    text: {since: 2.1.29, owner: user, handling: captured, note: "Dispatch by origin and flags. Keep only the sender’s text in each relayed message. Store channel or bridge_context metadata separately and add image_path to images. Separate harness reminders and attach pasted image paths. Read size notes and the fixed local command caveat have no new speech."}
+    type: *type_2_1_29
+
+block:user:tool_result:
+  what: A tool response which can also carry a user decision.
+  since: 2.1.32
+  owner: system
+  fields:
+    content: {since: 2.1.32, owner: system, handling: captured, note: "Pair responses with their calls. Separate answers, notes and user decisions. Corrections imply approval and retain the result observation."}
+    is_error: {since: 2.1.32, owner: system, handling: captured, note: "Pair responses with their calls. Separate answers, notes and user decisions. Corrections imply approval and retain the result observation."}
+    tool_use_id: {since: 2.1.32, owner: system, handling: captured, note: "Pair responses with their calls. Separate answers, notes and user decisions. Corrections imply approval and retain the result observation."}
+    type: *type_2_1_32
+
+message:assistant:
+  what: One API or synthetic response fragment.
+  since: 2.0.74
+  owner: ai
+  fields:
+    container: {since: 2.1.32, owner: none, handling: bookkeeping, note: "API response identity, termination, accounting or context processing metadata. Refusal wording lives in stop_details."}
+    content: {since: 2.0.74, owner: ai, handling: captured, note: "Emit response text as AI speech and route API errors and CLI filler to the system."}
+    context_management: {since: 2.1.29, owner: none, handling: bookkeeping, note: "API response identity, termination, accounting or context processing metadata. Refusal wording lives in stop_details."}
+    diagnostics: {since: 2.1.147, owner: none, handling: bookkeeping, note: "API response identity, termination, accounting or context processing metadata. Refusal wording lives in stop_details."}
+    id: {since: 2.0.74, owner: none, handling: bookkeeping, note: "API response identity, termination, accounting or context processing metadata. Refusal wording lives in stop_details."}
+    input_transformations: {since: 2.1.280, owner: none, handling: bookkeeping, note: "API response identity, termination, accounting or context processing metadata. Refusal wording lives in stop_details."}
+    model: {since: 2.0.74, owner: ai, handling: captured, note: "Selects synthetic filler handling. A partial reply retains AI authorship."}
+    role: &role_2_0_74 {since: 2.0.74, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+    stop_details: {since: 2.0.74, owner: system, handling: captured, note: "Emit a refusal explanation unless a system event carries it."}
+    stop_reason: {since: 2.0.74, owner: none, handling: bookkeeping, note: "API response identity, termination, accounting or context processing metadata. Refusal wording lives in stop_details."}
+    stop_sequence: {since: 2.0.74, owner: none, handling: bookkeeping, note: "API response identity, termination, accounting or context processing metadata. Refusal wording lives in stop_details."}
+    type: *type_2_0_74
+    usage: {since: 2.0.74, owner: none, handling: bookkeeping, note: "API response identity, termination, accounting or context processing metadata. Refusal wording lives in stop_details."}
+
+message:user:
+  what: The user-role payload, dispatched by origin and record flags.
+  since: 2.0.74
+  owner: user
+  fields:
+    content: {since: 2.0.74, owner: user, handling: captured, note: "Dispatch by origin and flags. Keep only the sender’s text in each relayed message. Store channel or bridge_context metadata separately and add image_path to images. Separate harness reminders and attach pasted image paths. Read size notes and the fixed local command caveat have no new speech."}
+    role: *role_2_0_74
+
+record:agent-name:
+  what: A copy of a session title.
+  since: 2.1.112
+  owner: none
+  fields:
+    agentName: {since: 2.1.112, owner: none, handling: repeats, note: "A copy of the session title."}
+    sessionId: &sessionId_2_1_112 {since: 2.1.112, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_112
+
+record:ai-title:
+  what: A generated navigation label outside the conversation.
+  since: 2.1.92
+  owner: ai
+  fields:
+    aiTitle: {since: 2.1.92, owner: none, handling: bookkeeping, note: "An automatic navigation title, outside the exchange. No conversation turn is replaced by it."}
+    sessionId: &sessionId_2_1_92 {since: 2.1.92, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: &type_2_1_92 {since: 2.1.92, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+
+record:api-request:
+  what: A request index with references to serialized messages.
+  since: 2.1.318
+  owner: none
+  fields:
+    account: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Request parameters, routing and cache or blob references. Message text and system text have separate source records."}
+    agentId: &agentId_2_1_318 {since: 2.1.318, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    base: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Request parameters, routing and cache or blob references. Message text and system text have separate source records."}
+    cacheControl: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Request parameters, routing and cache or blob references. Message text and system text have separate source records."}
+    echoWireToolInputs: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Request parameters, routing and cache or blob references. Message text and system text have separate source records."}
+    id: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Request parameters, routing and cache or blob references. Message text and system text have separate source records."}
+    keep: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Request parameters, routing and cache or blob references. Message text and system text have separate source records."}
+    params: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Request parameters, routing and cache or blob references. Message text and system text have separate source records."}
+    querySource: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Request parameters, routing and cache or blob references. Message text and system text have separate source records."}
+    requestDigest: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Request parameters, routing and cache or blob references. Message text and system text have separate source records."}
+    sessionId: &sessionId_2_1_318 {since: 2.1.318, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    shapeHash: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Request parameters, routing and cache or blob references. Message text and system text have separate source records."}
+    tail: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Request parameters, routing and cache or blob references. Message text and system text have separate source records."}
+    thread: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Request parameters, routing and cache or blob references. Message text and system text have separate source records."}
+    timestamp: &timestamp_2_1_318 {since: 2.1.318, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_318
+    version: &version_2_1_318 {since: 2.1.318, owner: none, handling: bookkeeping, note: "A format or software version number."}
+
+record:api-request-blob:
+  what: A wire copy of a message after harness formatting.
+  since: 2.1.318
+  owner: none
+  fields:
+    agentId: *agentId_2_1_318
+    hash: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Request blob identity only."}
+    message: {since: 2.1.318, owner: none, handling: repeats, note: "Wire representation of messages already classified at their sources."}
+    sessionId: *sessionId_2_1_318
+    type: *type_2_1_318
+
+record:api-request-route:
+  what: Transport and authentication selectors.
+  since: 2.1.322
+  owner: none
+  fields:
+    credential: {since: 2.1.322, owner: none, handling: bookkeeping, note: "Provider or credential type only."}
+    provider: {since: 2.1.322, owner: none, handling: bookkeeping, note: "Provider or credential type only."}
+    sessionId: &sessionId_2_1_322 {since: 2.1.322, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_322
+
+record:api-request-shape:
+  what: Request layout with the system prompt and tool definitions.
+  since: 2.1.318
+  owner: system
+  fields:
+    agentId: *agentId_2_1_318
+    sessionId: *sessionId_2_1_318
+    shape: {since: 2.1.318, owner: system, handling: captured, note: "Read the system text as rule sections. Tool schemas are reference data."}
+    shapeHash: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Request layout identifier only."}
+    timestamp: *timestamp_2_1_318
+    type: *type_2_1_318
+    version: *version_2_1_318
+
+record:artifact-autoreact-ledger:
+  what: Comment watcher state. Observed thread collections were empty.
+  since: 2.1.252
+  owner: none
+  fields:
+    accountUuid: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Account, artifact and thread tracking keys. No comment text was observed."}
+    artifacts: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Account, artifact and thread tracking keys. No comment text was observed."}
+    sessionId: &sessionId_2_1_252 {since: 2.1.252, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_252
+    v: &v_2_1_252 {since: 2.1.252, owner: none, handling: bookkeeping, note: "A format or software version number."}
+
+record:artifact-comment-monitor:
+  what: Identifiers and cursors for watched artifacts.
+  since: 2.1.252
+  owner: none
+  fields:
+    artifacts: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Watch state and artifact identifiers without comment bodies."}
+    sessionId: *sessionId_2_1_252
+    type: *type_2_1_252
+    v: *v_2_1_252
+
+record:assistant:
+  what: Assistant responses, including CLI substitutes on error or interruption.
+  since: 2.0.74
+  owner: ai
+  fields:
+    advisorModel: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Request position, configuration or attribution labels, without the response body."}
+    agentId: &agentId_2_0_74 {since: 2.0.74, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    apiBlockIndex: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Request position, configuration or attribution labels, without the response body."}
+    apiError: {since: 2.1.299, owner: none, handling: bookkeeping, note: "API status, quota and error codes. Displayed error wording comes from the response block."}
+    apiErrorParams: {since: 2.1.299, owner: none, handling: bookkeeping, note: "API status, quota and error codes. Displayed error wording comes from the response block."}
+    apiErrorStatus: {since: 2.1.114, owner: none, handling: bookkeeping, note: "API status, quota and error codes. Displayed error wording comes from the response block."}
+    attributionAgent: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Request position, configuration or attribution labels, without the response body."}
+    attributionMcpServer: {since: 2.1.158, owner: none, handling: bookkeeping, note: "Request position, configuration or attribution labels, without the response body."}
+    attributionMcpTool: {since: 2.1.158, owner: none, handling: bookkeeping, note: "Request position, configuration or attribution labels, without the response body."}
+    attributionPlugin: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Request position, configuration or attribution labels, without the response body."}
+    attributionSkill: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Request position, configuration or attribution labels, without the response body."}
+    cwd: &cwd_2_0_74 {since: 2.0.74, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    dataFlowOn: &dataFlowOn_2_1_353 {since: 2.1.353, owner: none, handling: bookkeeping, note: "A boolean flag on records with data flow tracking. It carries no text."}
+    effort: {since: 2.1.220, owner: none, handling: bookkeeping, note: "Turn settings, positions and provenance. Turn origin cannot establish authorship of individual messages."}
+    entrypoint: &entrypoint_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    error: {since: 2.1.32, owner: none, handling: bookkeeping, note: "API status, quota and error codes. Displayed error wording comes from the response block."}
+    errorDetails: {since: 2.1.177, owner: system, handling: repeats, note: "Transport error JSON underlying the displayed error."}
+    failedResponseHadNoToolCall: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Boolean response state. The saved response text is read independently."}
+    gitBranch: &gitBranch_2_0_74 {since: 2.0.74, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    isAbortedMidStream: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Boolean response state. The saved response text is read independently."}
+    isApiErrorMessage: {since: 2.1.32, owner: system, handling: captured, note: "Selects error observations even for synthetic responses."}
+    isSidechain: &isSidechain_2_0_74 {since: 2.0.74, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    madeBy: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Observed only as model. Any other author raises before attribution."}
+    message: {since: 2.0.74, owner: ai, handling: captured, note: "Emit response text as AI speech and route API errors and CLI filler to the system."}
+    nestedSession: &nestedSession_2_1_353 {since: 2.1.353, owner: none, handling: bookkeeping, note: "Session nesting metadata. The associated message is classified in its own record."}
+    parentUuid: &parentUuid_2_0_74 {since: 2.0.74, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    perTurnEffort: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Turn settings, positions and provenance. Turn origin cannot establish authorship of individual messages."}
+    promptCacheRequested: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Request position, configuration or attribution labels, without the response body."}
+    quotaLimits: {since: 2.1.252, owner: none, handling: bookkeeping, note: "API status, quota and error codes. Displayed error wording comes from the response block."}
+    refusedMessageId: &refusedMessageId_2_1_318 {since: 2.1.318, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    requestId: {since: 2.0.74, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    requestRef: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    requestedModel: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Request position, configuration or attribution labels, without the response body."}
+    serverClassifierRequest: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Classifier routing, directory, platform and repository status metadata. No extra message body."}
+    sessionId: &sessionId_2_0_74 {since: 2.0.74, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    sessionKind: &sessionKind_2_1_177 {since: 2.1.177, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    session_id: &session_id_2_1_220 {since: 2.1.220, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    slug: &slug_2_1_29 {since: 2.1.29, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    staysIfReplyIsCut: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Observed only as a boolean on reasoning records. Its exact effect is unknown and the flag has no text."}
+    supersedesUuids: {since: 2.1.177, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    thinkingDisplay: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Timing, retry, count or display parameters."}
+    thinkingDurationMs: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Timing, retry, count or display parameters."}
+    timestamp: &timestamp_2_0_74 {since: 2.0.74, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    toolInputStreamMs: {since: 2.1.322, owner: none, handling: bookkeeping, note: "Timing, retry, count or display parameters."}
+    type: *type_2_0_74
+    userType: &userType_2_0_74 {since: 2.0.74, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    uuid: &uuid_2_0_74 {since: 2.0.74, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    version: &version_2_0_74 {since: 2.0.74, owner: none, handling: bookkeeping, note: "A format or software version number."}
+    wireIngestContext: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Classifier routing, directory, platform and repository status metadata. No extra message body."}
+    wireToolInputs: {since: 2.1.280, owner: ai, handling: captured, note: "Keep differing original arguments alongside normalized inputs. Identical values repeat the call."}
+
+record:atis-latch:
+  what: Session latch with opaque token values.
+  since: 2.1.252
+  owner: none
+  fields:
+    atis: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Observed empty or as a 16-digit hexadecimal token. Its function is unknown. Neither form carries natural-language text."}
+    sessionId: *sessionId_2_1_252
+    type: *type_2_1_252
+
+record:attachment:
+  what: A context attachment with optional text as sent.
+  since: 2.1.91
+  owner: system
+  fields:
+    agentId: &agentId_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    attachment: {since: 2.1.91, owner: system, handling: captured, note: "Use all rendered blocks when present. Queue prompts and verbatim rule sources are handled separately."}
+    cwd: &cwd_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    dataFlowOn: *dataFlowOn_2_1_353
+    entrypoint: *entrypoint_2_1_91
+    gitBranch: &gitBranch_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    isSidechain: &isSidechain_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    nestedSession: *nestedSession_2_1_353
+    parentUuid: &parentUuid_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    rendered: {since: 2.1.280, owner: system, handling: captured, note: "Use all rendered blocks when present. Queue prompts and verbatim rule sources are handled separately."}
+    renderedBesideToolResult: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Delivery role or placement flag. These do not identify the author."}
+    renderedInHumanTurn: {since: 2.1.280, owner: system, handling: repeats, note: "Alternate framing of a queued delivery. Use the original prompt."}
+    renderedRole: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Delivery role or placement flag. These do not identify the author."}
+    sessionId: &sessionId_2_1_91 {since: 2.1.91, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    sessionKind: *sessionKind_2_1_177
+    session_id: *session_id_2_1_220
+    slug: &slug_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    timestamp: &timestamp_2_1_91 {since: 2.1.91, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_91
+    userType: &userType_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    uuid: &uuid_2_1_91 {since: 2.1.91, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    version: &version_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "A format or software version number."}
+
+record:bridge-session:
+  what: Remote session ownership and sequence positions.
+  since: 2.1.177
+  owner: none
+  fields:
+    bridgeSessionId: {since: 2.1.177, owner: none, handling: bookkeeping, note: "Remote account or session identifiers and sequence numbers."}
+    lastSequenceNum: {since: 2.1.177, owner: none, handling: bookkeeping, note: "Remote account or session identifiers and sequence numbers."}
+    ownerAccountUuid: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Remote account or session identifiers and sequence numbers."}
+    ownerOrganizationUuid: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Remote account or session identifiers and sequence numbers."}
+    sessionId: {since: 2.1.177, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_177
+
+record:call-started:
+  what: Execution start with a copy of an earlier tool invocation.
+  since: 2.1.353
+  owner: ai
+  fields:
+    input: {since: 2.1.353, owner: ai, handling: repeats, note: "The tool invocation already contains this name and input."}
+    lastRowUuid: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    name: {since: 2.1.353, owner: ai, handling: repeats, note: "The tool invocation already contains this name and input."}
+    promptUuid: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    sessionId: &sessionId_2_1_353 {since: 2.1.353, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    timestamp: {since: 2.1.353, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    toolUseId: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Identifier linking to the assistant tool call."}
+    type: *type_2_1_353
+
+record:continued-in:
+  what: A link to a successor session.
+  since: 2.1.299
+  owner: none
+  fields:
+    continuedInSessionId: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Identifier of a successor session."}
+    sessionId: {since: 2.1.299, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    timestamp: {since: 2.1.299, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_299
+
+record:cost-state:
+  what: Accumulated usage, duration and cost counters.
+  since: 2.1.252
+  owner: none
+  fields:
+    hasUnknownModelCost: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
+    modelUsage: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
+    sessionId: *sessionId_2_1_252
+    startTime: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
+    totalAPIDuration: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
+    totalAPIDurationWithoutRetries: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
+    totalCostUSD: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
+    totalDuration: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
+    totalLinesAdded: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
+    totalLinesRemoved: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
+    totalToolDuration: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
+    type: *type_2_1_252
+
+record:custom-title:
+  what: A session label whose original author cannot be inferred.
+  since: 2.1.112
+  owner: system
+  fields:
+    customTitle: {since: 2.1.112, owner: system, handling: captured, note: "Emit changes as system observations without assuming a specific initiating action."}
+    sessionId: *sessionId_2_1_112
+    type: *type_2_1_112
+
+record:data-flow-incomplete:
+  what: Numeric data flow status codes.
+  since: 2.1.353
+  owner: none
+  fields:
+    codes: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Numeric status codes only."}
+    sessionId: *sessionId_2_1_353
+    type: *type_2_1_353
+    v: &v_2_1_353 {since: 2.1.353, owner: none, handling: bookkeeping, note: "A format or software version number."}
+
+record:data-flow-records:
+  what: Data flow event and response identifiers.
+  since: 2.1.353
+  owner: none
+  fields:
+    records: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Event identifiers and tracking status, without messages."}
+    sessionId: *sessionId_2_1_353
+    snapshot: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Event identifiers and tracking status, without messages."}
+    type: *type_2_1_353
+    v: *v_2_1_353
+
+record:derived-from:
+  what: Session ancestry.
+  since: 2.1.322
+  owner: none
+  fields:
+    sessionId: *sessionId_2_1_322
+    sessions: {since: 2.1.322, owner: none, handling: bookkeeping, note: "Identifiers linking predecessor sessions."}
+    type: *type_2_1_322
+    v: {since: 2.1.322, owner: none, handling: bookkeeping, note: "A format or software version number."}
+
+record:file-history-delta:
+  what: Backup index change for a single file.
+  since: 2.1.220
+  owner: none
+  fields:
+    backup: {since: 2.1.220, owner: none, handling: bookkeeping, note: "Backup locations and tracking information, without file text."}
+    messageId: {since: 2.1.220, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    snapshotMessageId: {since: 2.1.220, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    timestamp: *timestamp_2_1_220
+    trackingPath: {since: 2.1.220, owner: none, handling: bookkeeping, note: "Backup locations and tracking information, without file text."}
+    type: *type_2_1_220
+
+record:file-history-snapshot:
+  what: An index of file backups for rewind.
+  since: 2.1.32
+  owner: none
+  fields:
+    isSnapshotUpdate: {since: 2.1.32, owner: none, handling: bookkeeping, note: "Backup index and state flags, without file text."}
+    messageId: {since: 2.1.32, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    snapshot: {since: 2.1.32, owner: none, handling: bookkeeping, note: "Backup index and state flags, without file text."}
+    type: *type_2_1_32
+
+record:frame-link:
+  what: A page reference and publication counter.
+  since: 2.1.220
+  owner: none
+  fields:
+    artifactCount: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Page path, address, counter or title from a published artifact, outside the conversation."}
+    frameUrl: {since: 2.1.220, owner: none, handling: bookkeeping, note: "Page path, address, counter or title from a published artifact, outside the conversation."}
+    path: {since: 2.1.220, owner: none, handling: bookkeeping, note: "Page path, address, counter or title from a published artifact, outside the conversation."}
+    sessionId: {since: 2.1.220, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    timestamp: *timestamp_2_1_220
+    title: {since: 2.1.220, owner: none, handling: bookkeeping, note: "Page path, address, counter or title from a published artifact, outside the conversation."}
+    type: *type_2_1_220
+
+record:last-prompt:
+  what: An abbreviated prompt cache, sometimes the sole record of a shell command.
+  since: 2.1.91
+  owner: user
+  fields:
+    explicit: {since: 2.1.299, owner: none, handling: bookkeeping, note: "The explicit flag is a boolean and carries no typed text."}
+    lastPrompt: {since: 2.1.91, owner: user, handling: captured, note: "Keep shell input lacking its own record. Other values are shortened prompt copies."}
+    leafUuid: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    sessionId: *sessionId_2_1_91
+    type: *type_2_1_91
+
+record:mode:
+  what: Session mode, observed as normal.
+  since: 2.1.147
+  owner: none
+  fields:
+    mode: {since: 2.1.147, owner: none, handling: bookkeeping, note: "A session mode code, observed as normal."}
+    sessionId: &sessionId_2_1_147 {since: 2.1.147, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_147
+
+record:permission-mode:
+  what: Current permission setting. The initiating action is unknown.
+  since: 2.1.91
+  owner: system
+  fields:
+    permissionMode: {since: 2.1.91, owner: system, handling: captured, note: "Emit changes as system observations without assuming a specific initiating action."}
+    sessionId: *sessionId_2_1_91
+    type: *type_2_1_91
+
+record:pr-link:
+  what: A pull request reference already present in tool output.
+  since: 2.1.252
+  owner: none
+  fields:
+    prNumber: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A repository, PR number or URL from tool output."}
+    prRepository: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A repository, PR number or URL from tool output."}
+    prUrl: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A repository, PR number or URL from tool output."}
+    sessionId: *sessionId_2_1_252
+    timestamp: &timestamp_2_1_252 {since: 2.1.252, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_252
+
+record:progress:
+  what: Partial command output or hook start before the final result.
+  since: 2.1.32
+  owner: system
+  fields:
+    agentId: {since: 2.1.32, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    cwd: &cwd_2_1_32 {since: 2.1.32, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    data: {since: 2.1.32, owner: system, handling: repeats, note: "Intermediate command output or hook lifecycle repeated by execution records."}
+    gitBranch: &gitBranch_2_1_32 {since: 2.1.32, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    isSidechain: &isSidechain_2_1_32 {since: 2.1.32, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    parentToolUseID: {since: 2.1.32, owner: none, handling: bookkeeping, note: "A progress event links back to a tool id."}
+    parentUuid: &parentUuid_2_1_32 {since: 2.1.32, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    sessionId: &sessionId_2_1_32 {since: 2.1.32, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    slug: &slug_2_1_32 {since: 2.1.32, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    timestamp: &timestamp_2_1_32 {since: 2.1.32, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    toolUseID: {since: 2.1.32, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    type: *type_2_1_32
+    userType: &userType_2_1_32 {since: 2.1.32, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    uuid: &uuid_2_1_32 {since: 2.1.32, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    version: &version_2_1_32 {since: 2.1.32, owner: none, handling: bookkeeping, note: "A format or software version number."}
+
+record:queue-operation:
+  what: Input queue transitions for user messages and harness deliveries.
+  since: 2.1.91
+  owner: user
+  fields:
+    commandUuid: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Delivery identifiers and queue transition codes only."}
+    content: {since: 2.1.91, owner: user, handling: captured, note: "Match each enqueue with its delivery using the original relay envelope. Keep unmatched deliveries and mark withdrawn drafts."}
+    deliveryId: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Delivery identifiers and queue transition codes only."}
+    operation: {since: 2.1.91, owner: user, handling: captured, note: "Match each enqueue with its delivery using the original relay envelope. Keep unmatched deliveries and mark withdrawn drafts."}
+    reason: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Delivery identifiers and queue transition codes only."}
+    sessionId: *sessionId_2_1_91
+    timestamp: *timestamp_2_1_91
+    type: *type_2_1_91
+
+record:session-owner:
+  what: Account and organization identifiers.
+  since: 2.1.318
+  owner: none
+  fields:
+    accountUuid: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Account identifiers and ownership source only."}
+    organizationUuid: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Account identifiers and ownership source only."}
+    sessionId: *sessionId_2_1_318
+    type: *type_2_1_318
+    via: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Account identifiers and ownership source only."}
+
+record:system:
+  what: A harness event classified again by subtype.
+  since: 2.1.32
+  owner: system
+  fields:
+    agentId: *agentId_2_1_91
+    apiRefusalCategory: &apiRefusalCategory_2_1_170 {since: 2.1.170, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    apiRefusalExplanation: &apiRefusalExplanation_2_1_170 {since: 2.1.170, owner: system, handling: captured, note: "Capture distinct refusal or hook text with the event."}
+    cause: &cause_2_1_114 {since: 2.1.114, owner: system, handling: captured, note: "Capture API failure details and retry counts without HTTP headers."}
+    commandRun: &commandRun_2_1_280 {since: 2.1.280, owner: system, handling: repeats, note: "Parsed command name and arguments are already in the local command."}
+    compactMetadata: &compactMetadata_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    content: {since: 2.1.91, owner: system, handling: captured, note: "Classified by subtype. Recaps repeat earlier turns. Local commands preserve user input."}
+    cron: &cron_2_1_322 {since: 2.1.322, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    cronKind: &cronKind_2_1_322 {since: 2.1.322, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    cwd: *cwd_2_1_32
+    dataFlowOn: *dataFlowOn_2_1_353
+    direction: &direction_2_1_170 {since: 2.1.170, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    durationMs: &durationMs_2_1_32 {since: 2.1.32, owner: none, handling: bookkeeping, note: "Timing, retry, count or display parameters."}
+    entrypoint: *entrypoint_2_1_91
+    error: &error_2_1_92 {since: 2.1.92, owner: system, handling: captured, note: "Capture API failure details and retry counts without HTTP headers."}
+    failedHookErrorIndexes: &failedHookErrorIndexes_2_1_353 {since: 2.1.353, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    fallbackModel: &fallbackModel_2_1_170 {since: 2.1.170, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    gitBranch: *gitBranch_2_1_32
+    hasOutput: &hasOutput_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    hookAdditionalContext: &hookAdditionalContext_2_1_170 {since: 2.1.170, owner: system, handling: captured, note: "Capture distinct refusal or hook text with the event."}
+    hookCount: &hookCount_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    hookErrors: &hookErrors_2_1_114 {since: 2.1.114, owner: system, handling: captured, note: "Capture distinct refusal or hook text with the event."}
+    hookInfos: &hookInfos_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Command strings configure the hook and durationMs counts elapsed time. The observed promptText repeats the goal condition. Hook errors and delivered text have separate fields."}
+    isMeta: &isMeta_2_1_32 {since: 2.1.32, owner: none, handling: bookkeeping, note: "A harness routing flag with no message text."}
+    isSidechain: *isSidechain_2_1_32
+    level: &level_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    logicalParentUuid: &logicalParentUuid_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    maxRetries: &maxRetries_2_1_92 {since: 2.1.92, owner: system, handling: captured, note: "Capture API failure details and retry counts without HTTP headers."}
+    messageCount: &messageCount_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "Timing, retry, count or display parameters."}
+    nestedSession: *nestedSession_2_1_353
+    originalModel: &originalModel_2_1_170 {since: 2.1.170, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    parentUuid: *parentUuid_2_1_32
+    pendingBackgroundAgentCount: &pendingBackgroundAgentCount_2_1_322 {since: 2.1.322, owner: none, handling: bookkeeping, note: "Timing, retry, count or display parameters."}
+    preventedContinuation: &preventedContinuation_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    prompt: &prompt_2_1_322 {since: 2.1.322, owner: ai, handling: repeats, note: "Scheduled input is delivered as a separate user-role message and can cite its originating call."}
+    refusedUserMessageUuid: &refusedUserMessageUuid_2_1_220 {since: 2.1.220, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    requestId: &requestId_2_1_170 {since: 2.1.170, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    retractedMessageUuids: &retractedMessageUuids_2_1_170 {since: 2.1.170, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    retryAttempt: &retryAttempt_2_1_92 {since: 2.1.92, owner: system, handling: captured, note: "Capture API failure details and retry counts without HTTP headers."}
+    retryInMs: &retryInMs_2_1_92 {since: 2.1.92, owner: none, handling: bookkeeping, note: "Timing, retry, count or display parameters."}
+    sessionId: *sessionId_2_1_32
+    sessionKind: *sessionKind_2_1_177
+    session_id: *session_id_2_1_220
+    slug: *slug_2_1_32
+    stopReason: &stopReason_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    subtype: &subtype_2_1_32 {since: 2.1.32, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+    tag: &tag_2_1_358 {since: 2.1.358, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    taskId: &taskId_2_1_322 {since: 2.1.322, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    taskKind: &taskKind_2_1_322 {since: 2.1.322, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
+    timestamp: *timestamp_2_1_32
+    toolUseID: *toolUseID_2_1_114
+    trigger: &trigger_2_1_170 {since: 2.1.170, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    type: *type_2_1_32
+    upgradeNudge: &upgradeNudge_2_1_91 {since: 2.1.91, owner: system, handling: captured, note: "Bridge status and supplemental UI information."}
+    url: &url_2_1_91 {since: 2.1.91, owner: system, handling: captured, note: "Bridge status and supplemental UI information."}
+    userType: *userType_2_1_32
+    uuid: *uuid_2_1_32
+    version: *version_2_1_32
+
+record:tools-used:
+  what: Tool names accumulated by the CLI.
+  since: 2.1.318
+  owner: none
+  fields:
+    sessionId: *sessionId_2_1_318
+    tools: {since: 2.1.318, owner: none, handling: bookkeeping, note: "An inventory of tool names without inputs or results."}
+    type: *type_2_1_318
+
+record:user:
+  what: User input, harness relays and tool responses in the user role.
+  since: 2.0.74
+  owner: user
+  fields:
+    agentId: *agentId_2_0_74
+    classifierBoundary: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Classifier routing, directory, platform and repository status metadata. No extra message body."}
+    classifierMetaLines: {since: 2.1.220, owner: none, handling: bookkeeping, note: "Classifier routing, directory, platform and repository status metadata. No extra message body."}
+    cwd: *cwd_2_0_74
+    dataFlowOn: *dataFlowOn_2_1_353
+    entrypoint: *entrypoint_2_1_91
+    gitBranch: *gitBranch_2_0_74
+    imagePasteIds: {since: 2.1.112, owner: none, handling: bookkeeping, note: "Image identifiers. The source paths arrive in separate meta records."}
+    interruptedBySendNow: {since: 2.1.299, owner: user, handling: captured, note: "Explicit user decisions become signals. Automatic decisions add no user speech."}
+    interruptedMessageId: {since: 2.1.158, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    invokedSkill: {since: 2.1.358, owner: system, handling: captured, note: "Identifies a loaded skill. The meta message supplies its rule text."}
+    isCompactSummary: {since: 2.1.91, owner: ai, handling: repeats, note: "The generated recap restates previous turns and is excluded from user speech."}
+    isMeta: {since: 2.1.32, owner: none, handling: bookkeeping, note: "A routing flag. Read size notes only give dimensions. The local command caveat is fixed CLI boilerplate. Both are excluded."}
+    isSidechain: *isSidechain_2_0_74
+    isVirtual: {since: 2.1.322, owner: none, handling: bookkeeping, note: "A display flag. A virtual notice is marked outside the model context."}
+    isVisibleInTranscriptOnly: {since: 2.1.91, owner: none, handling: bookkeeping, note: "A visibility flag on compaction recaps."}
+    mcpMeta: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Execution flags, write category or MCP transport metadata. The response is in the result block."}
+    message: {since: 2.0.74, owner: user, handling: captured, note: "Dispatch by origin and flags. Keep only the sender’s text in each relayed message. Store channel or bridge_context metadata separately and add image_path to images. Separate harness reminders and attach pasted image paths. Read size notes and the fixed local command caveat have no new speech."}
+    nestedSession: *nestedSession_2_1_353
+    origin: {since: 2.1.92, owner: user, handling: captured, note: "Selects the author and peer name. Channel messages are user speech. The channel source and user, user_id or sender_id go into relay metadata."}
+    parentUuid: *parentUuid_2_0_74
+    permissionDecision: {since: 2.1.299, owner: user, handling: captured, note: "Explicit acceptance gives one approval unless the user answered a question or changed the proposal. A correction already includes approval."}
+    permissionMode: {since: 2.1.32, owner: none, handling: bookkeeping, note: "A mode value on a message. Mode changes have separate state records."}
+    promptId: {since: 2.1.91, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    promptSource: {since: 2.1.162, owner: user, handling: captured, note: "A queued source marks the delivery as queued. The source alone does not determine the author."}
+    queueOrigin: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Queue routing labels and flags. Delivery cannot be deduced from these flags. The payload is retained."}
+    queuePriority: {since: 2.1.177, owner: none, handling: bookkeeping, note: "Queue routing labels and flags. Delivery cannot be deduced from these flags. The payload is retained."}
+    queueSkipAttachments: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Queue routing labels and flags. Delivery cannot be deduced from these flags. The payload is retained."}
+    queueSkipSlashCommands: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Queue routing labels and flags. Delivery cannot be deduced from these flags. The payload is retained."}
+    queueTranscriptOnly: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Queue routing labels and flags. Delivery cannot be deduced from these flags. The payload is retained."}
+    refusedMessageId: *refusedMessageId_2_1_318
+    rowSource: *rowSource_2_1_353
+    sandboxed: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Execution flags, write category or MCP transport metadata. The response is in the result block."}
+    scheduledFireId: {since: 2.1.322, owner: system, handling: captured, note: "Schedule identifiers accompany the prompt. A matching earlier tool call is cited."}
+    scheduledTaskId: {since: 2.1.322, owner: system, handling: captured, note: "Schedule identifiers accompany the prompt. A matching earlier tool call is cited."}
+    sentAtMs: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Turn settings, positions and provenance. Turn origin cannot establish authorship of individual messages."}
+    serverClassifierContext: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Classifier routing, directory, platform and repository status metadata. No extra message body."}
+    sessionId: *sessionId_2_0_74
+    sessionKind: *sessionKind_2_1_177
+    session_id: *session_id_2_1_220
+    slug: *slug_2_1_29
+    sourceToolAssistantUUID: {since: 2.1.32, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    sourceToolUseID: {since: 2.1.91, owner: system, handling: captured, note: "Identifies a loaded skill. The meta message supplies its rule text."}
+    summarizedTurnPromptUuids: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    thinkingMetadata: {since: 2.1.32, owner: none, handling: bookkeeping, note: "Observed as a token limit or an empty list. Neither contains words."}
+    timestamp: *timestamp_2_0_74
+    todos: {since: 2.1.32, owner: none, handling: bookkeeping, note: "Observed as a token limit or an empty list. Neither contains words."}
+    toolCallEnded: {since: 2.1.353, owner: user, handling: captured, note: "Explicit user decisions become signals. Automatic decisions add no user speech."}
+    toolDenialAskedLater: {since: 2.1.358, owner: system, handling: repeats, note: "The accompanying result or message already carries the wording."}
+    toolDenialKind: {since: 2.1.220, owner: user, handling: captured, note: "Explicit user decisions become signals. Automatic decisions add no user speech."}
+    toolEndsTurn: {since: 2.1.322, owner: none, handling: bookkeeping, note: "Execution flags, write category or MCP transport metadata. The response is in the result block."}
+    toolRefusal: {since: 2.1.358, owner: system, handling: repeats, note: "The accompanying result or message already carries the wording."}
+    toolResultForClaude: {since: 2.1.358, owner: system, handling: repeats, note: "The accompanying result or message already carries the wording."}
+    toolResultRemedy: {since: 2.1.358, owner: none, handling: bookkeeping, note: "A rule action code and tool name for a UI affordance, without new wording."}
+    toolResultScreened: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Execution flags, write category or MCP transport metadata. The response is in the result block."}
+    toolResultWriteKind: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Execution flags, write category or MCP transport metadata. The response is in the result block."}
+    toolUseResult:
+      since: 2.1.32
+      owner: user
+      handling: captured
+      note: >-
+        Answers and annotations.<question>.notes are user text, even without a selected answer.
+        All other annotation keys, including preview, repeat options offered by the AI.
+        A userModified edit is a correction showing proposed and final values or structuredPatch.
+        A changed approved plan is a correction. For file-based approvals keep the plan in the tool result.
+    turnCompanion: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Turn settings, positions and provenance. Turn origin cannot establish authorship of individual messages."}
+    turnOrigin: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Turn settings, positions and provenance. Turn origin cannot establish authorship of individual messages."}
+    turnPosition: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Turn settings, positions and provenance. Turn origin cannot establish authorship of individual messages."}
+    turnPromptId: {since: 2.1.322, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    type: *type_2_0_74
+    usageLimitNote: {since: 2.1.299, owner: system, handling: repeats, note: "The accompanying result or message already carries the wording."}
+    userFeedback: {since: 2.1.299, owner: system, handling: repeats, note: "The accompanying result or message already carries the wording."}
+    userType: *userType_2_0_74
+    uuid: *uuid_2_0_74
+    version: *version_2_0_74
+    wakeupSource: {since: 2.1.322, owner: system, handling: captured, note: "Schedule identifiers accompany the prompt. A matching earlier tool call is cited."}
+
+record:worktree-state:
+  what: Worktree state after entering or leaving a worktree.
+  since: 2.1.114
+  owner: none
+  fields:
+    sessionId: &sessionId_2_1_114 {since: 2.1.114, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_114
+    worktreeSession: {since: 2.1.114, owner: none, handling: bookkeeping, note: "A worktree location and state reflecting previous tool activity."}
+
+system:api_error:
+  what: An API failure and retry notice outside the model context.
+  since: 2.1.92
+  owner: system
+  fields:
+    agentId: {since: 2.1.92, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    cause: *cause_2_1_114
+    cwd: {since: 2.1.92, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    entrypoint: {since: 2.1.92, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    error: *error_2_1_92
+    gitBranch: {since: 2.1.92, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    isSidechain: {since: 2.1.92, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    level: {since: 2.1.92, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    maxRetries: *maxRetries_2_1_92
+    parentUuid: {since: 2.1.92, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    retryAttempt: *retryAttempt_2_1_92
+    retryInMs: *retryInMs_2_1_92
+    sessionId: *sessionId_2_1_92
+    slug: {since: 2.1.92, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    subtype: {since: 2.1.92, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+    timestamp: {since: 2.1.92, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_92
+    userType: {since: 2.1.92, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    uuid: {since: 2.1.92, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    version: {since: 2.1.92, owner: none, handling: bookkeeping, note: "A format or software version number."}
+
+system:away_summary:
+  what: A recap of earlier turns for a returning user.
+  since: 2.1.112
+  owner: ai
+  fields:
+    content: {since: 2.1.112, owner: ai, handling: repeats, note: "A recap of earlier turns, excluded even though it was shown to the user."}
+    cwd: {since: 2.1.112, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    dataFlowOn: &dataFlowOn_2_1_358 {since: 2.1.358, owner: none, handling: bookkeeping, note: "A boolean flag on records with data flow tracking. It carries no text."}
+    entrypoint: {since: 2.1.112, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    gitBranch: {since: 2.1.112, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    isMeta: {since: 2.1.112, owner: none, handling: bookkeeping, note: "A harness routing flag with no message text."}
+    isSidechain: {since: 2.1.112, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    parentUuid: {since: 2.1.112, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    sessionId: *sessionId_2_1_112
+    sessionKind: *sessionKind_2_1_177
+    slug: {since: 2.1.112, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    subtype: {since: 2.1.112, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+    timestamp: {since: 2.1.112, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_112
+    userType: {since: 2.1.112, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    uuid: {since: 2.1.112, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    version: {since: 2.1.112, owner: none, handling: bookkeeping, note: "A format or software version number."}
+
+system:bridge_status:
+  what: Remote bridge connection status.
+  since: 2.1.91
+  owner: system
+  fields:
+    agentId: *agentId_2_1_91
+    content: &content_2_1_91 {since: 2.1.91, owner: system, handling: captured, note: "Keep the event wording as a system observation."}
+    cwd: *cwd_2_1_91
+    entrypoint: *entrypoint_2_1_91
+    gitBranch: *gitBranch_2_1_91
+    isMeta: &isMeta_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "A harness routing flag with no message text."}
+    isSidechain: *isSidechain_2_1_91
+    parentUuid: *parentUuid_2_1_91
+    sessionId: *sessionId_2_1_91
+    slug: *slug_2_1_91
+    subtype: &subtype_2_1_91 {since: 2.1.91, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+    timestamp: *timestamp_2_1_91
+    type: *type_2_1_91
+    upgradeNudge: *upgradeNudge_2_1_91
+    url: *url_2_1_91
+    userType: *userType_2_1_91
+    uuid: *uuid_2_1_91
+    version: *version_2_1_91
+
+system:compact_boundary:
+  what: A context compaction event.
+  since: 2.1.91
+  owner: system
+  fields:
+    agentId: *agentId_2_1_91
+    compactMetadata: *compactMetadata_2_1_91
+    content: *content_2_1_91
+    cwd: *cwd_2_1_91
+    dataFlowOn: *dataFlowOn_2_1_353
+    entrypoint: *entrypoint_2_1_91
+    gitBranch: *gitBranch_2_1_91
+    isMeta: *isMeta_2_1_91
+    isSidechain: *isSidechain_2_1_91
+    level: *level_2_1_91
+    logicalParentUuid: *logicalParentUuid_2_1_91
+    parentUuid: *parentUuid_2_1_91
+    sessionId: *sessionId_2_1_91
+    sessionKind: *sessionKind_2_1_177
+    slug: *slug_2_1_91
+    subtype: *subtype_2_1_91
+    timestamp: *timestamp_2_1_91
+    type: *type_2_1_91
+    userType: *userType_2_1_91
+    uuid: *uuid_2_1_91
+    version: *version_2_1_91
+
+system:informational:
+  what: A UI notice or the only trace of an unrecognized command.
+  since: 2.1.147
+  owner: system
+  fields:
+    content: {since: 2.1.147, owner: system, handling: captured, note: "Retain UI notices and recover the typed parts of unrecognized commands."}
+    cwd: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    dataFlowOn: *dataFlowOn_2_1_358
+    entrypoint: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    gitBranch: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    isMeta: *isMeta_2_1_147
+    isSidechain: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    level: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    parentUuid: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    sessionId: *sessionId_2_1_147
+    session_id: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    slug: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    subtype: {since: 2.1.147, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+    tag: *tag_2_1_358
+    timestamp: {since: 2.1.147, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_147
+    userType: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    uuid: {since: 2.1.147, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    version: {since: 2.1.147, owner: none, handling: bookkeeping, note: "A format or software version number."}
+
+system:local_command:
+  what: A local command or its output in a system envelope.
+  since: 2.1.91
+  owner: user
+  fields:
+    agentId: *agentId_2_1_91
+    commandRun: *commandRun_2_1_280
+    content: {since: 2.1.91, owner: user, handling: captured, note: "Parse the typed name and arguments as user input and separate terminal output."}
+    cwd: *cwd_2_1_91
+    entrypoint: *entrypoint_2_1_91
+    gitBranch: *gitBranch_2_1_91
+    isMeta: *isMeta_2_1_91
+    isSidechain: *isSidechain_2_1_91
+    level: *level_2_1_91
+    parentUuid: *parentUuid_2_1_91
+    sessionId: *sessionId_2_1_91
+    sessionKind: {since: 2.1.322, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    slug: *slug_2_1_91
+    subtype: *subtype_2_1_91
+    timestamp: *timestamp_2_1_91
+    type: *type_2_1_91
+    userType: *userType_2_1_91
+    uuid: *uuid_2_1_91
+    version: *version_2_1_91
+
+system:model_refusal_fallback:
+  what: A refusal followed by a model switch.
+  since: 2.1.170
+  owner: system
+  fields:
+    apiRefusalCategory: *apiRefusalCategory_2_1_170
+    apiRefusalExplanation: *apiRefusalExplanation_2_1_170
+    content: {since: 2.1.170, owner: system, handling: captured, note: "Keep the event wording as a system observation."}
+    cwd: {since: 2.1.170, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    direction: *direction_2_1_170
+    entrypoint: {since: 2.1.170, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    fallbackModel: *fallbackModel_2_1_170
+    gitBranch: {since: 2.1.170, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    isMeta: {since: 2.1.170, owner: none, handling: bookkeeping, note: "A harness routing flag with no message text."}
+    isSidechain: {since: 2.1.170, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    level: {since: 2.1.170, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    originalModel: *originalModel_2_1_170
+    parentUuid: {since: 2.1.170, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    refusedUserMessageUuid: *refusedUserMessageUuid_2_1_220
+    requestId: *requestId_2_1_170
+    retractedMessageUuids: *retractedMessageUuids_2_1_170
+    sessionId: {since: 2.1.170, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    slug: {since: 2.1.170, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    subtype: {since: 2.1.170, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+    timestamp: {since: 2.1.170, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    trigger: *trigger_2_1_170
+    type: *type_2_1_170
+    userType: {since: 2.1.170, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    uuid: {since: 2.1.170, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    version: {since: 2.1.170, owner: none, handling: bookkeeping, note: "A format or software version number."}
+
+system:model_refusal_no_fallback:
+  what: A refusal without a replacement response.
+  since: 2.1.252
+  owner: system
+  fields:
+    apiRefusalCategory: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    apiRefusalExplanation: {since: 2.1.252, owner: system, handling: captured, note: "Capture distinct refusal or hook text with the event."}
+    content: {since: 2.1.252, owner: system, handling: captured, note: "Keep the event wording as a system observation."}
+    cwd: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    entrypoint: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    gitBranch: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    isMeta: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A harness routing flag with no message text."}
+    isSidechain: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    level: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    originalModel: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    parentUuid: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    refusedUserMessageUuid: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    requestId: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    sessionId: *sessionId_2_1_252
+    slug: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    subtype: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+    timestamp: *timestamp_2_1_252
+    type: *type_2_1_252
+    userType: {since: 2.1.252, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    uuid: {since: 2.1.252, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    version: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A format or software version number."}
+
+system:scheduled_task_fire:
+  what: A scheduler event whose prompt is delivered separately.
+  since: 2.1.114
+  owner: system
+  fields:
+    content: {since: 2.1.114, owner: system, handling: captured, note: "Keep the event wording as a system observation."}
+    cron: *cron_2_1_322
+    cronKind: *cronKind_2_1_322
+    cwd: &cwd_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    entrypoint: &entrypoint_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    gitBranch: &gitBranch_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    isMeta: {since: 2.1.114, owner: none, handling: bookkeeping, note: "A harness routing flag with no message text."}
+    isSidechain: &isSidechain_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    parentUuid: &parentUuid_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    prompt: *prompt_2_1_322
+    sessionId: *sessionId_2_1_114
+    slug: &slug_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    subtype: &subtype_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "A routing label without message text."}
+    taskId: *taskId_2_1_322
+    taskKind: *taskKind_2_1_322
+    timestamp: &timestamp_2_1_114 {since: 2.1.114, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    type: *type_2_1_114
+    userType: &userType_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}
+    uuid: &uuid_2_1_114 {since: 2.1.114, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
+    version: &version_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "A format or software version number."}
+
+system:stop_hook_summary:
+  what: Hook run diagnostics and errors.
+  since: 2.1.114
+  owner: system
+  fields:
+    cwd: *cwd_2_1_114
+    dataFlowOn: *dataFlowOn_2_1_353
+    entrypoint: *entrypoint_2_1_114
+    failedHookErrorIndexes: *failedHookErrorIndexes_2_1_353
+    gitBranch: *gitBranch_2_1_114
+    hasOutput: *hasOutput_2_1_114
+    hookAdditionalContext: *hookAdditionalContext_2_1_170
+    hookCount: *hookCount_2_1_114
+    hookErrors: *hookErrors_2_1_114
+    hookInfos: *hookInfos_2_1_114
+    isSidechain: *isSidechain_2_1_114
+    level: {since: 2.1.114, owner: none, handling: bookkeeping, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
+    nestedSession: *nestedSession_2_1_353
+    parentUuid: *parentUuid_2_1_114
+    preventedContinuation: *preventedContinuation_2_1_114
+    sessionId: *sessionId_2_1_114
+    sessionKind: *sessionKind_2_1_177
+    session_id: *session_id_2_1_220
+    slug: *slug_2_1_114
+    stopReason: *stopReason_2_1_114
+    subtype: *subtype_2_1_114
+    timestamp: *timestamp_2_1_114
+    toolUseID: *toolUseID_2_1_114
+    type: *type_2_1_114
+    userType: *userType_2_1_114
+    uuid: *uuid_2_1_114
+    version: *version_2_1_114
+
+system:turn_duration:
+  what: Timing and message counts for a turn.
+  since: 2.1.32
+  owner: none
+  fields:
+    agentId: *agentId_2_1_91
+    cwd: *cwd_2_1_32
+    dataFlowOn: *dataFlowOn_2_1_353
+    durationMs: *durationMs_2_1_32
+    entrypoint: *entrypoint_2_1_91
+    gitBranch: *gitBranch_2_1_32
+    isMeta: *isMeta_2_1_32
+    isSidechain: *isSidechain_2_1_32
+    messageCount: *messageCount_2_1_91
+    nestedSession: *nestedSession_2_1_353
+    parentUuid: *parentUuid_2_1_32
+    pendingBackgroundAgentCount: *pendingBackgroundAgentCount_2_1_322
+    sessionId: *sessionId_2_1_32
+    sessionKind: *sessionKind_2_1_177
+    slug: *slug_2_1_32
+    subtype: *subtype_2_1_32
+    timestamp: *timestamp_2_1_32
+    type: *type_2_1_32
+    userType: *userType_2_1_32
+    uuid: *uuid_2_1_32
+    version: *version_2_1_32

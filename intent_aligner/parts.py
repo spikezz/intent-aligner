@@ -16,6 +16,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
+from intent_aligner.claude_timeline import record_key
 from intent_aligner.jsonl import Record, read_jsonl
 from intent_aligner.units import Item, Speech
 
@@ -70,9 +71,18 @@ def unit_start(merged: Path, items: Sequence[Item]) -> int:
 
 def record_line(merged: Path, uuid: str) -> int:
     """The 0-based line of the Claude record `uuid` in `merged`."""
-    record = re.sub(r"#(?:rule|push)-\d+$", "", uuid)
+    record = re.sub(r"#(?:rule|push|speech)-\d+$", "", uuid)
+    part = part_of(merged)
+    offset = part.first_line - 1 if part else 0
     for entry in read_jsonl(merged):
-        if isinstance(entry, Record) and entry.data.get("uuid") == record:
+        if not isinstance(entry, Record):
+            if record.startswith("missing:") and record.endswith(
+                f":{merged.stem}:{offset + entry.line}"
+            ):
+                return entry.line
+            continue
+        session = entry.data.get("sessionId", merged.stem)
+        if record_key(entry.data, entry.line + offset, session) == record:
             return entry.line
     raise ValueError(f"No record {uuid} in {merged}; the items were read from another file.")
 
@@ -91,7 +101,8 @@ def write_part(
     Returns the slice's path. A directory already holding the same part is kept, so a
     rerun cut at the same place goes on with it; one holding another part raises ValueError.
     """
-    lines = merged.read_text(encoding="utf-8").splitlines(keepends=True)
+    with merged.open("rb") as stream:
+        lines = list(stream)
     stop = len(lines) if end is None else end
     parent = part_of(merged)
     offset = parent.first_line - 1 if parent else 0
@@ -110,7 +121,7 @@ def write_part(
             raise ValueError(f"{directory} already holds another part; choose another directory.")
         return slice_path
     directory.mkdir(parents=True, exist_ok=True)
-    slice_path.write_text("".join(lines[begin:stop]), encoding="utf-8")
+    slice_path.write_bytes(b"".join(lines[begin:stop]))
     existing.write_text(part.model_dump_json(indent=1) + "\n", encoding="utf-8")
     return slice_path
 

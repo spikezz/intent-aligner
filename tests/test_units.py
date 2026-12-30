@@ -10,7 +10,8 @@ from typing import Any
 
 import pytest
 
-from intent_aligner import units
+from intent_aligner import claude_cut, units
+from intent_aligner.claude_schema import SCHEMA
 from intent_aligner.corpus import TOOL_ROOT
 from intent_aligner.parts import record_line, unit_start, write_part
 from intent_aligner.turns import human_prompts
@@ -44,7 +45,7 @@ def _write(tmp_path: Path, *records: dict[str, Any], name: str = "merged.jsonl")
 
 
 def test_unknown_record_type_raises(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="unknown record type 'brand-new'"):
+    with pytest.raises(ValueError, match="record:brand-new"):
         list(claude_units(_write(tmp_path, {"type": "brand-new"})))
 
 
@@ -194,8 +195,7 @@ def _queued(prompt: str, **extra: Any) -> dict[str, Any]:
         (
             "<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>"
             "\n<command-args>the plan</command-args>",
-            "<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>"
-            "\n<command-args>the plan</command-args>",
+            "/grill-me the plan",
         ),
         ("<bash-input>git status</bash-input>", "<bash-input>git status</bash-input>"),
         (
@@ -207,7 +207,7 @@ def _queued(prompt: str, **extra: Any) -> dict[str, Any]:
         ),
         (
             "<bridge_context>\nchat_type: p2p\n</bridge_context>\n\nleona?",
-            "<bridge_context>\nchat_type: p2p\n</bridge_context>\n\nleona?",
+            "leona?",
         ),
     ],
 )
@@ -232,7 +232,6 @@ def test_unlabelled_shell_output_is_a_system_observation(tmp_path: Path) -> None
 @pytest.mark.parametrize(
     "record",
     [
-        _claude_user("u1", "<command-name>/login</command-name>"),
         _claude_user("u1", "Continue from where you left off.", isMeta=True),
         _claude_user("u1", "summary", isCompactSummary=True),
     ],
@@ -269,7 +268,9 @@ def test_a_telegram_message_is_the_users(tmp_path: Path) -> None:
     first, second = claude_units(path)
 
     assert isinstance(first, UserMessage) and isinstance(second, UserMessage), (first, second)
-    assert (first.body, first.queued, second.queued) == (text, False, True), (first, second)
+    assert (first.body, first.queued, second.body, second.queued) == ("hi", False, "hi", True)
+    assert first.relay == second.relay and first.relay is not None
+    assert first.relay.via == "plugin:telegram:telegram" and first.relay.sender is None
 
 
 @pytest.mark.parametrize(
@@ -314,19 +315,11 @@ def _texts(items: list[units.Item]) -> list[tuple[str, str]]:
 
 
 def test_every_attachment_and_subtype_is_classified_once() -> None:
-    attachment_classes = [
-        set(units._RULE_ATTACHMENTS),
-        units._SETTING_ATTACHMENTS,
-        units._EVENT_ATTACHMENTS,
-        units._NUDGE_ATTACHMENTS,
-        units._STATE_ATTACHMENTS,
-        {"queued_command", "opened_file_in_ide"},
-    ]
-    attachments = [kind for cls in attachment_classes for kind in cls]
-
-    assert len(attachments) == len(set(attachments)) == 50, Counter(attachments).most_common(3)
-    assert not units._EVENT_SUBTYPES & units._STATE_SUBTYPES, units._EVENT_SUBTYPES
-    assert len(units._EVENT_SUBTYPES | units._STATE_SUBTYPES) == 11
+    kinds = [name for name in SCHEMA.root if name.startswith("attachment:")]
+    subtypes = [name for name in SCHEMA.root if name.startswith("system:")]
+    assert len(kinds) == 50 and len(subtypes) == 11
+    for name in subtypes:
+        assert SCHEMA.root[name].fields.keys() <= SCHEMA.root["record:system"].fields.keys()
 
 
 @pytest.mark.parametrize(
@@ -337,7 +330,7 @@ def test_every_attachment_and_subtype_is_classified_once() -> None:
 def test_an_unclassified_attachment_or_subtype_raises(
     tmp_path: Path, record: dict[str, Any]
 ) -> None:
-    with pytest.raises(ValueError, match=r"classify it in units\.py"):
+    with pytest.raises(ValueError, match=r"docs/public/cli-tracking\.md"):
         list(claude_units(_write(tmp_path, record)))
 
 
@@ -354,9 +347,8 @@ def test_a_setting_is_an_observation_only_when_it_changes(tmp_path: Path) -> Non
     )
 
     assert _texts(list(claude_units(path))) == [
-        ("observation", "plan_mode:\nplanFilePath: /p.md"),
-        ("observation", "plan_mode_exit:\nplanFilePath: /p.md"),
-        ("observation", "plan_mode:\nplanFilePath: /p.md"),
+        ("system_rules", "plan_mode:\nplanFilePath: /p.md"),
+        ("system_rules", "plan_mode_exit:\nplanFilePath: /p.md"),
         ("observation", "date:\ndate: 2026-01-01"),
         ("observation", "date:\ndate: 2026-01-02"),
     ]
@@ -390,7 +382,7 @@ def test_first_nudge_is_kept_and_repetitions_are_counted(tmp_path: Path) -> None
 
     assert _texts(items) == [
         ("observation", "todo_reminder:\nitemCount: 0"),
-        ("observation", "critical_system_reminder:\ncontent: stay in scope"),
+        ("system_rules", "stay in scope"),
     ]
     assert nudges == Counter(todo_reminder=1), nudges
 
@@ -400,20 +392,20 @@ def test_nudges_ignore_changing_counts_but_keep_the_first_of_each_kind_and_sessi
 ) -> None:
     merged = _write(
         tmp_path,
-        _attachment("total_tokens_reminder", "a", tokens=10),
-        _attachment("total_tokens_reminder", "b", tokens=20),
+        _attachment("total_tokens_reminder", "a", text="Budget 10"),
+        _attachment("total_tokens_reminder", "b", text="Budget 20"),
         _attachment("todo_reminder", "c", itemCount=2),
-        _attachment("total_tokens_reminder", "d", tokens=30),
+        _attachment("total_tokens_reminder", "d", text="Budget 30"),
         _attachment("todo_reminder", "e", itemCount=3),
-        _attachment("total_tokens_reminder", "f", tokens=40) | {"sessionId": "other"},
-        _attachment("total_tokens_reminder", "g", tokens=50),
+        _attachment("total_tokens_reminder", "f", text="Budget 40") | {"sessionId": "other"},
+        _attachment("total_tokens_reminder", "g", text="Budget 50"),
     )
     nudges: Counter[str] = Counter()
     items = list(claude_units(merged, nudges))
     assert _texts(items) == [
-        ("observation", "total_tokens_reminder:\ntokens: 10"),
+        ("observation", "Budget 10"),
         ("observation", "todo_reminder:\nitemCount: 2"),
-        ("observation", "total_tokens_reminder:\ntokens: 40"),
+        ("observation", "Budget 40"),
     ]
     assert nudges == Counter(total_tokens_reminder=3, todo_reminder=1)
 
@@ -439,7 +431,7 @@ def test_attachments_between_a_message_and_its_image_source_keep_the_image(
 
     assert isinstance(message, UserMessage), message
     assert message.images == ("/a.png",), message.images
-    assert isinstance(event, Observation), event
+    assert isinstance(event, SystemRules), event
 
 
 def test_a_file_opened_in_the_ide_is_the_users_the_first_time(tmp_path: Path) -> None:
@@ -452,7 +444,7 @@ def test_a_file_opened_in_the_ide_is_the_users_the_first_time(tmp_path: Path) ->
     (item,) = claude_units(path)
 
     assert isinstance(item, UserMessage), item
-    assert item.body == units._IDE_OPENED_FILE.format("/a.py"), item.body
+    assert item.body == claude_cut._IDE_OPENED_FILE.format("/a.py"), item.body
 
 
 _GOAL = (
@@ -484,7 +476,7 @@ def test_a_goal_is_the_users_and_its_relays_cite_it(
     assert isinstance(message, UserMessage) and message.body == _GOAL, message
     assert isinstance(check_in, Observation) and isinstance(verdict, Observation), check_in
     assert check_in.text == "Goal check-in: «[the user's /goal]» is still active.", check_in
-    assert verdict.text == "goal_status:\nmet: false\nreason: no", verdict
+    assert verdict.text == "[Not seen by the AI] goal_status:\nmet: false\nreason: no", verdict
 
 
 def test_a_goal_first_seen_in_its_sentinel_is_the_users(tmp_path: Path) -> None:
@@ -502,7 +494,7 @@ def test_a_goal_status_for_an_unseen_goal_states_it_first(tmp_path: Path) -> Non
 
     assert isinstance(message, UserMessage) and message.body == "ship it", message
     assert isinstance(verdict, Observation), verdict
-    assert verdict.text == "goal_status:\nmet: true\nreason: done", verdict
+    assert verdict.text == "[Not seen by the AI] goal_status:\nmet: true\nreason: done", verdict
 
 
 def test_a_goal_command_without_an_objective_is_not_a_message(tmp_path: Path) -> None:
@@ -530,7 +522,10 @@ def test_system_events_are_observations_and_system_state_is_not(tmp_path: Path) 
 
     assert _texts(list(claude_units(path))) == [
         ("observation", "Conversation compacted"),
-        ("observation", "api_error:\nstatus: 529\nretryAttempt: 1\nmaxRetries: 10"),
+        (
+            "observation",
+            "[Not seen by the AI] api_error:\nstatus: 529\nretryAttempt: 1\nmaxRetries: 10",
+        ),
         ("observation", "refused"),
     ]
 
@@ -565,7 +560,7 @@ def test_a_pdf_returned_by_a_read_is_skipped_like_an_image(tmp_path: Path) -> No
 def test_an_unknown_block_in_a_user_message_raises(tmp_path: Path) -> None:
     record = _claude_user("u1", [{"type": "brand_new"}], origin={"kind": "human"})
 
-    with pytest.raises(ValueError, match="Unknown block type 'brand_new'"):
+    with pytest.raises(ValueError, match="block:user:brand_new"):
         list(claude_units(_write(tmp_path, record)))
 
 
@@ -582,6 +577,11 @@ def test_every_human_message_and_tool_block_appears_once(
     cut: tuple[list[dict[str, Any]], list[units.Item]],
 ) -> None:
     records, items = cut
+    records = list(
+        {
+            r["uuid"]: r for r in records if "uuid" in r and "missing" not in r.get("_merge", {})
+        }.values()
+    )
     # Only labelled messages can be counted from the records: unlabelled text is the
     # user's or not by the cutter's own rules.
     labelled = {
@@ -601,14 +601,19 @@ def test_every_human_message_and_tool_block_appears_once(
         for b in r["message"]["content"]
     )
     kinds = Counter(type(item).__name__ for item in items)
-    rejections = sum(isinstance(x, UserSignal) and x.signal == "rejection" for x in items)
+    stopped = sum(
+        isinstance(x, UserSignal)
+        and x.signal in ("rejection", "interrupt")
+        and x.tool_use_id is not None
+        for x in items
+    )
     results = sum(isinstance(x, Observation) and x.origin == "tool_result" for x in items)
 
     sources = Counter(x.source.uuid for x in items if isinstance(x, UserMessage))
     assert labelled <= sources.keys(), (labelled - sources.keys(), kinds)
     assert max(sources.values(), default=1) == 1, sources.most_common(3)
     assert kinds["ToolCall"] == blocks["tool_use"], (kinds, blocks)
-    assert rejections + results == blocks["tool_result"], (rejections, results, blocks)
+    assert stopped + results == blocks["tool_result"], (stopped, results, blocks)
 
 
 @pytest.mark.parametrize("path", MERGED + CODEX_MERGED, ids=lambda p: p.name)
@@ -732,7 +737,9 @@ def _codex_expected(path: Path) -> Counter[str]:
             record = json.loads(line)
             payload = record.get("payload", {})
             kind = payload.get("type")
-            if kind == "item_completed" and payload["item"]["type"] == "UserMessage":
+            if "missing" in record.get("_merge", {}):
+                expected["Observation"] += 1
+            elif kind == "item_completed" and payload["item"]["type"] == "UserMessage":
                 text = next(b["text"] for b in payload["item"]["content"] if b["type"] == "text")
                 reply = text.startswith("<send_user_message_question_reply>")
                 expected["Observation" if reply else "UserMessage"] += 1
@@ -858,16 +865,14 @@ def test_rule_keys_and_deduplication_survive_part_boundaries(tmp_path: Path) -> 
     assert [(i.name, i.heading) for i in items if isinstance(i, SystemRules)] == [
         ("A.md", "First"),
         ("A.md", "Second"),
-        ("B.md", "First"),
         ("A.md", "Second"),
         ("A.md", "First"),
         ("A.md", "Second"),
-        ("B.md", "First"),
     ]
-    assert len({i.source.uuid for i in items}) == len(items) == 7
-    assert [record_line(merged, i.source.uuid) for i in items] == [0, 0, 0, 2, 4, 4, 4]
+    assert len({i.source.uuid for i in items}) == len(items) == 5
+    assert [record_line(merged, i.source.uuid) for i in items] == [0, 0, 2, 4, 4]
     part = write_part(merged, 1, None, None, tmp_path / "part", None, "test")
-    assert list(claude_units(part)) == items[3:]
+    assert list(claude_units(part)) == items[2:]
 
 
 def test_part_starts_at_the_speech_sharing_a_reminders_record(tmp_path: Path) -> None:
@@ -891,7 +896,6 @@ def test_part_starts_at_the_speech_sharing_a_reminders_record(tmp_path: Path) ->
                 "nested_memory",
                 path="B.md",
                 content={"content": "Rule", "type": "Project", "contentDiffersFromDisk": True},
-                parent="A.md",
             ),
             "B.md",
         ),
@@ -906,7 +910,6 @@ def test_part_starts_at_the_speech_sharing_a_reminders_record(tmp_path: Path) ->
             _attachment(
                 "invoked_skills",
                 skills=[{"name": "demo", "content": "Rule", "path": "S.md"}],
-                reason="start",
             ),
             "demo",
         ),
