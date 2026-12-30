@@ -337,7 +337,12 @@ def _headings(lines: list[str]) -> Iterator[tuple[int, int, int, str]]:
         if atx:
             title = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", atx[2] or "")
             yield start, index, len(atx[1]), title.strip()
-        elif index < len(lines) and line.strip() and not line.startswith(("    ", "\t")):
+        elif (
+            index < len(lines)
+            and line.strip()
+            and not re.match(r"^(?:\s|>|[-+*]\s|\d+[.)]\s)", line)
+            and "|" not in line
+        ):
             underline = _SETEXT.fullmatch(lines[index].rstrip("\r\n"))
             if underline and not _SETEXT.fullmatch(line) and not _HORIZONTAL_RULE.fullmatch(line):
                 index += 1
@@ -377,24 +382,26 @@ def _rule_chunks(heading: str, prefix: str, content: str, suffix: str) -> Iterat
 def rule_sections(text: str) -> Iterator[tuple[str, str]]:
     """Keep structural lines with the next body, or the last body at the end.
 
-    An attachment made solely of headings, separators and whitespace has no body.
-    Otherwise the sections concatenate to the original text.
+    A leaf heading can itself be a directive. Parent headings accompany their
+    first child. Only separators and whitespace have no independent meaning.
     """
     lines = text.splitlines(keepends=True)
     path: list[tuple[int, str]] = []
     sections: list[tuple[int, int, int, str]] = []
     start = content = 0
 
-    def finish(stop: int) -> None:
+    def finish(stop: int, next_level: int = 0) -> None:
         nonlocal start
         body = [i for i in range(content, stop) if _has_rule_text(lines[i])]
+        if not body and path and next_level <= path[-1][0]:
+            body = [content - 1]
         if body:
             heading = " / ".join(name for _, name in path)
             sections.append((start, body[0], body[-1] + 1, heading))
             start = stop
 
     for begin, end, level, title in _headings(lines):
-        finish(begin)
+        finish(begin, level)
         while path and path[-1][0] >= level:
             path.pop()
         path.append((level, title))

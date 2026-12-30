@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -12,12 +13,11 @@ from typing import Any
 
 import attrs
 
-from intent_aligner.claude_relay import deliveries
-from intent_aligner.claude_timeline import Timeline, local_command, scan, timeline_rows
+from intent_aligner.claude_schema import EDIT_FIELDS, SCHEMA, question_notes, same_json
+from intent_aligner.claude_speech import LINE_NUMBER, UTTERANCES, Part, parts, rendered_text
+from intent_aligner.claude_timeline import Timeline, scan, timeline_rows
 from intent_aligner.seeds import BERLIN
 from intent_aligner.units import (
-    _SYSTEM_REMINDER,
-    INTERRUPT_MARKERS,
     THINKING_SEPARATOR,
     AIText,
     AIThinking,
@@ -29,10 +29,8 @@ from intent_aligner.units import (
     ToolCall,
     UserMessage,
     UserSignal,
-    holds_only_reminders,
     render_tool_call,
     rule_sections,
-    strip_system_reminders,
 )
 
 # Claude Code's fixed openings for a tool call the user turned down. The safety-check
@@ -43,7 +41,6 @@ REJECTION_PREFIXES = (
     "The user doesn't want to take this action right now",
     "User denied this tool use.",
 )
-_IMAGE_SOURCE = "[Image: source: "
 
 
 @attrs.frozen(slots=True)
@@ -59,13 +56,9 @@ _RULE_ATTACHMENTS = {
     "output_style_instructions": _RuleFields("style", "name", "prompt"),
     "invoked_skills": _RuleFields("skills", "name", "content"),
 }
-_RULE_TEXT = {
-    "auto_mode",
-    "auto_mode_exit",
+_MODES = {"auto_mode", "auto_mode_exit", "plan_mode", "plan_mode_exit", "plan_mode_reentry"}
+_RULE_TEXT = _MODES | {
     "auto_mode_rules",
-    "plan_mode",
-    "plan_mode_exit",
-    "plan_mode_reentry",
     "remote_session_change",
     "critical_system_reminder",
     "bash_output_audience_note",
@@ -73,7 +66,6 @@ _RULE_TEXT = {
 }
 _SETTING_ATTACHMENTS = {
     "output_style",
-    "environment",
     "date",
     "date_change",
     "session_context",
@@ -86,7 +78,6 @@ _SETTING_ATTACHMENTS = {
     "session_cron_carry",
 }
 _EVENT_ATTACHMENTS = {
-    "file",
     "edited_text_file",
     "compact_file_reference",
     "task_status",
@@ -120,27 +111,61 @@ _IDE_OPENED_FILE = (
     "<ide_opened_file>The user opened the file {} in the IDE. This may or may not be "
     "related to the current task.</ide_opened_file>"
 )
-_GOAL_COMMAND = re.compile(
-    r"<command-name>/goal</command-name>.*?<command-args>(.*?)</command-args>", re.DOTALL
-)
-# Stands in for a /goal objective the harness repeats after the user set it.
 _GOAL_CITATION = "[the user's /goal]"
-_LOCAL_COMMAND_PREFIXES = (
-    "<command-name>",
-    "<command-message>",
-    "<local-command-stdout>",
-    "<local-command-stderr>",
-)
-_USER_WRAPPER_PREFIXES = (
-    "<bash-input>",
-    "<ide_opened_file>",
-    "<ide_selection>",
-    "<bridge_context>",
-    "<channel ",
-)
-# Output of a shell command the user ran after "!"; the model sees it.
-_USER_SHELL_OUTPUT_PREFIX = "<bash-stdout>"
-_LEADING_TAG = re.compile(r"<[\w-]+[\s>]")
+
+
+@attrs.frozen(kw_only=True)
+class _Calls:
+    """Forks inherit calls whose original record belongs to a different session."""
+
+    reads: dict[str, str] = attrs.Factory(dict)
+    files: dict[tuple[str, bytes], str] = attrs.Factory(dict)
+    current: dict[str, tuple[str, str]] = attrs.Factory(dict)
+    tasks: dict[str, set[tuple[str, str]]] = attrs.Factory(dict)
+    plans: set[bytes] = attrs.Factory(set)
+    names: dict[str, str] = attrs.Factory(dict)
+    proposals: dict[str, dict[str, Any]] = attrs.Factory(dict)
+    skills: dict[str, str] = attrs.Factory(dict)
+    scheduled: dict[str, str] = attrs.Factory(dict)
+
+    def record_file(self, path: str, body: str, call: str) -> None:
+        self.files[path, _digest(body)] = call
+        # A partial Read proves its own excerpt but cannot replace the known full file.
+        if call in self.reads and path in self.current:
+            previous, _ = self.current[path]
+            if body != previous and body in previous:
+                return
+        self.current[path] = body, call
+
+    def capture_file(self, path: str, body: str, source: str) -> str | None:
+        """Only the observed body can confirm a prediction from earlier edits."""
+        version = path, _digest(body)
+        prior = self.files.get(version)
+        if path in self.current:
+            previous, reference = self.current[path]
+            if previous == body:
+                prior = reference
+        self.files[version] = prior or source
+        self.current[path] = body, prior or source
+        return prior
+
+    def apply_edit(self, call: str, result: dict[str, Any]) -> None:
+        """Use the accepted arguments because the user can change the proposed edit."""
+        args = _edit_arguments(self.proposals[call]) | _edit_arguments(result)
+        path, old, new = args.get("filepath"), args.get("oldstring"), args.get("newstring")
+        if not isinstance(path, str) or path not in self.current:
+            return
+        body, _ = self.current[path]
+        if not isinstance(old, str) or not old or old not in body or not isinstance(new, str):
+            self.current.pop(path)
+            return
+        self.current[path] = body.replace(old, new, -1 if args.get("replaceall") else 1), call
+
+    def schedule(self, prompt: str) -> str | None:
+        """A reissued prompt refers to the latest corresponding call."""
+        return next(
+            (key for key in reversed(self.scheduled) if self.scheduled[key] == prompt), None
+        )
 
 
 @attrs.define(slots=True, kw_only=True)
@@ -148,85 +173,42 @@ class _ClaudeState:
     """What earlier records of one Claude session decide about later ones."""
 
     timeline: Timeline
-    line: int = 0
-    copies: dict[str, dict[str, Any]] = attrs.Factory(dict)
+    line: tuple[int, int] = (0, 0)
     events: set[str] = attrs.Factory(set)
     definitions: set[str] = attrs.Factory(set)
-    names: dict[str, str] = attrs.Factory(dict)
-    proposals: dict[str, dict[str, Any]] = attrs.Factory(dict)
-    skills: dict[str, str] = attrs.Factory(dict)
-    scheduled: dict[str, str] = attrs.Factory(dict)
-    paths: dict[str, str] = attrs.Factory(dict)
-    seen_nudges: set[str] = attrs.Factory(set)
+    calls: _Calls
+    has_history: bool = False
+    file_framings: set[str] = attrs.Factory(set)
+    environment_lines: set[str] = attrs.Factory(set)
+    task_entries: set[tuple[str, str, str, str]] = attrs.Factory(set)
+    seen_nudges: set[tuple[str, tuple[str, ...]]] = attrs.Factory(set)
+    task_lines: set[tuple[str, str]] = attrs.Factory(set)
     repeated_nudges: Counter[str] = attrs.Factory(Counter)
-    rules: set[str] = attrs.Factory(set)
-    settings: dict[str, str] = attrs.Factory(dict)
+    rules: dict[tuple[str, str], str] = attrs.Factory(dict)
+    settings: dict[str, str | dict[str, Any]] = attrs.Factory(dict)
     goals: dict[str, re.Pattern[str]] = attrs.Factory(dict)
-    opened_files: set[str] = attrs.Factory(set)
+    opened_files: set[tuple[str, str]] = attrs.Factory(set)
     thinking: list[str] = attrs.Factory(list)
 
-    def repeated(self, row: dict[str, Any], where: str) -> bool:
-        """Ignore reserialized messages only after comparing their conversation content."""
-        uuid = row["uuid"]
-        payload: dict[str, Any] = {
-            k: v
-            for k, v in row.items()
-            if k
-            not in {
-                "_merge",
-                "cwd",
-                "gitBranch",
-                "slug",
-                "parentUuid",
-                "version",
-                "sessionKind",
-                "promptId",
-                "toolUseResult",
-            }
-        }
-        if "message" in payload:
-            payload["message"] = {
-                k: v for k, v in row["message"].items() if k not in ("usage", "stop_reason")
-            }
-        result = row.get("toolUseResult")
-        if isinstance(result, dict):
-            payload["decisions"] = {
-                k: result[k] for k in ("answers", "plan", "interrupted") if k in result
-            }
-            if notes := _question_notes(result):
-                payload["notes"] = notes
-            if result.get("userModified"):
-                payload["modified"] = result
-        if uuid not in self.copies:
-            self.copies[uuid] = payload
-            return False
-        if self.copies[uuid] != payload:
-            raise ValueError(f"{where} has conflicting content for repeated UUID {uuid}.")
-        return True
-
-    def changed_setting(self, slot: str, text: str) -> bool:
+    def changed_setting(self, slot: str, value: str | dict[str, Any]) -> bool:
         """Record the value of a setting; whether it differs from the slot's last one."""
-        if self.settings.get(slot) == text:
+        if slot in self.settings and same_json(self.settings[slot], value):
             return False
-        self.settings[slot] = text
-        return True
-
-    def new_goal(self, objective: str) -> bool:
-        """Record a /goal objective; whether this is its first appearance in the file."""
-        words = objective.split()
-        key = " ".join(words)
-        if key in self.goals:
-            return False
-        # The harness re-flows the objective when it repeats it (a goal check-in puts
-        # it on one line), so it is matched across any whitespace.
-        self.goals[key] = re.compile(r"\s+".join(map(re.escape, words)))
+        self.settings[slot] = value
         return True
 
     def cite_goals(self, text: str) -> str:
-        """`text` with every known /goal objective replaced by a citation."""
-        for pattern in self.goals.values():
-            text = pattern.sub(_GOAL_CITATION, text)
+        """Only harness check-ins and feedback quote objectives."""
+        if text.lstrip().startswith(("Goal check-in:", "Stop hook feedback")):
+            for goal in sorted(self.goals, key=len, reverse=True):
+                cited, count = self.goals[goal].subn(_GOAL_CITATION, text, count=1)
+                if count:
+                    return cited
         return text
+
+
+def _digest(text: str) -> bytes:
+    return hashlib.sha256(text.encode()).digest()
 
 
 def cut(merged: Path, nudges: Counter[str] | None = None) -> Iterator[Item]:
@@ -238,62 +220,20 @@ def cut(merged: Path, nudges: Counter[str] | None = None) -> Iterator[Item]:
     offset = part.first_line - 1 if part else 0
     size = original.stat().st_size
     timelines = scan(original, size)
+    calls = _Calls()
     states: dict[str, _ClaudeState] = {}
 
     def records(path: Path, start: int, stop: int | None = None) -> Iterator[Item]:
-        pending: UserMessage | None = None
-        held: list[Item] = []
         limit = size if path == original else path.stat().st_size
         for line, record, timeline in timeline_rows(path, timelines, limit, start):
-            if stop is not None and line >= stop:
+            if stop is not None and line[0] >= stop:
                 break
             session = record["sessionId"]
             if session not in states:
-                states[session] = _ClaudeState(timeline=timeline)
+                states[session] = _ClaudeState(timeline=timeline, calls=calls)
             state = states[session]
             state.line = line
-            if line in timeline.skipped:
-                continue
-            where = f"{path}:{line}"
-            uuid = record["uuid"]
-            if uuid in timeline.repeated_ids and state.repeated(record, where):
-                continue
-            images = _image_sources(record)
-            if images is not None:
-                if pending is None or pending.source.session != session:
-                    raise ValueError(
-                        f"{where} image source record {record['uuid']} follows no user message; check its parentUuid chain."
-                    )
-                pending = pending.model_copy(update={"images": (*pending.images, *images)})
-                continue
-            items = list(_record_items(record, where, state))
-            if not items:
-                continue
-            # A local /goal acknowledgement can intervene before its pasted image paths.
-            kind = record.get("type")
-            hold = (
-                kind == "attachment"
-                or record.get("isMeta")
-                or record.get("subtype") == "local_command"
-                or (
-                    kind == "user"
-                    and str(record["message"]["content"]).startswith("<local-command-")
-                )
-            )
-            for item in items:
-                if pending and (isinstance(item, UserMessage) or not hold):
-                    yield pending
-                    yield from held
-                    pending, held = None, []
-                if isinstance(item, UserMessage):
-                    pending = item
-                elif pending:
-                    held.append(item)
-                else:
-                    yield item
-        if pending:
-            yield pending
-            yield from held
+            yield from _record_items(record, f"{path}:{line}", state)
 
     if offset:
         for _ in records(original, 0, offset):
@@ -311,56 +251,8 @@ def _source(record: dict[str, Any]) -> Source:
     return Source(session=record["sessionId"], uuid=record["uuid"], timestamp=stamp)
 
 
-def _text_of(content: str | list[dict[str, Any]]) -> str:
-    """Join the text blocks; images become "[image]" (their content is not read)."""
-    if isinstance(content, str):
-        return content
-    parts: list[str] = []
-    for block in content:
-        if block["type"] == "text":
-            parts.append(block["text"])
-        elif block["type"] == "image":
-            parts.append("[image]")
-        elif block["type"] == "document":
-            parts.append("[document]")
-        elif block["type"] == "tool_reference":
-            parts.append(f"[tool reference: {block['tool_name']}]")
-        else:
-            raise ValueError(f"Unknown content block type {block['type']!r}; extend _text_of.")
-    return "\n".join(parts)
-
-
-def _message_body(content: str | list[dict[str, Any]]) -> str:
-    """The typed text of a message; pasted images sit beside it as image blocks.
-
-    The text already holds an "[Image #N]" marker per pasted image, and segment
-    offsets count from the start of this text. VS Code puts the IDE wrapper and the
-    typed text in separate blocks; they are joined with a line break. An attached PDF
-    is a document block, not read, like an image.
-    """
-    if isinstance(content, str):
-        return content
-    for block in content:
-        if block["type"] not in ("text", "image", "document"):
-            raise ValueError(f"Unknown block type {block['type']!r} in a user message.")
-    texts: list[str] = [block["text"] for block in content if block["type"] == "text"]
-    if not texts:
-        raise ValueError("Expected a text block in a user message, got none.")
-    return "\n".join(texts)
-
-
-def _image_sources(record: dict[str, Any]) -> list[str] | None:
-    """Image paths of a "[Image: source: <path>]" meta record, None for any other record."""
-    if record.get("type") != "user" or not record.get("isMeta"):
-        return None
-    text = _text_of(record["message"]["content"])
-    if not text.startswith(_IMAGE_SOURCE):
-        return None
-    return [line.removeprefix(_IMAGE_SOURCE).removesuffix("]") for line in text.splitlines()]
-
-
 def _record_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
-    """The items of one record; the harness's repeats of a /goal objective become a citation."""
+    """Suffixes keep multiple items of one kind independently addressable."""
     pushes = speeches = thoughts = 0
     for item in _record_items_as_written(record, where, state):
         if isinstance(item, Observation) and item.origin != "tool_result":
@@ -368,7 +260,7 @@ def _record_items(record: dict[str, Any], where: str, state: _ClaudeState) -> It
             source = item.source
             if pushes > 1:
                 source = source.model_copy(update={"uuid": f"{source.uuid}#push-{pushes}"})
-            item = item.model_copy(update={"source": source, "text": state.cite_goals(item.text)})
+            item = item.model_copy(update={"source": source})
         elif isinstance(item, AIThinking):
             thoughts += 1
             if thoughts > 1:
@@ -377,12 +269,21 @@ def _record_items(record: dict[str, Any], where: str, state: _ClaudeState) -> It
                 )
                 item = item.model_copy(update={"source": key})
         elif isinstance(item, UserMessage | AIText):
+            if (
+                isinstance(item, UserMessage)
+                and item.delivered
+                and not speeches
+                and (paths := state.timeline.images.get(record["uuid"]))
+            ):
+                item = item.model_copy(update={"images": (*item.images, *paths)})
             speeches += 1
             if speeches > 1:
                 key = item.source.model_copy(
                     update={"uuid": f"{item.source.uuid}#speech-{speeches}"}
                 )
                 item = item.model_copy(update={"source": key})
+        if isinstance(item, UserMessage | AIText | ToolCall):
+            state.has_history = True
         yield item
 
 
@@ -390,18 +291,25 @@ def _record_items_as_written(
     record: dict[str, Any], where: str, state: _ClaudeState
 ) -> Iterator[Item]:
     kind = record.get("type")
+    for fields in state.timeline.tool_logs.get(state.line, ()):
+        if not fields:
+            continue
+        if kind == "call-started":
+            yield _observation(record, "system", _UNSEEN + render_tool_call(kind, fields))
+        else:
+            yield from _event(record, state, _UNSEEN + render_tool_call("declined-call", fields))
     if kind is None and record.get("_merge", {}).get("missing"):
         yield _observation(record, "system", record["_merge"]["missing"])
     elif state.line in state.timeline.commands:
-        yield from _human_items(record, state.timeline.commands[state.line], queued=False)
+        yield UserMessage(
+            source=_source(record),
+            body=state.timeline.commands[state.line],
+            queued=False,
+            images=(),
+        )
     elif kind == "queue-operation":
-        for text, delivered in state.timeline.queue.get(state.line, []):
-            if text.startswith("<task-notification>"):
-                yield _observation(
-                    record, "task_notification", text if delivered else _UNSEEN + text
-                )
-            else:
-                yield from _human_items(record, text, queued=True, delivered=delivered)
+        for part, delivered in state.timeline.ledger.fallback.get(state.line, []):
+            yield from _emit(record, [part], state, delivered)
     elif kind in ("permission-mode", "custom-title"):
         value = record["permissionMode" if kind == "permission-mode" else "customTitle"]
         if state.changed_setting(kind, value):
@@ -411,57 +319,50 @@ def _record_items_as_written(
         yield from _sections(record, state, [("systemPrompt", b["text"]) for b in prompts])
     elif kind == "attachment":
         yield from _attachment_items(record, where, state)
-        _remember_paths(state, record["attachment"], record["uuid"])
-        _remember_paths(state, record.get("rendered"), record["uuid"])
     elif kind == "system":
         yield from _system_items(record, state)
     elif kind == "assistant":
         yield from _assistant_items(record, state)
     elif kind == "user":
-        yield from _user_items(record, where, state)
+        yield from _emit(record, parts(record), state)
 
 
-def _remember_paths(state: _ClaudeState, data: Any, source: str) -> None:
-    pattern = state.timeline.file_pattern
-    if pattern is None:
-        return
-    if isinstance(data, dict):
-        for value in data.values():
-            _remember_paths(state, value, source)
-    elif isinstance(data, list):
-        for value in data:
-            _remember_paths(state, value, source)
-    elif isinstance(data, str):
-        for match in pattern.finditer(data):
-            # Keep the literal prefix searchable instead of testing a lookbehind at every byte.
-            if match.start() and re.match(r"[\w./-]", data[match.start() - 1]):
-                continue
-            state.paths.setdefault(match[0], source)
-
-
-def _event(record: dict[str, Any], state: _ClaudeState, text: str) -> Iterator[Observation]:
+def _event(
+    record: dict[str, Any], state: _ClaudeState, text: str, *, unseen: bool = False
+) -> Iterator[Observation]:
     if text.strip() and text not in state.events:
         state.events.add(text)
-        yield _observation(record, "system", text)
+        yield _observation(record, "system", _UNSEEN + text if unseen else text)
 
 
 def _attachment_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
     a = record["attachment"]
     kind = a["type"]
     if kind == "queued_command":
-        yield from _queued_items(record, where, state)
+        yield from _emit(record, parts(record), state)
     elif kind == "opened_file_in_ide":
-        if a["filename"] not in state.opened_files:
-            state.opened_files.add(a["filename"])
-            text = (
-                _attachment_body(record)
-                if "rendered" in record
-                else _IDE_OPENED_FILE.format(a["filename"])
-            )
-            yield from _human_items(record, text, queued=False)
+        text = rendered_text(record) or _IDE_OPENED_FILE.format(a["filename"])
+        identity = (a["filename"], text)
+        if identity not in state.opened_files:
+            state.opened_files.add(identity)
+            yield UserMessage(source=_source(record), body=text, queued=False, images=())
     elif kind == "goal_status":
         yield from _goal_status_items(record, state)
+        yield from _framing(record, state, [a["condition"]])
+    elif kind == "plan_file_reference":
+        rendered = rendered_text(record)
+        plan = rendered or a.get("planContent", "")
+        if plan and _digest(plan) not in state.calls.plans:
+            yield from _event(
+                record,
+                state,
+                rendered or render_tool_call("plan_file_reference", {"planContent": plan}),
+            )
+            state.calls.plans.add(_digest(plan))
     elif kind == "deferred_tools_record":
+        if rendered := rendered_text(record):
+            yield from _event(record, state, rendered)
+            return
         fresh = []
         for entry in a["entries"]:
             key = json.dumps(entry, sort_keys=True)
@@ -473,51 +374,219 @@ def _attachment_items(record: dict[str, Any], where: str, state: _ClaudeState) -
     elif kind in _RULE_ATTACHMENTS:
         yield from _rule_items(record, a, state)
     elif kind == "prompt_snapshot":
-        prompts = a["systemPrompt"]
+        prompts = a.get("systemPrompt") or []
         entries = [("cliPrefix", a["cliPrefix"])] if a.get("cliPrefix") else []
         entries.extend(
             ("systemPrompt", p) for p in ([prompts] if isinstance(prompts, str) else prompts)
         )
-        yield from _sections(record, state, entries)
+        yield from _rule_sources(record, state, entries)
     elif kind in _RULE_TEXT:
-        yield from _sections(record, state, [(kind, _attachment_body(record))])
-    elif kind in _SETTING_ATTACHMENTS:
         text = _attachment_body(record)
-        if kind == "session_cron_carry":
-            wakeup = a.get("wakeup") or {}
-            if call := state.scheduled.get(wakeup.get("prompt", "")):
-                text = _attachment_body(
-                    {
-                        **record,
-                        "attachment": {
-                            **a,
-                            "wakeup": {**wakeup, "prompt": f"See tool call {call}."},
-                        },
-                    }
+        if not text.strip():
+            raise ValueError(f"{where} rule attachment {kind} has no wording.")
+        sections = list(_sections(record, state, [(kind, text)]))
+        yield from sections
+        if kind in _MODES:
+            mode = kind.partition("_")[0]
+            active = "inactive" if kind.endswith("_exit") else "active"
+            if state.changed_setting(mode, active) and not sections:
+                keys = [state.rules[key] for key in rule_sections(text)]
+                yield _observation(
+                    record, "system", f"{mode} mode {active}. See rules {', '.join(keys)}."
                 )
+    elif kind == "environment":
+        if text := _environment(record, state):
+            yield _observation(record, "system", text)
+    elif kind in _SETTING_ATTACHMENTS:
         slot = "date" if kind == "date_change" else kind
         if kind == "dynamic_skill":
             slot += ":" + a["skillDir"]
-        comparison = text
-        if kind == "environment":
-            snapshot = {
-                k: v for k, v in a["snapshot"].items() if k not in ("workingDirectory", "cwd")
-            }
-            comparison = json.dumps(snapshot, sort_keys=True)
-        if state.changed_setting(slot, comparison):
+        text = _attachment_body(record)
+        value = text if kind in ("date", "date_change", "deferred_tools_delta") else _captured(a)
+        if state.changed_setting(slot, value):
+            if kind == "session_cron_carry":
+                prompt = (a.get("wakeup") or {}).get("prompt", "")
+                if prompt and (call := state.calls.schedule(prompt)):
+                    escaped = json.dumps(prompt, ensure_ascii=False)[1:-1]
+                    text = re.sub(
+                        r"(?<!\w)(?:" + re.escape(prompt) + "|" + re.escape(escaped) + r")(?!\w)",
+                        lambda _: f"See tool call {call}.",
+                        text,
+                    )
             yield _observation(record, "system", text)
+    elif kind == "file":
+        yield _observation(record, "system", _file_text(record, state))
     elif kind in _EVENT_ATTACHMENTS:
-        if kind == "file" and (prior := state.paths.get(a["filename"])):
-            text = f"File {a['filename']} was previously named in {prior}."
+        yield from _event(record, state, _attachment_body(record))
+    elif kind in _NUDGE_ATTACHMENTS and (text := _nudge(record, state)):
+        yield _observation(record, "system", text)
+
+
+def _mask_paths(text: str, paths: set[str | None]) -> str:
+    # A short relative path can also occur inside a word in the surrounding prose.
+    for path in sorted((p for p in paths if p), key=len, reverse=True):
+        text = re.sub(r"(?<!\w)" + re.escape(path) + r"(?!\w)", "\0", text)
+    return text
+
+
+def _environment(record: dict[str, Any], state: _ClaudeState) -> str:
+    snapshot = record["attachment"]["snapshot"]
+    directories = ("cwd", "workingDirectory")
+    changed = state.changed_setting(
+        "environment", {k: v for k, v in snapshot.items() if k not in directories}
+    )
+    text = rendered_text(record)
+    if not text:
+        return _attachment_text(record["attachment"]) if changed else ""
+
+    # A directory delta names both ends of the move, sometimes in the same line.
+    paths = {record.get("cwd"), *(snapshot.get(k) for k in directories)}
+    paths.update(
+        change.get("from")
+        for change in record["attachment"].get("changes") or ()
+        if isinstance(change, dict) and change.get("field") in directories
+    )
+    fresh: dict[str, str] = {}
+    for line in text.splitlines():
+        key = _mask_paths(line.strip(), paths)
+        if key and key not in state.environment_lines:
+            fresh.setdefault(key, line)
+    if not any(not re.fullmatch(r"#{1,6}(?:\s+.*)?", key) for key in fresh):
+        return ""
+    state.environment_lines.update(fresh)
+    return "\n".join(fresh.values())
+
+
+def _file_text(record: dict[str, Any], state: _ClaudeState) -> str:
+    a = record["attachment"]
+    path = a["filename"]
+    rendered = rendered_text(record)
+    body = _file_body(a.get("content"))
+    text = rendered or _attachment_text(a)
+    framing = rendered
+    if body is None:
+        body, framing = text, ""
+    elif body and rendered:
+        # A header or path can contain the same words as a short file.
+        numbered = LINE_NUMBER.search(rendered)
+        start = numbered.start() if numbered else 0
+        plain = LINE_NUMBER.sub("", rendered[start:])
+        before, match, after = plain.partition(body)
+        if match:
+            framing = (rendered[:start] + before + after).strip()
         else:
-            text = _attachment_body(record)
-        yield from _event(record, state, text)
-    elif kind in _NUDGE_ATTACHMENTS:
-        if kind in state.seen_nudges:
+            body, framing = text, ""
+    key = _mask_paths(framing, {path, a.get("displayPath")})
+    key = re.sub(r"\d+", "#", key)
+    fresh = key not in state.file_framings
+    state.file_framings.add(key)
+    if prior := state.calls.capture_file(path, body, record["uuid"]):
+        citation = f"File {path} was captured in {prior}."
+        return citation + "\n" + framing if fresh and framing else citation
+    return text
+
+
+_TASK_LINE = re.compile(r"^\s*(?:(?:#?\d+[.:)]?|[-*])\s+)?\[[^]\n]*\]\s+(.+)$")
+
+
+def _record_tasks(calls: _Calls, args: dict[str, Any]) -> None:
+    subject = args.get("subject") or args.get("content")
+    if isinstance(subject, str):
+        details = calls.tasks.setdefault(subject, set())
+        for field in ("description", "activeForm"):
+            if args.get(field):
+                details.add((field, args[field]))
+    for field in ("todos", "tasks"):
+        entries = args.get(field)
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict):
+                    _record_tasks(calls, entry)
+
+
+def _task_reminder(a: dict[str, Any], rendered: str, state: _ClaudeState) -> tuple[str, list[str]]:
+    """Only the nudge has counters. Numbers inside a task can identify different work."""
+    kind = a["type"]
+    fresh = []
+
+    def task(subject: str, line: str) -> None:
+        if subject not in state.calls.tasks and (kind, line) not in state.task_lines:
+            state.task_lines.add((kind, line))
+            fresh.append(line)
+
+    content = a.get("content")
+    if not rendered and isinstance(content, list) and content:
+        for entry in content:
+            if isinstance(entry, dict):
+                subject = entry.get("subject") or entry.get("content") or ""
+                description = entry.get("description") or ""
+                active = entry.get("activeForm") or ""
+                details = state.calls.tasks.get(subject)
+                if (
+                    details is not None
+                    and (not description or ("description", description) in details)
+                    and (not active or ("activeForm", active) in details)
+                ):
+                    continue
+                key = kind, subject, description, active
+                if key not in state.task_entries:
+                    state.task_entries.add(key)
+                    fresh.append(json.dumps(entry, ensure_ascii=False))
+            else:
+                task(str(entry), str(entry))
+        return "", fresh
+
+    prose: list[str] = []
+    heading = ""
+    for line in (rendered or _attachment_text(a)).splitlines():
+        if match := _TASK_LINE.fullmatch(line):
+            # The CLI adds a list heading after a blank line only when tasks exist.
+            if len(prose) > 1 and not prose[-2].strip() and prose[-1].endswith(":"):
+                heading = prose.pop()
+            task(match[1], line)
+        else:
+            prose.append(line)
+    if fresh and heading and (kind, heading) not in state.task_lines:
+        state.task_lines.add((kind, heading))
+        fresh.insert(0, heading)
+    return "\n".join(prose).strip(), fresh
+
+
+def _nudge(record: dict[str, Any], state: _ClaudeState) -> str:
+    a = record["attachment"]
+    kind = a["type"]
+    fresh: list[str] = []
+    if kind in ("task_reminder", "todo_reminder"):
+        text, fresh = _task_reminder(a, rendered_text(record), state)
+    else:
+        text = _attachment_body(record)
+    if text:
+        nudge = kind, tuple(re.split(r"\d+", text))
+        if nudge in state.seen_nudges:
             state.repeated_nudges[kind] += 1
         else:
-            state.seen_nudges.add(kind)
-            yield _observation(record, "system", _attachment_body(record))
+            state.seen_nudges.add(nudge)
+            fresh.insert(0, text)
+    elif not fresh:
+        state.repeated_nudges[kind] += 1
+    return "\n".join(fresh)
+
+
+def _file_body(content: Any) -> str | None:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict) and content.get("type") == "text":
+        return str(content["file"]["content"])
+    return None
+
+
+def _captured(a: dict[str, Any]) -> dict[str, Any]:
+    fields = SCHEMA.root["attachment:" + a["type"]].fields
+    return {
+        k: v
+        for k, v in a.items()
+        if k not in ("type", "timestamp") and fields[k].handling == "captured"
+    }
 
 
 def _sections(
@@ -528,18 +597,11 @@ def _sections(
     for name, text in entries:
         for heading, body in rule_sections(text):
             number += 1
-            if body in state.rules:
+            if (heading, body) in state.rules:
                 continue
-            state.rules.add(body)
             key = source.model_copy(update={"uuid": f"{source.uuid}#rule-{number}"})
+            state.rules[heading, body] = key.uuid
             yield SystemRules(source=key, name=name, heading=heading, body=body)
-
-
-_REMINDER_TAG = re.compile(r"</?system-reminder[^>]*>")
-
-
-def _rendered(record: dict[str, Any]) -> str:
-    return "\n".join(_text_of(block["content"]) for block in record["rendered"])
 
 
 def _rule_items(record: dict[str, Any], a: dict[str, Any], state: _ClaudeState) -> Iterator[Item]:
@@ -550,41 +612,54 @@ def _rule_items(record: dict[str, Any], a: dict[str, Any], state: _ClaudeState) 
         if entry and (body := entry.get(rule.body)):
             name = entry[rule.entry_name] if rule.entry_name else a["path"]
             entries.append((name, body))
+    yield from _rule_sources(record, state, entries)
+
+
+def _rule_sources(
+    record: dict[str, Any], state: _ClaudeState, entries: list[tuple[str, str]]
+) -> Iterator[Item]:
+    rendered = rendered_text(record)
+    if rendered:
+        entries = [
+            (name, body)
+            for name, body in entries
+            if body.strip() in rendered or _quoted(body.strip()) in rendered
+        ]
+    if not any(text.strip() for _, text in entries):
+        kind = record["attachment"]["type"]
+        if not rendered:
+            raise ValueError(f"Rule attachment {kind} has no wording.")
+        if kind == "prompt_snapshot":
+            yield from _event(record, state, rendered)
+        else:
+            yield from _sections(record, state, [(kind, rendered)])
+        return
     yield from _sections(record, state, entries)
-    if "rendered" in record:
-        framing = _rendered(record)
-        for _, body in entries:
-            if body.strip():
-                source = body.strip()
-                # Some renderers quote every line of a file as Markdown.
-                quoted = "\n".join("> " + line for line in source.splitlines())
-                framing = framing.replace(quoted if quoted in framing else source, "\0", 1)
-        for part in _REMINDER_TAG.sub("", framing).split("\0"):
-            yield from _event(record, state, part.strip())
+    yield from _framing(record, state, [body for _, body in entries])
 
 
-def _queued_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
-    attachment = record["attachment"]
-    prompt = attachment["prompt"]
-    text = _text_of(prompt)
-    origin = (attachment.get("origin") or {}).get("kind")
-    # A Telegram message relayed through a channel plugin is the user's own words.
-    if origin in (None, "human", "channel") and text.startswith(_LOCAL_COMMAND_PREFIXES):
-        yield from _local_items(record, text, state)
-    elif origin in ("human", "channel"):
-        yield from _human_items(record, _message_body(prompt), queued=True)
-    elif origin == "peer":
-        yield _peer(record, attachment["origin"], text)
-    elif (
-        origin == "task-notification"
-        or attachment.get("commandMode") == "task-notification"
-        or text.startswith("<task-notification>")
-    ):
-        yield _observation(record, "task_notification", text)
-    elif origin is None:
-        yield from _unlabelled_items(record, _message_body(prompt), where, state, queued=True)
-    else:
-        yield _observation(record, "system", text)
+def _quoted(text: str) -> str:
+    return "\n".join("> " + line for line in text.splitlines())
+
+
+def _framing(
+    record: dict[str, Any], state: _ClaudeState, emitted: list[str]
+) -> Iterator[Observation]:
+    if not record.get("rendered"):
+        return
+    framing = rendered_text(record)
+    for body in sorted(emitted, key=len, reverse=True):
+        if source := body.strip():
+            quoted = _quoted(source)
+            if quoted in framing:
+                framing = framing.replace(quoted, "\0", 1)
+            elif record["attachment"]["type"] == "goal_status":
+                pattern = r"\s+".join(map(re.escape, source.split()))
+                framing = re.sub(r"(?<!\w)" + pattern + r"(?!\w)", "\0", framing, count=1)
+            else:
+                framing = framing.replace(source, "\0", 1)
+    for part in framing.split("\0"):
+        yield from _event(record, state, part.strip())
 
 
 def _goal_status_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[Item]:
@@ -595,53 +670,52 @@ def _goal_status_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[
     first. The sentinel itself is no verdict.
     """
     status = record["attachment"]
-    if state.new_goal(status["condition"]):
-        yield from _human_items(record, status["condition"], queued=False)
+    yield from _emit(record, parts(record), state)
     if status.get("sentinel") and not status["met"]:
         return
     reason = status.get("reason")
-    if not status["met"] and reason and any(reason in t for t in state.timeline.feedback):
+    objective = status["condition"]
+    feedback = state.timeline.feedback.get(" ".join(objective.split()), [])
+    if (
+        not status["met"]
+        and reason
+        and any(
+            reason in t.splitlines()
+            or (t.rstrip().endswith(reason) and t.rstrip()[: -len(reason)].rstrip().endswith(":"))
+            for t in feedback
+        )
+    ):
         return
-    verdict = {"met": status["met"], "reason": reason}
+    if rendered_text(record):
+        return
+    verdict = {"condition": objective, "met": status["met"], "reason": reason}
     yield from _event(record, state, _UNSEEN + render_tool_call("goal_status", _present(verdict)))
 
 
 def _attachment_body(record: dict[str, Any]) -> str:
     a = record["attachment"]
     kind = a["type"]
-    if "rendered" in record:
-        text = _REMINDER_TAG.sub("", _rendered(record)).strip()
-    elif kind == "date_change":
-        text = render_tool_call("date", {"date": a["newDate"]})
-    elif kind in (
-        "critical_system_reminder",
-        "auto_mode_rules",
-        "silent_turn_reminder",
-        "batching_reminder_sent",
-        "total_tokens_reminder",
-    ) and (body := a.get("content") or a.get("text")):
-        text = body
-    else:
-        text = _attachment_text(a)
+    text = rendered_text(record) or _attachment_text(a)
     return _UNSEEN + text if kind in _NOT_SENT else text
 
 
 def _attachment_text(attachment: dict[str, Any]) -> str:
-    """The attachment as "type:" plus its fields, long text unwrapped so it reads as written."""
     kind = attachment["type"]
-    fields = {
-        key: value
-        for key, value in attachment.items()
-        if key not in ("type", "surfacedDefinitions", "digests")
-    }
-    if kind == "session_context":
+    fields = _captured(attachment)
+    if kind == "date_change":
+        return render_tool_call("date", {"date": fields["newDate"]})
+    if (kind in _RULE_TEXT or kind in _NUDGE_ATTACHMENTS) and len(fields) == 1:
+        body = fields.get("content") or fields.get("text")
+        if isinstance(body, str):
+            return body
+    if kind == "session_context" and "context" in fields:
         fields = {**fields.pop("context"), **fields}
-    elif kind == "environment":
+    elif kind == "environment" and "snapshot" in fields:
         fields = {**fields.pop("snapshot"), **fields}
     elif (
         kind == "file"
-        and isinstance(fields["content"], dict)
-        and fields["content"]["type"] == "text"
+        and isinstance(fields.get("content"), dict)
+        and fields["content"].get("type") == "text"
     ):
         fields["content"] = fields["content"]["file"]["content"]
     elif kind == "deferred_tools_record":
@@ -650,12 +724,15 @@ def _attachment_text(attachment: dict[str, Any]) -> str:
             f"{e['name']}: {e['description']}" for e in fields["entries"]
         )
     elif kind == "mcp_instructions_delta":
-        fields["addedBlocks"] = "\n\n".join(fields["addedBlocks"])
+        fields["addedBlocks"] = "\n\n".join(fields.get("addedBlocks") or [])
     elif kind in ("agent_listing_delta", "deferred_tools_delta"):
         fields["addedLines"] = "\n".join(fields.get("addedLines") or [])
     elif kind == "hook_additional_context":
         fields["content"] = "\n".join(fields["content"])
-    return render_tool_call(kind, _present(fields))
+    values = _present(fields)
+    if not values and kind in _RULE_TEXT and kind not in _MODES:
+        return ""
+    return render_tool_call(kind, values)
 
 
 def _present(fields: dict[str, Any]) -> dict[str, Any]:
@@ -666,7 +743,7 @@ def _present(fields: dict[str, Any]) -> dict[str, Any]:
 def _system_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[Item]:
     subtype = record["subtype"]
     if subtype == "local_command":
-        yield from _local_items(record, record["content"], state)
+        yield from _emit(record, parts(record), state)
     elif subtype == "api_error":
         error = {key: value for key, value in record["error"].items() if key != "headers"}
         retry = {k: record.get(k) for k in ("retryAttempt", "maxRetries", "cause")}
@@ -676,11 +753,17 @@ def _system_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[Item]
     elif subtype in ("model_refusal_no_fallback", "model_refusal_fallback"):
         text = record.get("content") or ""
         explanation = record.get("apiRefusalExplanation")
-        if explanation and explanation not in text:
+        if explanation and explanation not in text.splitlines() and explanation != text:
             text = (text + "\n" + explanation).strip()
         yield from _event(record, state, text)
     elif subtype in ("compact_boundary", "scheduled_task_fire"):
-        yield from _event(record, state, record["content"])
+        text = record["content"]
+        prompt = record.get("prompt")
+        if prompt and not state.calls.schedule(prompt) and prompt not in text.splitlines():
+            text += "\n" + prompt
+        yield _observation(record, "system", text)
+    elif subtype == "away_summary" and not state.has_history:
+        yield from _event(record, state, record["content"], unseen=True)
     elif subtype in ("informational", "bridge_status"):
         text = record["content"]
         for field in ("upgradeNudge", "url"):
@@ -695,32 +778,15 @@ def _system_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[Item]
 
 
 _TERMINAL_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*?(?:\x07|\x1b\\))")
-_OUTPUT = re.compile(r"<local-command-(stdout|stderr)>(.*?)</local-command-\1>", re.S)
-
-
-def _local_items(record: dict[str, Any], raw: str, state: _ClaudeState) -> Iterator[Item]:
-    text = strip_system_reminders(raw)
-    yield from _reminder_observation(record, raw)
-    command = local_command(text)
-    if command is not None:
-        queued = record["type"] == "attachment" or record.get("promptSource") == "queued"
-        if command.partition(" ")[0] == "/goal":
-            goal = _GOAL_COMMAND.search(text)
-            if goal and goal[1].strip() and state.new_goal(goal[1]):
-                yield UserMessage(source=_source(record), body=text, queued=queued, images=())
-        else:
-            yield UserMessage(source=_source(record), body=command, queued=queued, images=())
-    outputs = _OUTPUT.findall(text)
-    if not outputs and command is None:
-        raise ValueError(f"Unrecognized local command in {record['uuid']}.")
-    for _, output in outputs:
-        clean = _TERMINAL_ESCAPE.sub("", output).strip()
-        if clean:
-            yield _observation(record, "system", clean)
 
 
 def _assistant_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[Item]:
     message = record["message"]
+    unmatched = record.get("wireToolInputs", {}).keys() - {
+        b["id"] for b in message["content"] if b["type"] == "tool_use"
+    }
+    if unmatched:
+        raise ValueError("wireToolInputs has no matching tool call in the record.")
     for block in message["content"]:
         if block["type"] == "thinking":
             text = block.get("thinking") or ""
@@ -734,19 +800,26 @@ def _assistant_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[It
             yield AIThinking(source=_source(record), text=text, message_id=message.get("id"))
         elif block["type"] == "tool_use":
             call_id, name, args = block["id"], block["name"], block["input"]
-            state.names[call_id] = name
+            state.calls.names[call_id] = name
             if name in ("ScheduleWakeup", "CronCreate") and args.get("prompt"):
-                state.scheduled[args["prompt"]] = call_id
+                state.calls.scheduled[call_id] = args["prompt"]
             if name in ("Edit", "Write", "NotebookEdit", "ExitPlanMode"):
-                state.proposals[call_id] = args
+                state.calls.proposals[call_id] = args
             if name == "Skill" and args.get("skill"):
-                state.skills[call_id] = args["skill"]
-            _remember_paths(state, args, call_id)
+                state.calls.skills[call_id] = args["skill"]
+            if name in ("TaskCreate", "TaskUpdate", "TodoWrite"):
+                _record_tasks(state.calls, args)
+            if name == "Read" and args.get("file_path"):
+                state.calls.reads[call_id] = args["file_path"]
+            if name == "Write" and "content" in args and args.get("file_path"):
+                state.calls.record_file(args["file_path"], args["content"], call_id)
+                state.calls.plans.add(_digest(args["content"]))
+            if name == "ExitPlanMode" and args.get("plan"):
+                state.calls.plans.add(_digest(args["plan"]))
             text = render_tool_call(name, args)
             wire = record.get("wireToolInputs", {}).get(call_id, {})
-            original = {k: v for k, v in wire.items() if k not in args or args[k] != v}
+            original = {k: v for k, v in wire.items() if k not in args or not same_json(args[k], v)}
             if original:
-                _remember_paths(state, original, call_id)
                 text += "\n" + render_tool_call("Original arguments", original)
             yield ToolCall(
                 source=_source(record),
@@ -768,112 +841,78 @@ def _assistant_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[It
             else:
                 yield AIText(source=_source(record), text=text)
     explanation = (message.get("stop_details") or {}).get("explanation")
-    if explanation and not any(explanation in t for t in state.timeline.system_text):
-        yield from _event(record, state, _UNSEEN + explanation)
+    request = record.get("requestId", "")
+    if explanation and (request, "" if request else explanation) not in state.timeline.refusals:
+        yield _observation(record, "system", _UNSEEN + explanation)
 
 
-def _peer(record: dict[str, Any], origin: dict[str, Any], text: str) -> Observation:
-    return _observation(
-        record, "system", f"Message from {origin.get('name') or 'another Claude session'}:\n{text}"
-    )
-
-
-def _user_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
-    if record.get("isCompactSummary"):
-        return
-    content = record["message"]["content"]
-    origin = (record.get("origin") or {}).get("kind")
-    queued = record.get("promptSource") == "queued"
-    if isinstance(content, list) and any(b["type"] == "tool_result" for b in content):
-        for block in content:
-            if block["type"] == "tool_result":
-                yield from _result_items(record, block, state)
-        other = [b for b in content if b["type"] != "tool_result"]
-        if other:
-            yield from _unlabelled_items(record, _message_body(other), where, state, queued=True)
-        return
-    raw = _text_of(content)
-    text = strip_system_reminders(raw)
-    if origin == "peer":
-        yield _peer(record, record["origin"], raw)
-    elif text.startswith(_LOCAL_COMMAND_PREFIXES):
-        yield from _local_items(record, raw, state)
-    elif origin in ("human", "channel") or (
-        origin is None
-        and not record.get("isSidechain")
-        and text.startswith(("<bridge_context>", "<channel "))
-    ):
-        yield from _human_items(record, _message_body(content), queued=queued)
-    elif text in INTERRUPT_MARKERS:
-        yield from _reminder_observation(record, raw)
-        if state.line not in state.timeline.repeated_stops:
-            yield UserSignal(
-                source=_source(record), signal="interrupt", text=text, tool_use_id=None
+def _emit(
+    record: dict[str, Any], pieces: list[Part], state: _ClaudeState, delivered: bool = True
+) -> Iterator[Item]:
+    source = _source(record)
+    for index, part in enumerate(pieces):
+        text = part.body
+        kind = part.kind
+        if kind == "tool_result":
+            assert part.block is not None
+            yield from _result_items(record, part.block, text, state)
+        elif kind in UTTERANCES:
+            if kind == "goal":
+                if (state.line, index) in state.timeline.goal_echoes:
+                    continue
+                if delivered and text not in state.goals:
+                    pattern = r"\s+".join(map(re.escape, text.split()))
+                    state.goals[text] = re.compile(r"(?<!\w)" + pattern + r"(?!\w)")
+                text = part.raw
+            yield UserMessage(
+                source=source,
+                body=text,
+                queued=part.queued
+                or (kind == "goal" and state.line in state.timeline.ledger.matched),
+                delivered=delivered,
+                images=part.images,
+                relay=part.relay,
             )
-    elif origin == "task-notification" or text.startswith("<task-notification>"):
-        yield _observation(record, "task_notification", raw)
-    elif record.get("isMeta") or record.get("wakeupSource") or record.get("scheduledFireId"):
-        if (call := record.get("sourceToolUseID")) or record.get("invokedSkill"):
+        elif kind == "summary" and not state.has_history:
+            yield from _event(record, state, text)
+        elif kind == "interrupt":
+            if state.line not in state.timeline.repeated_stops:
+                yield UserSignal(source=source, signal="interrupt", text=text, tool_use_id=None)
+        elif kind == "peer":
+            origin = record.get("attachment", record).get("origin") or {}
+            yield _observation(
+                record,
+                "system",
+                f"Message from {origin.get('name') or 'another Claude session'}:\n{text}",
+            )
+        elif kind == "task_notification":
+            yield _observation(record, "task_notification", text if delivered else _UNSEEN + text)
+        elif kind == "skill":
+            call = str(record.get("sourceToolUseID"))
             name = (
                 (record.get("invokedSkill") or {}).get("name")
-                or state.skills.get(str(call))
-                or str(call)
+                or state.calls.skills.get(call)
+                or call
             )
-            yield from _sections(record, state, [(name, raw)])
-        elif text in state.scheduled:
-            yield from _reminder_observation(record, raw)
+            yield from _sections(record, state, [(name, text)])
+        elif kind == "shell_output":
+            clean = _TERMINAL_ESCAPE.sub("", text).strip()
+            if clean:
+                yield _observation(record, "system", clean)
+        elif kind in ("reminder", "scheduled", "meta"):
+            if kind == "meta":
+                text = state.cite_goals(text)
+            if kind == "meta" and re.fullmatch(
+                r"\[Image: original [^\n]+\]|<local-command-caveat>[^<]*</local-command-caveat>",
+                text,
+            ):
+                yield from _event(record, state, text)
+                continue
+            if kind != "reminder" and (scheduled := state.calls.schedule(text)):
+                text = f"Scheduled prompt from tool call {scheduled}."
             yield _observation(
-                record, "system", f"Scheduled prompt from tool call {state.scheduled[text]}."
+                record, "system", (_UNSEEN if record.get("isVirtual") else "") + text
             )
-        elif text.startswith(("[Image: original ", "<local-command-caveat>")) or (
-            isinstance(content, list) and all(b["type"] in ("image", "document") for b in content)
-        ):
-            yield from _reminder_observation(record, raw)
-        else:
-            yield _observation(record, "system", (_UNSEEN if record.get("isVirtual") else "") + raw)
-    elif holds_only_reminders(raw):
-        yield _observation(record, "system", raw)
-    elif origin is None:
-        yield from _unlabelled_items(record, _message_body(content), where, state, queued=queued)
-    else:
-        raise ValueError(f"{where} user record {record['uuid']} has unknown origin {origin!r}.")
-
-
-def _unlabelled_items(
-    record: dict[str, Any], raw: str, where: str, state: _ClaudeState, *, queued: bool
-) -> Iterator[Item]:
-    """Text without an origin that no record flag explains: the user's, unless wrapped.
-
-    The CLI labels typed text with `origin` only from 2.1.220 on, only in interactive
-    sessions, and not when the text starts with "/" (it is tried as a command first);
-    -p and VS Code sessions never carry it. Text the CLI writes itself is flagged
-    isMeta, isCompactSummary or as a tool result, or is a fixed marker, all handled
-    before this. A leading tag outside the known wrappers raises, because it may be a
-    new harness wrapper rather than typed text.
-    """
-    text = strip_system_reminders(raw)
-    if text.startswith(_USER_SHELL_OUTPUT_PREFIX):
-        yield _observation(record, "system", raw)
-        return
-    if record.get("isSidechain"):
-        raise ValueError(
-            f"{where} user record {record['uuid']} is a subagent prompt the main agent "
-            "wrote; cut the main session instead of a subagent transcript."
-        )
-    if (tag := _LEADING_TAG.match(text)) and not text.startswith(_USER_WRAPPER_PREFIXES):
-        raise ValueError(
-            f"{where} user record {record['uuid']} starts with an unknown tag: "
-            f"{tag[0]!r}; see docs/public/cli-tracking.md."
-        )
-    yield from _human_items(record, raw, queued=queued)
-
-
-def _question_notes(result: dict[str, Any]) -> dict[str, str]:
-    return {
-        question: annotation["notes"]
-        for question, annotation in (result.get("annotations") or {}).items()
-        if isinstance(annotation, dict) and annotation.get("notes") is not None
-    }
 
 
 def _answers(answers: dict[str, str], notes: dict[str, str]) -> str:
@@ -886,143 +925,181 @@ def _answers(answers: dict[str, str], notes: dict[str, str]) -> str:
     return "\n\n".join(parts)
 
 
-def _rejection(text: str, notes: dict[str, str]) -> tuple[str, str]:
+_CLARIFY = "The user wants to clarify"
+_CLARIFICATION = re.compile(r'(?m)^- "([^\n]*)"\r?\n[ \t]*Answer:[ \t]*(.*?)(?=\r?\n- "|\Z)', re.S)
+
+
+def _rejection(text: str, answers: dict[str, str]) -> tuple[str, str]:
     intro, marker, rest = text.partition("the user said:")
     if not marker:
-        return text, _answers({}, notes)
-    words, note, tail = rest.partition("\nNote:")
-    if words.strip().startswith("The user wants to clarify"):
-        answers = {}
-        question = ""
-        for line in words.splitlines():
-            if line.startswith('- "'):
-                question = line[3:].removesuffix('"')
-            if line.strip().startswith("Answer:"):
-                answer = line.partition(":")[2].strip()
-                if answer and answer != "(No answer provided)":
-                    answers[question] = answer
-        return re.sub(r"(?m)^[ \t]*Answer:.*$", "", text), _answers(answers, notes)
-    return intro + marker + note + tail, "\n\n".join(
-        filter(None, (words.strip(), _answers({}, notes)))
+        return text, ""
+    words, note, tail = rest.partition(
+        "\n\nNote: The user's next message may contain a correction or preference"
     )
+    if words.strip().startswith(_CLARIFY):
+
+        def extract(match: re.Match[str]) -> str:
+            question, answer = match.groups()
+            if (
+                not answer.strip()
+                or answer.strip() == "(No answer provided)"
+                or answers.get(question, answer) != answer
+            ):
+                return match[0]
+            answers[question] = answer
+            return match[0][: match.start(2) - match.start()]
+
+        return intro + marker + _CLARIFICATION.sub(extract, words) + note + tail, ""
+    return intro + marker + note + tail, words.strip()
 
 
-def _edit_correction(call: str, proposed: dict[str, Any], result: dict[str, Any]) -> str:
-    # Claude uses snake_case in tool inputs and both snake_case and camelCase in results.
-    arguments = {key.replace("_", "").lower(): key for key in proposed}
+def _edit_arguments(values: dict[str, Any]) -> dict[str, Any]:
+    return {k.replace("_", "").lower(): v for k, v in values.items()}
+
+
+def _edit_correction(call: str, tool: str, proposed: dict[str, Any], result: dict[str, Any]) -> str:
+    arguments = _edit_arguments(proposed)
     changes = []
     for field, final in result.items():
-        key = arguments.get(field.replace("_", "").lower())
-        if key is not None and proposed[key] != final:
-            changes.append(render_tool_call(field, {"Proposed": proposed[key], "Final": final}))
+        name = field.replace("_", "").lower()
+        if name not in EDIT_FIELDS[tool]:
+            continue
+        initial = arguments.get(name, False if name == "replaceall" else None)
+        if name not in arguments and (final is False or final is None):
+            continue
+        if not same_json(initial, final):
+            changes.append(render_tool_call(field, {"Proposed": initial, "Final": final}))
     if not changes:
-        changes.append(render_tool_call("Edit", {"structuredPatch": result.get("structuredPatch")}))
+        if not result.get("structuredPatch"):
+            raise ValueError(f"No change or patch for user-modified call {call}.")
+        changes.append(render_tool_call("Edit", {"structuredPatch": result["structuredPatch"]}))
     return "\n".join(
         [f"The user changed the proposal for tool call {call} before approving it.", *changes]
     )
 
 
+def _answer_echo(text: str, answers: dict[str, str], notes: dict[str, str]) -> bool:
+    if not answers or notes.keys() - answers.keys():
+        return False
+    pairs = ", ".join(
+        f'"{q}"="{a}"' + (f" user notes: {notes[q]}" if q in notes else "")
+        for q, a in answers.items()
+    )
+    return (
+        text
+        == f"User has answered your questions: {pairs}. You can now continue with the user's answers in mind."
+    )
+
+
 def _result_items(
-    record: dict[str, Any], block: dict[str, Any], state: _ClaudeState
+    record: dict[str, Any], block: dict[str, Any], text: str, state: _ClaudeState
 ) -> Iterator[Item]:
-    text = _text_of(block.get("content") or "")
     source = _source(record)
     call = block["tool_use_id"]
-    tool = state.names.get(call)
-    proposed = state.proposals.pop(call, {})
+    tool = state.calls.names.get(call)
+    proposed = state.calls.proposals.get(call, {})
     result = record.get("toolUseResult")
     data = result if isinstance(result, dict) else {}
+    if tool == "Read" and call in state.calls.reads and not block.get("is_error"):
+        body = LINE_NUMBER.sub("", text)
+        state.calls.record_file(state.calls.reads[call], body, call)
+    answers = dict(data.get("answers") or {})
+    notes = question_notes(data)
+    feedback = record.get("userFeedback") or ""
     denial = record.get("toolDenialKind")
-    if (
+    decision = record.get("permissionDecision") or {}
+    accepted = decision.get("decision") == "accept"
+    approved = accepted and decision.get("source") == "user_temporary"
+    error = bool(block.get("is_error"))
+    interrupt = (
         denial == "cancelled"
         or record.get("interruptedBySendNow")
         or record.get("toolCallEnded") == "stopped_during_run"
         or (denial == "interrupted" and text.startswith("Claude in Chrome tool call aborted"))
+        or (not denial and decision.get("decision") == "cancelled")
         or (
-            tool == "Bash"
+            not denial
+            and tool == "Bash"
             and data.get("interrupted")
             and "Command was aborted before completion" in text
             and state.line in state.timeline.queued_next
         )
-    ):
-        yield UserSignal(source=source, signal="interrupt", text=text, tool_use_id=call)
-        return
-    question = tool in (None, "AskUserQuestion")
-    notes = _question_notes(data) if question else {}
-    if text.startswith(REJECTION_PREFIXES):
-        template, words = _rejection(text, notes)
-        yield UserSignal(source=source, signal="rejection", text=template, tool_use_id=call)
-        if words:
-            yield UserMessage(source=source, body=words, queued=False, images=())
-        return
-    if denial == "user-rejected":
-        raise ValueError(f"Unrecognized rejection for tool call {call}.")
-    decision = record.get("permissionDecision") or {}
-    approved = decision.get("source") == "user_temporary" and decision.get("decision") == "accept"
-    correction = ""
-    if tool == "ExitPlanMode" and (approved or text.startswith("User has approved your plan")):
-        approved = True
-        plan = data.get("plan")
-        if plan is not None and proposed.get("plan") is not None and plan != proposed["plan"]:
-            correction = (
-                f"The user changed the proposed plan for tool call {call}.\nApproved plan:\n{plan}"
-            )
-        elif plan and proposed.get("plan") is None and plan not in text:
-            text += f"\nApproved plan:\n{plan}"
-    elif data.get("userModified") and tool in ("Edit", "Write", "NotebookEdit"):
-        correction = _edit_correction(call, proposed, data)
-    answers = _answers(data.get("answers") or {}, notes) if question else ""
-    if correction:
-        yield UserSignal(source=source, signal="correction", text=correction, tool_use_id=call)
-    elif approved and tool != "AskUserQuestion" and not answers:
-        yield UserSignal(
-            source=source,
-            signal="approval",
-            text=f"User approved tool call {call}.",
-            tool_use_id=call,
-        )
-    if answers:
-        text = "The user answered in the following message."
-    yield Observation(
-        source=source,
-        origin="tool_result",
-        text=text,
-        tool_use_id=call,
-        is_error=bool(block.get("is_error")),
     )
-    if answers:
-        yield UserMessage(source=source, body=answers, queued=False, images=())
+    by_person = record.get("toolDenialByPerson")
+    rejected = (
+        denial == "user-rejected"
+        or by_person is True
+        or (
+            not denial
+            and by_person is None
+            and (
+                (
+                    decision.get("decision") == "reject"
+                    and decision.get("source") in ("user_abort", "user_reject", "user_temporary")
+                )
+                or (not decision and error and text.startswith(REJECTION_PREFIXES))
+            )
+        )
+    )
+    words = ""
+    if interrupt:
+        yield UserSignal(source=source, signal="interrupt", text=text, tool_use_id=call)
+    elif rejected:
+        template, words = (
+            _rejection(text, answers)
+            if error and not accepted and text.startswith(REJECTION_PREFIXES)
+            else (text, "")
+        )
+        yield UserSignal(source=source, signal="rejection", text=template, tool_use_id=call)
+    else:
+        if tool == "Edit" and not error and not denial and decision.get("decision") != "reject":
+            state.calls.apply_edit(call, data)
+        correction = ""
+        if tool == "ExitPlanMode" and (
+            approved
+            or (not decision and not denial and text.startswith("User has approved your plan"))
+        ):
+            approved = True
+            plan = data.get("plan")
+            if plan:
+                state.calls.plans.add(_digest(plan))
+            if plan is not None and proposed.get("plan") is not None and plan != proposed["plan"]:
+                correction = f"The user changed the proposed plan for tool call {call}.\nApproved plan:\n{plan}"
+            elif plan and proposed.get("plan") is None and plan not in text:
+                text += f"\nApproved plan:\n{plan}"
+        elif data.get("userModified"):
+            if not tool or tool not in EDIT_FIELDS:
+                raise ValueError(f"Unknown proposal for user-modified call {call}.")
+            correction = _edit_correction(call, tool, proposed, data)
+        if correction:
+            yield UserSignal(source=source, signal="correction", text=correction, tool_use_id=call)
+        elif approved and not denial and tool != "AskUserQuestion" and not answers and not notes:
+            yield UserSignal(
+                source=source,
+                signal="approval",
+                text=f"User approved tool call {call}.",
+                tool_use_id=call,
+            )
+        output = (
+            "The user answered in the following message."
+            if _answer_echo(text, answers, notes)
+            else text
+        )
+        yield Observation(
+            source=source, origin="tool_result", text=output, tool_use_id=call, is_error=error
+        )
+    if (
+        feedback in answers.values()
+        or feedback in notes.values()
+        or (feedback.startswith(_CLARIFY) and (rejected or not _CLARIFICATION.search(feedback)))
+    ):
+        feedback = ""
+    for body in dict.fromkeys((words, _answers(answers, notes), feedback)):
+        if body:
+            yield UserMessage(source=source, body=body, queued=False, images=())
 
 
 def _observation(record: dict[str, Any], origin: PushedOrigin, text: str) -> Observation:
     return Observation(
         source=_source(record), origin=origin, text=text, tool_use_id=None, is_error=False
     )
-
-
-def _reminder_observation(record: dict[str, Any], text: str) -> Iterator[Observation]:
-    """The <system-reminder> blocks of `text`, verbatim, as one system observation."""
-    blocks = _SYSTEM_REMINDER.findall(text)
-    if blocks:
-        yield _observation(record, "system", "\n".join(blocks))
-
-
-def _human_items(
-    record: dict[str, Any], typed: str, *, queued: bool, delivered: bool = True
-) -> Iterator[Item]:
-    """What the CLI injected into a typed message, then the message the user typed.
-
-    The CLI wrote the reminders, not the user, so they leave the message body but are
-    kept as a system observation.
-    """
-    yield from _reminder_observation(record, typed)
-    if not holds_only_reminders(typed):
-        for part in deliveries(strip_system_reminders(typed)):
-            yield UserMessage(
-                source=_source(record),
-                body=part.body,
-                queued=queued,
-                delivered=delivered,
-                images=part.images,
-                relay=part.relay,
-            )

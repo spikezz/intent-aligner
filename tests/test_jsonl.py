@@ -38,3 +38,27 @@ def test_raw_control_characters_are_accepted(tmp_path: Path) -> None:
     items = list(read_jsonl(_write(tmp_path, b'{"cmd":"a\tb"}')))
 
     assert items == [Record(line=0, data={"cmd": "a\tb"}, salvaged=False)], items
+
+
+def test_long_torn_string(tmp_path: Path) -> None:
+    from time import perf_counter
+
+    for tail in (b"", b"\\"):
+        line = b'{"type":"user","text":"' + b'\\"' * 524288 + tail
+        path = _write(tmp_path, line)
+        start = perf_counter()
+        (item,) = read_jsonl(path)
+        assert isinstance(item, DamagedLine) and item.kind == "user"
+        assert perf_counter() - start < 3
+
+
+def test_torn_prefix_followed_by_several_objects(tmp_path: Path) -> None:
+    line = b'{"n":0}{"type":"user","body":{"key":0},"text":"torn{ "n":1} {"n":2}{}'
+    first, gap, a, b, c = read_jsonl(_write(tmp_path, line))
+    assert isinstance(gap, DamagedLine) and gap.kind == "user"
+    assert [(i.part, i.data) for i in (first, a, b, c) if isinstance(i, Record)] == [
+        (0, {"n": 0}),
+        (1, {"n": 1}),
+        (2, {"n": 2}),
+        (3, {}),
+    ]

@@ -21,6 +21,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict
 
 from intent_aligner import claude, codex
+from intent_aligner.claude_schema import conversation_payload
 from intent_aligner.merge import CopyKey, MergeResult, Source, merge
 from intent_aligner.seeds import Platform, SessionSeed, load_seeds
 
@@ -149,7 +150,9 @@ def _merge_group(
     copy_key: CopyKey | None,
 ) -> MergedConversation:
     out = corpus / "merged" / f"{platform}-{seeds[0].session}.jsonl"
-    result: MergeResult = merge(sources, out, copy_key)
+    result: MergeResult = merge(
+        sources, out, copy_key, conversation_payload if platform == "claude" else None
+    )
     members = list(dict.fromkeys(s.session_id for s in sources))
     print(
         f"{out.name}: {len(members)} member(s), {result.records} records, "
