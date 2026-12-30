@@ -12,6 +12,7 @@ import pytest
 
 from intent_aligner import units
 from intent_aligner.corpus import TOOL_ROOT
+from intent_aligner.turns import human_prompts
 from intent_aligner.units import (
     Observation,
     ToolCall,
@@ -44,6 +45,120 @@ def test_unknown_record_type_raises(tmp_path: Path) -> None:
         list(claude_units(_write(tmp_path, {"type": "brand-new"})))
 
 
+@pytest.mark.parametrize("record", [{"sessionId": "s"}, {"type": None}, {"type": []}])
+def test_a_record_without_a_string_type_raises(tmp_path: Path, record: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="has no record type"):
+        list(claude_units(_write(tmp_path, record)))
+
+
+def _claude_user(uuid: str, content: str | list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+    return {
+        "type": "user",
+        "uuid": uuid,
+        "sessionId": "s",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "message": {"role": "user", "content": content},
+        **extra,
+    }
+
+
+def test_system_reminders_move_from_a_human_message_into_an_observation(tmp_path: Path) -> None:
+    text = "fix the bug<system-reminder>\nbe brief\n</system-reminder>\nplease"
+    path = _write(tmp_path, _claude_user("u1", text, origin={"kind": "human"}))
+
+    reminder, message = claude_units(path)
+
+    assert isinstance(reminder, Observation), reminder
+    assert reminder.origin == "system", reminder
+    assert reminder.text == "<system-reminder>\nbe brief\n</system-reminder>", reminder.text
+    assert isinstance(message, UserMessage), message
+    assert message.body == "fix the bug\nplease", message.body
+
+
+@pytest.mark.parametrize("origin", [None, {"kind": "human"}])
+def test_a_user_record_holding_only_system_reminders_is_a_system_observation(
+    tmp_path: Path, origin: dict[str, str] | None
+) -> None:
+    record = _claude_user("u1", "<system-reminder>ctx</system-reminder>\n", origin=origin)
+
+    (item,) = claude_units(_write(tmp_path, record))
+
+    assert isinstance(item, Observation), item
+    assert item.origin == "system", item
+    assert item.text.strip() == "<system-reminder>ctx</system-reminder>", item.text
+
+
+def test_a_queued_message_holding_only_system_reminders_is_a_system_observation(
+    tmp_path: Path,
+) -> None:
+    queued = {
+        "type": "attachment",
+        "uuid": "a1",
+        "sessionId": "s",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "attachment": {
+            "type": "queued_command",
+            "prompt": "<system-reminder>ctx</system-reminder>",
+            "origin": {"kind": "human"},
+        },
+    }
+
+    (item,) = claude_units(_write(tmp_path, queued))
+
+    assert isinstance(item, Observation), item
+    assert item.text == "<system-reminder>ctx</system-reminder>", item.text
+
+
+def test_human_prompts_skips_a_record_holding_only_system_reminders(tmp_path: Path) -> None:
+    human = {"kind": "human"}
+    reminder = _claude_user("u1", "<system-reminder>ctx</system-reminder>", origin=human)
+    typed = _claude_user("u2", "<system-reminder>ctx</system-reminder>hi", origin=human)
+
+    image = {"type": "image", "source": {"type": "base64", "data": ""}}
+    image_only = _claude_user("u3", [image], origin=human)
+    two_blocks = _claude_user(
+        "u4", [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}], origin=human
+    )
+
+    records = _write(tmp_path, reminder, typed, image_only, two_blocks)
+    assert list(human_prompts(records)) == [typed, image_only, two_blocks]
+
+
+def test_new_cli_state_records_are_known(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        {"type": "bridge-session", "sessionId": "s"},
+        {"type": "api-request-blob", "sessionId": "s", "message": {"content": "x"}},
+        {"type": "call-started", "sessionId": "s", "toolUseId": "t", "input": {}},
+        _claude_user("u1", "hi", origin={"kind": "human"}),
+    )
+
+    items = list(claude_units(path))
+
+    assert [type(i) for i in items] == [UserMessage], items
+
+
+def test_an_observation_keeps_its_system_reminders(tmp_path: Path) -> None:
+    text = "<system-reminder>ctx</system-reminder>\ntask done"
+    record = _claude_user("u1", text, origin={"kind": "task-notification"})
+
+    (item,) = claude_units(_write(tmp_path, record))
+
+    assert isinstance(item, Observation), item
+    assert item.text == text, item.text
+
+
+def test_system_reminders_beside_an_interrupt_become_an_observation(tmp_path: Path) -> None:
+    text = f"{units.INTERRUPT_MARKERS[0]}<system-reminder>ctx</system-reminder>"
+
+    reminder, signal = claude_units(_write(tmp_path, _claude_user("u1", text)))
+
+    assert isinstance(reminder, Observation), reminder
+    assert reminder.text == "<system-reminder>ctx</system-reminder>", reminder.text
+    assert isinstance(signal, UserSignal), signal
+    assert signal.text == units.INTERRUPT_MARKERS[0], signal.text
+
+
 def test_image_source_without_a_message_raises(tmp_path: Path) -> None:
     orphan = {
         "type": "user",
@@ -54,6 +169,368 @@ def test_image_source_without_a_message_raises(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="follows no user message"):
         list(claude_units(_write(tmp_path, orphan)))
+
+
+def _queued(prompt: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "type": "attachment",
+        "uuid": "a1",
+        "sessionId": "s",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "attachment": {"type": "queued_command", "prompt": prompt, **extra},
+    }
+
+
+# Shapes seen in local sessions from CLI 2.0-2.1.358: -p and VS Code prompts, typed
+# text starting with "/", and the wrappers around a user's action.
+@pytest.mark.parametrize(
+    ("content", "body"),
+    [
+        ("hey", "hey"),
+        ("/notes.md\nread this", "/notes.md\nread this"),
+        (
+            "<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>"
+            "\n<command-args>the plan</command-args>",
+            "<command-message>grill-me</command-message>\n<command-name>/grill-me</command-name>"
+            "\n<command-args>the plan</command-args>",
+        ),
+        ("<bash-input>git status</bash-input>", "<bash-input>git status</bash-input>"),
+        (
+            [
+                {"type": "text", "text": "<ide_opened_file>a.py</ide_opened_file>"},
+                {"type": "text", "text": "fix it"},
+            ],
+            "<ide_opened_file>a.py</ide_opened_file>\nfix it",
+        ),
+        (
+            "<bridge_context>\nchat_type: p2p\n</bridge_context>\n\nleona?",
+            "<bridge_context>\nchat_type: p2p\n</bridge_context>\n\nleona?",
+        ),
+    ],
+)
+def test_unlabelled_text_is_the_users(
+    tmp_path: Path, content: str | list[dict[str, Any]], body: str
+) -> None:
+    (item,) = claude_units(_write(tmp_path, _claude_user("u1", content)))
+
+    assert isinstance(item, UserMessage), item
+    assert (item.body, item.queued) == (body, False), item
+
+
+def test_unlabelled_shell_output_is_a_system_observation(tmp_path: Path) -> None:
+    text = "<bash-stdout>On branch main</bash-stdout><bash-stderr></bash-stderr>"
+
+    (item,) = claude_units(_write(tmp_path, _claude_user("u1", text)))
+
+    assert isinstance(item, Observation), item
+    assert (item.origin, item.text) == ("system", text), item
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        _claude_user("u1", "<command-name>/login</command-name>"),
+        _claude_user("u1", "Continue from where you left off.", isMeta=True),
+        _claude_user("u1", "summary", isCompactSummary=True),
+    ],
+)
+def test_unlabelled_cli_text_is_not_a_message(tmp_path: Path, record: dict[str, Any]) -> None:
+    items = list(claude_units(_write(tmp_path, record)))
+
+    assert not any(isinstance(i, UserMessage) for i in items), items
+
+
+def test_an_unknown_leading_tag_raises(tmp_path: Path) -> None:
+    record = _claude_user("u1", "<brand-new-wrapper>x</brand-new-wrapper>")
+
+    with pytest.raises(ValueError, match="unknown tag"):
+        list(claude_units(_write(tmp_path, record)))
+
+
+def test_a_subagent_prompt_raises(tmp_path: Path) -> None:
+    record = _claude_user("u1", "Warmup", isSidechain=True)
+
+    with pytest.raises(ValueError, match="subagent prompt"):
+        list(claude_units(_write(tmp_path, record)))
+
+
+def test_a_telegram_message_is_the_users(tmp_path: Path) -> None:
+    text = '<channel source="plugin:telegram:telegram">hi</channel>'
+    channel = {"kind": "channel", "server": "plugin:telegram:telegram"}
+    path = _write(
+        tmp_path,
+        _claude_user("u1", text, isMeta=True, origin=channel),
+        _queued(text, isMeta=True, origin=channel),
+    )
+
+    first, second = claude_units(path)
+
+    assert isinstance(first, UserMessage) and isinstance(second, UserMessage), (first, second)
+    assert (first.body, first.queued, second.queued) == (text, False, True), (first, second)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "kind"),
+    [
+        ("change the plan", UserMessage),
+        ("<task-notification>done</task-notification>", Observation),
+    ],
+)
+def test_an_unlabelled_queued_message(tmp_path: Path, prompt: str, kind: type) -> None:
+    (item,) = claude_units(_write(tmp_path, _queued(prompt, commandMode="prompt")))
+
+    assert isinstance(item, kind), item
+
+
+def _attachment(kind: str, uuid: str = "a1", **fields: Any) -> dict[str, Any]:
+    return {
+        "type": "attachment",
+        "uuid": uuid,
+        "sessionId": "s",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "attachment": {"type": kind, **fields},
+    }
+
+
+def _system(subtype: str | None, uuid: str = "s1", **fields: Any) -> dict[str, Any]:
+    return {
+        "type": "system",
+        "subtype": subtype,
+        "uuid": uuid,
+        "sessionId": "s",
+        "timestamp": "2026-01-01T00:00:00Z",
+        **fields,
+    }
+
+
+def _texts(items: list[units.Item]) -> list[tuple[str, str]]:
+    return [
+        (item.kind, item.body if isinstance(item, UserMessage) else item.text) for item in items
+    ]
+
+
+def test_every_attachment_and_subtype_is_classified_once() -> None:
+    attachment_classes = [
+        units._SETTING_ATTACHMENTS,
+        units._EVENT_ATTACHMENTS,
+        units._NUDGE_ATTACHMENTS,
+        units._STATE_ATTACHMENTS,
+        {"queued_command", "opened_file_in_ide"},
+    ]
+    attachments = [kind for cls in attachment_classes for kind in cls]
+
+    assert len(attachments) == len(set(attachments)) == 50, Counter(attachments).most_common(3)
+    assert not units._EVENT_SUBTYPES & units._STATE_SUBTYPES, units._EVENT_SUBTYPES
+    assert len(units._EVENT_SUBTYPES | units._STATE_SUBTYPES) == 11
+
+
+@pytest.mark.parametrize(
+    "record",
+    [_attachment("brand_new"), _system("brand_new"), _system(None)],
+    ids=["attachment", "subtype", "no subtype"],
+)
+def test_an_unclassified_attachment_or_subtype_raises(
+    tmp_path: Path, record: dict[str, Any]
+) -> None:
+    with pytest.raises(ValueError, match=r"classify it in units\.py"):
+        list(claude_units(_write(tmp_path, record)))
+
+
+def test_a_setting_is_an_observation_only_when_it_changes(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        _attachment("plan_mode", "a1", planFilePath="/p.md"),
+        _attachment("plan_mode", "a2", planFilePath="/p.md"),
+        _attachment("plan_mode_exit", "a3", planFilePath="/p.md"),
+        _attachment("plan_mode", "a4", planFilePath="/p.md"),
+        _attachment("date", "a5", date="2026-01-01"),
+        _attachment("date_change", "a6", newDate="2026-01-01"),
+        _attachment("date_change", "a7", newDate="2026-01-02"),
+    )
+
+    assert _texts(list(claude_units(path))) == [
+        ("observation", "plan_mode:\nplanFilePath: /p.md"),
+        ("observation", "plan_mode_exit:\nplanFilePath: /p.md"),
+        ("observation", "plan_mode:\nplanFilePath: /p.md"),
+        ("observation", "date:\ndate: 2026-01-01"),
+        ("observation", "date:\ndate: 2026-01-02"),
+    ]
+
+
+def test_a_deferred_tools_record_without_entries_is_not_a_change(tmp_path: Path) -> None:
+    entries = [{"name": "Monitor", "description": "Watch a script."}]
+    path = _write(
+        tmp_path,
+        _attachment("deferred_tools_record", "a1", entries=entries),
+        _attachment("deferred_tools_record", "a2", entries=[], toolInputCopies=[{"id": "t"}]),
+        _attachment("deferred_tools_record", "a3", entries=entries),
+    )
+
+    assert _texts(list(claude_units(path))) == [
+        ("observation", "deferred_tools_record:\nentries: Monitor: Watch a script.")
+    ]
+
+
+def test_an_event_is_an_observation_and_a_nudge_is_counted(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        _attachment("todo_reminder", "a1", content=[], itemCount=0),
+        _attachment("critical_system_reminder", "a2", content="stay in scope"),
+        _attachment("todo_reminder", "a3", content=[], itemCount=0),
+        _attachment("thinking_drop", "a4"),
+    )
+    nudges: Counter[str] = Counter()
+
+    items = list(claude_units(path, nudges))
+
+    assert _texts(items) == [("observation", "critical_system_reminder:\ncontent: stay in scope")]
+    assert nudges == Counter(todo_reminder=2), nudges
+
+
+def test_attachments_between_a_message_and_its_image_source_keep_the_image(
+    tmp_path: Path,
+) -> None:
+    image = {"type": "image", "source": {"type": "base64", "data": ""}}
+    source = _claude_user("u2", [{"type": "text", "text": "[Image: source: /a.png]"}], isMeta=True)
+    path = _write(
+        tmp_path,
+        _claude_user("u1", [{"type": "text", "text": "crop it"}, image], origin={"kind": "human"}),
+        _attachment("critical_system_reminder", "a1", content="stay in scope"),
+        source,
+    )
+
+    message, event = claude_units(path)
+
+    assert isinstance(message, UserMessage), message
+    assert message.images == ("/a.png",), message.images
+    assert isinstance(event, Observation), event
+
+
+def test_a_file_opened_in_the_ide_is_the_users_the_first_time(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        _attachment("opened_file_in_ide", "a1", filename="/a.py"),
+        _attachment("opened_file_in_ide", "a2", filename="/a.py"),
+    )
+
+    (item,) = claude_units(path)
+
+    assert isinstance(item, UserMessage), item
+    assert item.body == units._IDE_OPENED_FILE.format("/a.py"), item.body
+
+
+_GOAL = (
+    "<command-name>/goal</command-name>\n            <command-message>goal</command-message>"
+    "\n            <command-args>ship the\nparser</command-args>"
+)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [_claude_user("u1", _GOAL), _system("local_command", "u1", content=_GOAL)],
+    ids=["user record", "system record"],
+)
+def test_a_goal_is_the_users_and_its_relays_cite_it(
+    tmp_path: Path, command: dict[str, Any]
+) -> None:
+    path = _write(
+        tmp_path,
+        command,
+        _attachment("goal_status", "a0", met=False, condition="ship the\nparser", sentinel=True),
+        _claude_user("u2", _GOAL),
+        _claude_user("u3", "Goal check-in: «ship the parser» is still active.", isMeta=True),
+        _attachment("goal_status", "a1", met=False, condition="ship the\nparser", reason="no"),
+    )
+
+    # The sentinel and the repeated command add nothing.
+    message, check_in, verdict = claude_units(path)
+
+    assert isinstance(message, UserMessage) and message.body == _GOAL, message
+    assert isinstance(check_in, Observation) and isinstance(verdict, Observation), check_in
+    assert check_in.text == "Goal check-in: «[the user's /goal]» is still active.", check_in
+    assert verdict.text == "goal_status:\nmet: false\nreason: no", verdict
+
+
+def test_a_goal_first_seen_in_its_sentinel_is_the_users(tmp_path: Path) -> None:
+    sentinel = _attachment("goal_status", met=False, condition="ship the\nparser", sentinel=True)
+
+    (message,) = claude_units(_write(tmp_path, sentinel, _claude_user("u1", _GOAL)))
+
+    assert isinstance(message, UserMessage) and message.body == "ship the\nparser", message
+
+
+def test_a_goal_status_for_an_unseen_goal_states_it_first(tmp_path: Path) -> None:
+    status = _attachment("goal_status", met=True, condition="ship it", reason="done")
+
+    message, verdict = claude_units(_write(tmp_path, status))
+
+    assert isinstance(message, UserMessage) and message.body == "ship it", message
+    assert isinstance(verdict, Observation), verdict
+    assert verdict.text == "goal_status:\nmet: true\nreason: done", verdict
+
+
+def test_a_goal_command_without_an_objective_is_not_a_message(tmp_path: Path) -> None:
+    empty = _GOAL.replace("ship the\nparser", "")
+
+    items = list(claude_units(_write(tmp_path, _claude_user("u1", empty))))
+
+    assert not any(isinstance(i, UserMessage) for i in items), items
+
+
+def test_system_events_are_observations_and_system_state_is_not(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        _system("turn_duration", "s1", durationMs=5),
+        _system("compact_boundary", "s2", content="Conversation compacted"),
+        _system(
+            "api_error",
+            "s3",
+            error={"status": 529, "headers": {"date": "x"}},
+            retryAttempt=1,
+            maxRetries=10,
+        ),
+        _system("model_refusal_no_fallback", "s4", content="", apiRefusalExplanation="refused"),
+    )
+
+    assert _texts(list(claude_units(path))) == [
+        ("observation", "Conversation compacted"),
+        ("observation", "api_error:\nstatus: 529\nretryAttempt: 1\nmaxRetries: 10"),
+        ("observation", "refused"),
+    ]
+
+
+def test_a_model_fallback_is_a_system_observation(tmp_path: Path) -> None:
+    record = {
+        "type": "assistant",
+        "uuid": "x1",
+        "sessionId": "s",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "message": {
+            "model": "m",
+            "content": [{"type": "fallback", "from": {"model": "a"}, "to": {"model": "b"}}],
+        },
+    }
+
+    (item,) = claude_units(_write(tmp_path, record))
+
+    assert isinstance(item, Observation), item
+    assert (item.origin, item.text) == ("system", "fallback:\nfrom: a\nto: b"), item
+
+
+def test_a_pdf_returned_by_a_read_is_skipped_like_an_image(tmp_path: Path) -> None:
+    document = {"type": "document", "source": {"type": "base64", "data": ""}}
+    record = _claude_user("u1", [document], isMeta=True)
+
+    items = list(claude_units(_write(tmp_path, record)))
+
+    assert items == [], items
+
+
+def test_an_unknown_block_in_a_user_message_raises(tmp_path: Path) -> None:
+    record = _claude_user("u1", [{"type": "brand_new"}], origin={"kind": "human"})
+
+    with pytest.raises(ValueError, match="Unknown block type 'brand_new'"):
+        list(claude_units(_write(tmp_path, record)))
 
 
 @pytest.fixture(scope="module", params=MERGED, ids=lambda p: p.name)
@@ -69,13 +546,18 @@ def test_every_human_message_and_tool_block_appears_once(
     cut: tuple[list[dict[str, Any]], list[units.Item]],
 ) -> None:
     records, items = cut
-    human = sum((r.get("origin") or {}).get("kind") == "human" for r in records)
-    queued = sum(
-        r["type"] == "attachment"
-        and r["attachment"]["type"] == "queued_command"
-        and (r["attachment"].get("origin") or {}).get("kind") == "human"
+    # Only labelled messages can be counted from the records: unlabelled text is the
+    # user's or not by the cutter's own rules.
+    labelled = {
+        r["uuid"]
         for r in records
-    )
+        if (r.get("origin") or {}).get("kind") == "human"
+        or (
+            r["type"] == "attachment"
+            and r["attachment"]["type"] == "queued_command"
+            and (r["attachment"].get("origin") or {}).get("kind") == "human"
+        )
+    }
     blocks = Counter(
         b["type"]
         for r in records
@@ -86,8 +568,9 @@ def test_every_human_message_and_tool_block_appears_once(
     rejections = sum(isinstance(x, UserSignal) and x.signal == "rejection" for x in items)
     results = sum(isinstance(x, Observation) and x.origin == "tool_result" for x in items)
 
-    messages = [x for x in items if isinstance(x, UserMessage)]
-    assert (len(messages), sum(x.queued for x in messages)) == (human + queued, queued), kinds
+    sources = Counter(x.source.uuid for x in items if isinstance(x, UserMessage))
+    assert labelled <= sources.keys(), (labelled - sources.keys(), kinds)
+    assert max(sources.values(), default=1) == 1, sources.most_common(3)
     assert kinds["ToolCall"] == blocks["tool_use"], (kinds, blocks)
     assert rejections + results == blocks["tool_result"], (rejections, results, blocks)
 

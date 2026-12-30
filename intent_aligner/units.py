@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import attrs
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from intent_aligner.jsonl import DamagedLine, read_jsonl
@@ -136,10 +137,10 @@ REJECTION_PREFIXES = (
 )
 _IMAGE_SOURCE = "[Image: source: "
 # Records with conversation content are handled explicitly; everything else here
-# is session state. An unlisted type raises so that a new CLI version is noticed.
+# is session state. An unlisted type raises, so a new CLI version is classified
+# before its sessions are cut.
 _STATE_TYPES = frozenset(
     {
-        "system",
         "last-prompt",
         "mode",
         "permission-mode",
@@ -151,14 +152,200 @@ _STATE_TYPES = frozenset(
         "file-history-delta",
         "cost-state",
         "continued-in",
+        # Written by newer CLI versions; none carries conversation content.
+        # api-request-blob repeats a request already present as user/assistant records.
+        "derived-from",
+        "custom-title",
+        "bridge-session",
+        "relocated",
+        "tools-used",
+        "api-request",
+        "api-request-blob",
+        "api-request-route",
+        "api-request-shape",
+        # Account, PR, preview-page, artifact and worktree bookkeeping (CLI 2.1.2xx-2.1.3xx).
+        "session-owner",
+        "pr-link",
+        "frame-link",
+        "artifact-autoreact-ledger",
+        "artifact-comment-monitor",
+        "worktree-state",
+        # Partial Bash output and hook runs; the full output arrives as the tool result.
+        "progress",
+        # CLI 2.1.353: call-started repeats the tool_use input before the call runs;
+        # the data-flow records hold event ids and codes only.
+        "call-started",
+        "data-flow-records",
+        "data-flow-incomplete",
     }
 )
+# Attachments and system subtypes are closed lists like the record types: each value
+# is classified (cli-tracking.md, "归类") before its sessions are cut. A setting
+# becomes a system observation only when its value changes; an event becomes one in
+# place; a nudge is dropped and counted; state yields nothing. queued_command and
+# opened_file_in_ide relay the user and are handled on their own.
+_SETTING_ATTACHMENTS = frozenset(
+    {
+        "output_style",
+        "output_style_instructions",
+        "environment",
+        "date",
+        "date_change",
+        "instructions",
+        "nested_memory",
+        "session_context",
+        "model",
+        "auto_mode",
+        "auto_mode_exit",
+        "auto_mode_rules",
+        "plan_mode",
+        "plan_mode_exit",
+        "plan_mode_reentry",
+        "command_permissions",
+        "remote_session_change",
+        "skill_listing",
+        "dynamic_skill",
+        "agent_listing_delta",
+        "deferred_tools_delta",
+        "deferred_tools_record",
+        "mcp_instructions_delta",
+        "ultrathink_effort",
+        "session_cron_carry",
+    }
+)
+_EVENT_ATTACHMENTS = frozenset(
+    {
+        "file",
+        "edited_text_file",
+        "compact_file_reference",
+        "task_status",
+        "goal_status",
+        "invoked_skills",
+        "plan_file_reference",
+        "read_truncation_notice",
+        "hook_non_blocking_error",
+        "hook_cancelled",
+        "hook_system_message",
+        "hook_additional_context",
+        "critical_system_reminder",
+    }
+)
+_NUDGE_ATTACHMENTS = frozenset(
+    {
+        "total_tokens_reminder",
+        "task_reminder",
+        "todo_reminder",
+        "silent_turn_reminder",
+        "batching_reminder_sent",
+    }
+)
+_STATE_ATTACHMENTS = frozenset(
+    {
+        "prompt_snapshot",
+        "thinking_drop",
+        "credential_org",
+        "bash_output_audience_note",
+        "companion_intro",
+    }
+)
+# Settings that switch one thing on and off share a slot, so "on" after "off" counts
+# as a change.
+_SETTING_SLOTS = {
+    "date_change": "date",
+    "auto_mode_exit": "auto_mode",
+    "plan_mode_exit": "plan_mode",
+    "plan_mode_reentry": "plan_mode",
+}
+_EVENT_SUBTYPES = frozenset(
+    {
+        "compact_boundary",
+        "scheduled_task_fire",
+        "model_refusal_fallback",
+        "model_refusal_no_fallback",
+        "api_error",
+    }
+)
+# stop_hook_summary: what the Stop hook tells the model arrives as a user record.
+# away_summary is written for the returning user; the model does not see it.
+_STATE_SUBTYPES = frozenset(
+    {
+        "turn_duration",
+        "stop_hook_summary",
+        "bridge_status",
+        "informational",
+        "local_command",
+        "away_summary",
+    }
+)
+# The CLI's own wording for a file the user opened in the IDE, as it appears inline
+# in VS Code sessions.
+_IDE_OPENED_FILE = (
+    "<ide_opened_file>The user opened the file {} in the IDE. This may or may not be "
+    "related to the current task.</ide_opened_file>"
+)
+_GOAL_COMMAND = re.compile(
+    r"<command-name>/goal</command-name>.*?<command-args>(.*?)</command-args>", re.DOTALL
+)
+# Stands in for a /goal objective the harness repeats after the user set it.
+_GOAL_CITATION = "[the user's /goal]"
 # Meta records with no conversation content: the size note after an image Read
-# (the tool result already holds the image) and the caveat before local commands.
-_SKIPPED_META_PREFIXES = ("[Image: original ", "<local-command-caveat>")
+# (the tool result already holds the image), the PDF a Read returned (the tool result
+# already names the file; like images, its content is not read) and the caveat before
+# local commands.
+_SKIPPED_META_PREFIXES = ("[Image: original ", "[document]", "<local-command-caveat>")
 # Local slash commands (/login, /rate-limit-options) and their output never reach
 # the model.
 _LOCAL_COMMAND_PREFIXES = ("<command-name>", "<local-command-stdout>")
+# Wrappers the CLI and its bridges put around what the user did or said, kept in the
+# message as written: a skill command with its arguments (the skill text follows as a
+# meta record), a shell command typed after "!", the file opened or the lines selected
+# in VS Code, and the chat header the openclaw bridge puts before a relayed message.
+_USER_WRAPPER_PREFIXES = (
+    "<command-message>",
+    "<bash-input>",
+    "<ide_opened_file>",
+    "<ide_selection>",
+    "<bridge_context>",
+)
+# Output of a shell command the user ran after "!"; the model sees it.
+_USER_SHELL_OUTPUT_PREFIX = "<bash-stdout>"
+_LEADING_TAG = re.compile(r"<[\w-]+[\s>]")
+# Context the CLI injects into user text; the user never typed it.
+_SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+
+
+def strip_system_reminders(text: str) -> str:
+    """Remove the <system-reminder> blocks the CLI injects into user text.
+
+    Only the blocks go: the text around them keeps its own line breaks, and the
+    ends are trimmed only when a block was removed.
+
+    Examples:
+        >>> strip_system_reminders("fix it<system-reminder>be brief</system-reminder>")
+        'fix it'
+        >>> strip_system_reminders("<system-reminder>a</system-reminder>\\nhi")
+        'hi'
+        >>> strip_system_reminders("a<system-reminder>x</system-reminder>\\n\\nb")
+        'a\\n\\nb'
+        >>> strip_system_reminders("  typed as is  ")
+        '  typed as is  '
+    """
+    stripped = _SYSTEM_REMINDER.sub("", text)
+    return text if stripped == text else stripped.strip()
+
+
+def holds_only_reminders(text: str) -> bool:
+    """Whether `text` is <system-reminder> blocks and nothing else, so the user typed none of it.
+
+    Examples:
+        >>> holds_only_reminders("<system-reminder>ctx</system-reminder>\\n")
+        True
+        >>> holds_only_reminders("<system-reminder>ctx</system-reminder>hi")
+        False
+        >>> holds_only_reminders("")
+        False
+    """
+    return bool(text) and not strip_system_reminders(text)
 
 
 def render_tool_call(name: str, args: dict[str, Any]) -> str:
@@ -177,18 +364,62 @@ def render_tool_call(name: str, args: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def claude_units(merged: Path) -> Iterator[Item]:
+@attrs.define(slots=True, kw_only=True)
+class _ClaudeState:
+    """What earlier records of a file decide about later ones."""
+
+    nudges: Counter[str]
+    settings: dict[str, str] = attrs.Factory(dict)
+    goals: dict[str, re.Pattern[str]] = attrs.Factory(dict)
+    opened_files: set[str] = attrs.Factory(set)
+
+    def changed_setting(self, slot: str, text: str) -> bool:
+        """Record the value of a setting; whether it differs from the slot's last one."""
+        if self.settings.get(slot) == text:
+            return False
+        self.settings[slot] = text
+        return True
+
+    def new_goal(self, objective: str) -> bool:
+        """Record a /goal objective; whether this is its first appearance in the file."""
+        words = objective.split()
+        key = " ".join(words)
+        if key in self.goals:
+            return False
+        # The harness re-flows the objective when it repeats it (a goal check-in puts
+        # it on one line), so it is matched across any whitespace.
+        self.goals[key] = re.compile(r"\s+".join(map(re.escape, words)))
+        return True
+
+    def cite_goals(self, text: str) -> str:
+        """`text` with every known /goal objective replaced by a citation."""
+        for pattern in self.goals.values():
+            text = pattern.sub(_GOAL_CITATION, text)
+        return text
+
+
+def claude_units(merged: Path, nudges: Counter[str] | None = None) -> Iterator[Item]:
     """Yield the items of a merged Claude conversation in file (= timeline) order.
 
-    A user message is held back until the next item so that the image source
-    records following it can be attached.
-    Raises ValueError on a record shape this cutter does not know.
+    A user message is held back, together with what the attachments after it yield,
+    until another record yields something, so that the image source records
+    following it can be attached; the CLI writes attachments between the two.
+    Dropped nudge attachments are counted by type into `nudges` when it is given.
+    Raises ValueError on a record type or shape this cutter does not know.
     """
+    state = _ClaudeState(nudges=Counter() if nudges is None else nudges)
     pending: UserMessage | None = None
+    held: list[Item] = []
     for entry in read_jsonl(merged):
         if isinstance(entry, DamagedLine):
             raise ValueError(f"{merged}:{entry.line} is damaged; rebuild the merged corpus.")
         record = entry.data
+        kind = record.get("type")
+        if not isinstance(kind, str):
+            # A record without a string type is damage, not a new CLI version.
+            raise ValueError(
+                f"{merged}:{entry.line} has no record type; rebuild the merged corpus."
+            )
         image_paths = _image_sources(record)
         if image_paths is not None:
             if pending is None:
@@ -198,19 +429,27 @@ def claude_units(merged: Path) -> Iterator[Item]:
                 )
             pending = pending.model_copy(update={"images": (*pending.images, *image_paths)})
             continue
-        items = list(_record_items(record, merged, entry.line))
+        items = list(_record_items(record, f"{merged}:{entry.line}", state))
         if not items:
+            continue
+        message_free = not any(isinstance(item, UserMessage) for item in items)
+        if pending is not None and kind == "attachment" and message_free:
+            held.extend(items)
             continue
         if pending is not None:
             yield pending
-            pending = None
+            yield from held
+            pending, held = None, []
         for item in items:
             if isinstance(item, UserMessage):
                 pending = item
+            elif pending is not None:
+                held.append(item)
             else:
                 yield item
     if pending is not None:
         yield pending
+        yield from held
 
 
 def _source(record: dict[str, Any]) -> Source:
@@ -228,6 +467,8 @@ def _text_of(content: str | list[dict[str, Any]]) -> str:
             parts.append(block["text"])
         elif block["type"] == "image":
             parts.append("[image]")
+        elif block["type"] == "document":
+            parts.append("[document]")
         elif block["type"] == "tool_reference":
             parts.append(f"[tool reference: {block['tool_name']}]")
         else:
@@ -239,14 +480,19 @@ def _message_body(content: str | list[dict[str, Any]]) -> str:
     """The typed text of a message; pasted images sit beside it as image blocks.
 
     The text already holds an "[Image #N]" marker per pasted image, and segment
-    offsets count from the start of this text.
+    offsets count from the start of this text. VS Code puts the IDE wrapper and the
+    typed text in separate blocks; they are joined with a line break. An attached PDF
+    is a document block, not read, like an image.
     """
     if isinstance(content, str):
         return content
+    for block in content:
+        if block["type"] not in ("text", "image", "document"):
+            raise ValueError(f"Unknown block type {block['type']!r} in a user message.")
     texts: list[str] = [block["text"] for block in content if block["type"] == "text"]
-    if len(texts) != 1:
-        raise ValueError(f"Expected one text block in a user message, got {len(texts)}.")
-    return texts[0]
+    if not texts:
+        raise ValueError("Expected a text block in a user message, got none.")
+    return "\n".join(texts)
 
 
 def _image_sources(record: dict[str, Any]) -> list[str] | None:
@@ -259,33 +505,181 @@ def _image_sources(record: dict[str, Any]) -> list[str] | None:
     return [line.removeprefix(_IMAGE_SOURCE).removesuffix("]") for line in text.splitlines()]
 
 
-def _record_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[Item]:
+def _record_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
+    """The items of one record; the harness's repeats of a /goal objective become a citation."""
+    for item in _record_items_as_written(record, where, state):
+        if isinstance(item, Observation) and item.origin != "tool_result":
+            item = item.model_copy(update={"text": state.cite_goals(item.text)})
+        yield item
+
+
+def _record_items_as_written(
+    record: dict[str, Any], where: str, state: _ClaudeState
+) -> Iterator[Item]:
     kind = record.get("type")
     if kind in _STATE_TYPES:
         return
     if kind == "attachment":
-        yield from _attachment_items(record)
+        yield from _attachment_items(record, where, state)
+    elif kind == "system":
+        yield from _system_items(record, where, state)
     elif kind == "assistant":
         yield from _assistant_items(record)
     elif kind == "user":
-        yield from _user_items(record, merged, line)
+        yield from _user_items(record, where, state)
     else:
-        raise ValueError(f"{merged}:{line} has unknown record type {kind!r}; add it to units.py.")
+        raise ValueError(f"{where} has unknown record type {kind!r}; add it to units.py.")
 
 
-def _attachment_items(record: dict[str, Any]) -> Iterator[Item]:
+def _attachment_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
     attachment = record["attachment"]
-    if attachment["type"] != "queued_command":
+    kind = attachment["type"]
+    if kind == "queued_command":
+        yield from _queued_items(record, where, state)
+    elif kind == "opened_file_in_ide":
+        if attachment["filename"] not in state.opened_files:
+            state.opened_files.add(attachment["filename"])
+            text = _IDE_OPENED_FILE.format(attachment["filename"])
+            yield from _human_items(record, text, queued=False)
+    elif kind == "goal_status":
+        yield from _goal_status_items(record, state)
+    elif kind == "deferred_tools_record" and not attachment["entries"]:
+        # Without entries the record only notes tool-input copies or name-only
+        # announcements; letting it fill the slot would repeat the full tool list
+        # at the next record that carries one.
         return
-    text = _text_of(attachment["prompt"])
+    elif kind in _SETTING_ATTACHMENTS:
+        slot, text = _setting(attachment)
+        if state.changed_setting(slot, text):
+            yield _observation(record, "system", text)
+    elif kind in _EVENT_ATTACHMENTS:
+        yield _observation(record, "system", _attachment_text(attachment))
+    elif kind in _NUDGE_ATTACHMENTS:
+        state.nudges[kind] += 1
+    elif kind not in _STATE_ATTACHMENTS:
+        raise ValueError(
+            f"{where} has unknown attachment type {kind!r}; classify it in units.py "
+            "(cli-tracking.md, 归类)."
+        )
+
+
+def _queued_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
+    attachment = record["attachment"]
+    prompt = attachment["prompt"]
+    text = _text_of(prompt)
     origin = (attachment.get("origin") or {}).get("kind")
-    if origin == "human":
-        body = _message_body(attachment["prompt"])
-        yield UserMessage(source=_source(record), body=body, queued=True, images=())
+    # A Telegram message relayed through a channel plugin is the user's own words.
+    if origin in ("human", "channel"):
+        yield from _human_items(record, _message_body(prompt), queued=True)
     elif origin == "task-notification" or text.startswith("<task-notification>"):
         yield _observation(record, "task_notification", text)
+    elif origin is None:
+        yield from _unlabelled_items(record, _message_body(prompt), where, state, queued=True)
     else:
         yield _observation(record, "system", text)
+
+
+def _goal_status_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[Item]:
+    """The Stop hook's verdict on a /goal; the objective is the user's the first time it appears.
+
+    The CLI writes an unmet sentinel when the goal is set, often just before the /goal
+    command and alone when the command was queued, so the objective can appear here
+    first. The sentinel itself is no verdict.
+    """
+    status = record["attachment"]
+    if state.new_goal(status["condition"]):
+        yield from _human_items(record, status["condition"], queued=False)
+    if status.get("sentinel") and not status["met"]:
+        return
+    verdict = {"met": status["met"], "reason": status.get("reason")}
+    yield _observation(record, "system", render_tool_call("goal_status", _present(verdict)))
+
+
+def _setting(attachment: dict[str, Any]) -> tuple[str, str]:
+    """The slot a setting fills and the text of its value."""
+    kind = attachment["type"]
+    if kind == "date_change":
+        return "date", render_tool_call("date", {"date": attachment["newDate"]})
+    if kind == "nested_memory":
+        return f"{kind}:{attachment['path']}", _attachment_text(attachment)
+    if kind == "dynamic_skill":
+        return f"{kind}:{attachment['skillDir']}", _attachment_text(attachment)
+    return _SETTING_SLOTS.get(kind, kind), _attachment_text(attachment)
+
+
+def _attachment_text(attachment: dict[str, Any]) -> str:
+    """The attachment as "type:" plus its fields, long text unwrapped so it reads as written."""
+    kind = attachment["type"]
+    fields = {key: value for key, value in attachment.items() if key != "type"}
+    if kind == "output_style_instructions":
+        fields = {"style": fields["style"]["name"], "prompt": fields["style"]["prompt"]}
+    elif kind == "instructions":
+        fields["files"] = "\n\n".join(f"{f['path']}\n{f['content']}" for f in fields["files"])
+    elif kind == "nested_memory":
+        fields["content"] = fields["content"]["content"]
+    elif kind == "session_context":
+        fields = {**fields.pop("context"), **fields}
+    elif kind == "environment":
+        fields = {**fields.pop("snapshot"), **fields}
+    elif kind == "file" and fields["content"]["type"] == "text":
+        fields["content"] = fields["content"]["file"]["content"]
+    elif kind == "invoked_skills":
+        fields["skills"] = "\n\n".join(f"{s['name']}\n{s['content']}" for s in fields["skills"])
+    elif kind == "deferred_tools_record":
+        fields = {"entries": fields["entries"]}
+        fields["entries"] = "\n\n".join(
+            f"{e['name']}: {e['description']}" for e in fields["entries"]
+        )
+    elif kind == "mcp_instructions_delta":
+        fields["addedBlocks"] = "\n\n".join(fields["addedBlocks"])
+    elif kind in ("agent_listing_delta", "deferred_tools_delta"):
+        fields["addedLines"] = "\n".join(fields.get("addedLines") or [])
+    elif kind == "hook_additional_context":
+        fields["content"] = "\n".join(fields["content"])
+    return render_tool_call(kind, _present(fields))
+
+
+def _present(fields: dict[str, Any]) -> dict[str, Any]:
+    """The fields that hold a value; False and 0 are values."""
+    return {key: value for key, value in fields.items() if value not in (None, "", [], {})}
+
+
+def _system_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
+    subtype = record.get("subtype")
+    if subtype == "local_command":
+        # Newer CLI versions write a typed slash command as a system record.
+        yield from _goal_command_items(record, record["content"], state)
+    elif subtype in _STATE_SUBTYPES:
+        return
+    elif subtype == "api_error":
+        # The error's shape differs across CLI versions; the HTTP headers carry nothing.
+        error = {key: value for key, value in record["error"].items() if key != "headers"}
+        retry = {"retryAttempt": record.get("retryAttempt"), "maxRetries": record.get("maxRetries")}
+        yield _observation(record, "system", render_tool_call(subtype, _present(error | retry)))
+    elif subtype == "model_refusal_no_fallback":
+        yield _observation(
+            record, "system", record["content"] or record.get("apiRefusalExplanation") or ""
+        )
+    elif subtype in _EVENT_SUBTYPES:
+        yield _observation(record, "system", record["content"])
+    else:
+        raise ValueError(
+            f"{where} has unknown system subtype {subtype!r}; classify it in units.py "
+            "(cli-tracking.md, 归类)."
+        )
+
+
+def _goal_command_items(record: dict[str, Any], raw: str, state: _ClaudeState) -> Iterator[Item]:
+    """A /goal command with an objective is the user's message; other local commands are not.
+
+    /goal runs locally, but its objective reaches the model through the Stop hook for
+    the rest of the session. It is a message only the first time it appears.
+    """
+    goal = _GOAL_COMMAND.search(strip_system_reminders(raw))
+    if goal is not None and goal.group(1).strip() and state.new_goal(goal.group(1)):
+        yield from _human_items(record, raw, queued=False)
+    else:
+        yield from _reminder_observation(record, raw)
 
 
 def _assistant_items(record: dict[str, Any]) -> Iterator[Item]:
@@ -302,6 +696,9 @@ def _assistant_items(record: dict[str, Any]) -> Iterator[Item]:
                 input=block["input"],
                 text=render_tool_call(block["name"], block["input"]),
             )
+        elif block["type"] == "fallback":
+            switch = {"from": block["from"]["model"], "to": block["to"]["model"]}
+            yield _observation(record, "system", render_tool_call("fallback", switch))
         elif block["type"] == "text" and synthetic:
             yield _observation(record, "system", block["text"])
         elif block["type"] == "text":
@@ -310,33 +707,78 @@ def _assistant_items(record: dict[str, Any]) -> Iterator[Item]:
             raise ValueError(f"Unknown assistant block type {block['type']!r} in {record['uuid']}.")
 
 
-def _user_items(record: dict[str, Any], merged: Path, line: int) -> Iterator[Item]:
+def _user_items(record: dict[str, Any], where: str, state: _ClaudeState) -> Iterator[Item]:
     if record.get("isCompactSummary"):
         return
     content = record["message"]["content"]
     origin = (record.get("origin") or {}).get("kind")
     if origin == "human":
-        body = _message_body(content)
-        yield UserMessage(source=_source(record), body=body, queued=False, images=())
+        yield from _human_items(record, _message_body(content), queued=False)
         return
     if isinstance(content, list) and any(b["type"] == "tool_result" for b in content):
         for block in content:
             yield _tool_result_item(record, block)
         return
-    text = _text_of(content)
+    raw = _text_of(content)
+    # The record is classified without its reminders. An observation keeps them in its
+    # text; next to anything else they become a system observation of their own, because
+    # a record yields at most one observation (observations are found by uuid).
+    text = strip_system_reminders(raw)
     if record.get("isMeta"):
-        if not text.startswith(_SKIPPED_META_PREFIXES):
+        if origin == "channel":
+            # A Telegram message relayed through a channel plugin is the user's own words.
+            yield from _human_items(record, _message_body(content), queued=False)
+        elif text.startswith(_SKIPPED_META_PREFIXES):
+            yield from _reminder_observation(record, raw)
+        else:
             notification = origin == "task-notification"
-            yield _observation(record, "task_notification" if notification else "system", text)
+            yield _observation(record, "task_notification" if notification else "system", raw)
     elif text in INTERRUPT_MARKERS:
+        yield from _reminder_observation(record, raw)
         yield UserSignal(source=_source(record), signal="interrupt", text=text, tool_use_id=None)
     elif origin == "task-notification":
-        yield _observation(record, "task_notification", text)
-    elif not text.startswith(_LOCAL_COMMAND_PREFIXES):
+        yield _observation(record, "task_notification", raw)
+    elif holds_only_reminders(raw):
+        yield _observation(record, "system", raw)
+    elif origin is None:
+        yield from _unlabelled_items(record, _message_body(content), where, state, queued=False)
+    else:
         raise ValueError(
-            f"{merged}:{line} user record {record['uuid']} (origin {origin!r}) is neither a "
+            f"{where} user record {record['uuid']} (origin {origin!r}) is neither a "
             f"message, a signal nor an observation: {text[:200]!r}"
         )
+
+
+def _unlabelled_items(
+    record: dict[str, Any], raw: str, where: str, state: _ClaudeState, *, queued: bool
+) -> Iterator[Item]:
+    """Text without an origin that no record flag explains: the user's, unless wrapped.
+
+    The CLI labels typed text with `origin` only from 2.1.220 on, only in interactive
+    sessions, and not when the text starts with "/" (it is tried as a command first);
+    -p and VS Code sessions never carry it. Text the CLI writes itself is flagged
+    isMeta, isCompactSummary or as a tool result, or is a fixed marker, all handled
+    before this. A leading tag outside the known wrappers raises, because it may be a
+    new harness wrapper rather than typed text.
+    """
+    text = strip_system_reminders(raw)
+    if text.startswith(_LOCAL_COMMAND_PREFIXES):
+        yield from _goal_command_items(record, raw, state)
+        return
+    if text.startswith(_USER_SHELL_OUTPUT_PREFIX):
+        yield _observation(record, "system", raw)
+        return
+    if record.get("isSidechain"):
+        raise ValueError(
+            f"{where} user record {record['uuid']} is a subagent prompt the main agent "
+            "wrote; cut the main session instead of a subagent transcript."
+        )
+    if _LEADING_TAG.match(text) and not text.startswith(_USER_WRAPPER_PREFIXES):
+        raise ValueError(
+            f"{where} user record {record['uuid']} starts with an unknown tag: "
+            f"{text[:200]!r}; classify the wrapper in units.py."
+        )
+    yield from _human_items(record, raw, queued=queued)
 
 
 def _tool_result_item(record: dict[str, Any], block: dict[str, Any]) -> Item:
@@ -365,6 +807,25 @@ def _observation(
     return Observation(
         source=_source(record), origin=origin, text=text, tool_use_id=None, is_error=False
     )
+
+
+def _reminder_observation(record: dict[str, Any], text: str) -> Iterator[Observation]:
+    """The <system-reminder> blocks of `text`, verbatim, as one system observation."""
+    blocks = _SYSTEM_REMINDER.findall(text)
+    if blocks:
+        yield _observation(record, "system", "\n".join(blocks))
+
+
+def _human_items(record: dict[str, Any], typed: str, *, queued: bool) -> Iterator[Item]:
+    """What the CLI injected into a typed message, then the message the user typed.
+
+    The CLI wrote the reminders, not the user, so they leave the message body but are
+    kept as a system observation.
+    """
+    yield from _reminder_observation(record, typed)
+    if not holds_only_reminders(typed):
+        body = strip_system_reminders(typed)
+        yield UserMessage(source=_source(record), body=body, queued=queued, images=())
 
 
 # Codex keeps two copies of the conversation: `response_item` records are what the
@@ -601,29 +1062,35 @@ def _codex_output_text(output: str | list[dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
-def conversation_units(merged: Path) -> Iterator[Item]:
-    """The items of a merged conversation, cut by the platform its file name starts with."""
+def conversation_units(merged: Path, nudges: Counter[str] | None = None) -> Iterator[Item]:
+    """The items of a merged conversation, cut by the platform its file name starts with.
+
+    `nudges` counts the Claude nudge attachments dropped on the way; Codex has none.
+    """
     if merged.name.startswith("claude-"):
-        return claude_units(merged)
+        return claude_units(merged, nudges)
     if merged.name.startswith("codex-"):
         return codex_units(merged)
     raise ValueError(f"{merged.name} names no platform; merged files start with claude- or codex-.")
 
 
 def main() -> None:
-    """CLI entry point: write the items of MERGED as JSONL and print counts per kind."""
+    """CLI entry point: write the items of MERGED as JSONL; print counts per kind and dropped nudge."""
     parser = argparse.ArgumentParser(description="Cut a merged conversation into units.")
     parser.add_argument("merged", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
     counts: Counter[str] = Counter()
+    nudges: Counter[str] = Counter()
     with args.out.open("w", encoding="utf-8") as out:
-        for item in conversation_units(args.merged):
+        for item in conversation_units(args.merged, nudges):
             counts[item.kind] += 1
             out.write(item.model_dump_json() + "\n")
     for kind, n in counts.most_common():
         print(f"{n:7,}  {kind}")
+    for kind, n in nudges.most_common():
+        print(f"{n:7,}  dropped {kind}")
 
 
 if __name__ == "__main__":
