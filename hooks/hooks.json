@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "Stop": [{
+      "hooks": [{
+        "type": "command",
+        "command": "uv run --quiet --frozen --no-dev --project \"${CLAUDE_PLUGIN_ROOT}\" python -I -m intent_aligner.hook || echo '{\"systemMessage\":\"intent-aligner could not start. This session was not recorded. Make sure uv is installed and run uv sync --frozen --no-dev in the plugin directory to see the reason.\"}'",
+        "timeout": 60
+      }]
+    }],
+    "SessionEnd": [{
+      "hooks": [{
+        "type": "command",
+        "command": "payload=$(cat); exec >/dev/null 2>&1; printf '%s\\n' \"$payload\" | \"$(command -v setsid || echo nohup)\" uv run --quiet --frozen --no-dev --project \"${CLAUDE_PLUGIN_ROOT}\" python -I -m intent_aligner.hook &"
+      }]
+    }]
+  }
+}

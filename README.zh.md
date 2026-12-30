@@ -162,6 +162,41 @@ PY=$PY scripts/llm-chat.sh --home /some/dir pi   # 对话记录写进 /some/dir
 
 输入一行文字回车就会发出去，回复和对话记录路径会打印出来。以 `/` 开头的是命令：`/backend` 切换端点（模型同时换成这个端点的默认模型），`/model` 换模型，`/effort` 换思考强度，`/system` 换系统提示，`/show` 显示当前设置，`/help` 列出全部命令，`/quit` 退出。
 
+## Claude Code 插件
+
+先安装 [uv](https://docs.astral.sh/uv/)。首次使用时，uv 会根据 `uv.lock` 准备插件环境。
+
+```bash
+claude plugin marketplace add spikezz/intent-aligner
+claude plugin install intent-aligner@intent-aligner
+```
+
+也可以用 `claude --plugin-dir /path/to/intent-aligner` 免安装试用。在 Claude Code 中运行 `/plugin configure intent-aligner@intent-aligner` 即可修改选项。
+
+每轮结束（`Stop`）和会话结束（`SessionEnd`）时，hook 都会启动一个独立的后台进程。两个事件都无需等待切分或构图完成。在 `SessionEnd` 时，shell 优先用 `setsid` 在新会话中启动 uv。没有 `setsid` 时改用 `nohup` 忽略挂断信号，但在后台进程脱离之前，uv 仍属于 hook 的进程组。hook、后台进程和构图命令都使用 Python 隔离模式（`-I`），避免从当前打开的仓库或 `PYTHONPATH` 导入模块。
+
+后台进程离线合并主会话记录并切分成处理单元，期间不调用模型，也不发送遥测。会话记录未变化时复用上次成功的切分结果。如果最后一行不完整，后台进程最多等待两秒，等到换行符或完整的 JSON 值就开始切分。超时后仍会尝试从已有内容中恢复记录。要处理子代理的附属记录和相关分叉，请用 `intent_aligner.corpus`。
+
+### 会话文件和错误提示
+
+结果保存在 `~/.claude/state/intent-aligner/<session-id>/`，直到你手动删除。设置 `INTENT_ALIGNER_STATE` 可更改会话目录的上级目录。在 POSIX 系统上，只有你的用户账号能读取这些文件（文件权限 `0600`，目录权限 `0700`）。
+
+- `claude-<session-id>.jsonl` 保存合并后的会话记录，`units.jsonl` 保存处理单元。
+- `status.json` 记录最近一次切分的结果，包括各类单元数、损坏行数和恢复的记录数。`worker.log` 保存后台进程的输出。hook 会先确认能写入文件，再启动后台进程，所以磁盘写满时会在 Stop 时提示。
+- `build.json` 记录最近一次自动构图的目录、状态和退出码。构图命令的输出保存在该次运行的 `run.log` 中。
+
+切分或构图失败时，Claude Code 会在该会话的**下一次 Stop 提示一次**，附上状态文件路径和已知的 Claude Code 版本。如果后台进程正忙，提示会顺延。错误内容发生变化时会再次提示，成功后会清除上次错误。如果 Stop 发现状态文件无效，会将其重命名为 `status.json.invalid` 或 `build.json.invalid`，并提示一次保存路径。后台进程会忽略无效的状态文件。报告错误时遇到问题也不会阻止记录会话。
+
+如果 hook 在 Stop 时无法启动，Claude Code 会立即提示。请确认已安装 uv，并在插件目录中运行 `uv sync --frozen --no-dev` 查看原因。
+
+### 可选的意图图构建
+
+将 `INTENT_ALIGNER_BACKEND` 留空即可只做离线记录。要在 `SessionEnd` 时构图，可选择 `hive`、`claude` 或 `codex`。Hive 向你的网关发送请求，默认使用 `deployment/local-model`。Claude 和 Codex 向各自的厂商发送请求，必须设置 `INTENT_ALIGNER_MODEL`。
+
+每次构图都使用会话目录内 `runs/<backend>-<sanitized-model>-<hash>/` 中的快照。哈希取 SHA-256 的前 12 个十六进制字符，输入依次为后端名、一个空字节、原始模型名、一个空字节和合并后的会话记录字节。输入相同时从同一目录续跑，任一输入变化时另建目录。同一会话的构图任务会依次执行，期间仍可切分新一轮的记录。在 POSIX 系统上，即使后台进程被杀死，执行构图的 shell 仍会持有构图锁。其他构图任务会等到锁释放，Stop 也会在锁释放后才提示中断。
+
+运行目录里有 `run.sh`、快照、摘要和分段结果，`extract/` 保存意图图，`llm-home/` 保存模型调用记录。将 `RUN` 设为 `build.json` 中记录的目录，用 `"$PY" -P -m intent_aligner.replay "$RUN"` 查看回放。**仅在该会话没有构图任务运行时**，才可用 `bash "$RUN/run.sh"` 手动续跑压缩和提取。手动运行不经过自动构图的锁，也不会更新 `build.json`。
+
 ## 测试
 
 ```bash

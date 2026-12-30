@@ -25,6 +25,8 @@ ROOT_FILES = {
     "uv.lock",
 }
 EXACT_FILES = {
+    ".claude-plugin/marketplace.json",
+    ".claude-plugin/plugin.json",
     ".github/workflows/ci.yml",
     ".githooks/pre-commit",
     ".githooks/pre-push",
@@ -37,6 +39,7 @@ EXACT_FILES = {
     "examples/standing.yaml",
     "examples/topic.yaml",
     "intent_aligner/claude_schema.yaml",
+    "hooks/hooks.json",
     "intent_aligner/py.typed",
     "cli_tracking/systemd/cli-tracking.service",
     "cli_tracking/systemd/cli-tracking.timer",
