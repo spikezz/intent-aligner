@@ -146,6 +146,14 @@ def test_interrupt_conditions(tmp_path: Path, text: str, flags: Row, signal: str
         assert isinstance(item, Observation)
 
 
+def test_unavailable_auto_mode_preserves_tool_error(tmp_path: Path) -> None:
+    text = "User denied this tool use."
+    row = _result(text, is_error=True, toolDenialKind="automode-unavailable")
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "observation" and item.origin == "tool_result"
+    assert item.is_error and item.tool_use_id == "tx" and item.text == text
+
+
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_cancel_flag_on_tool_result(tmp_path: Path, cancelled: bool) -> None:
     row = _result("Stopped", is_error=True, interruptedByCancel=cancelled)
@@ -1210,6 +1218,20 @@ def test_rules_use_every_rendered_block(tmp_path: Path, kind: str) -> None:
         and rule.heading == "Demo"
         and rule.body == "# Demo\nFirst\nSecond"
     )
+
+
+@pytest.mark.parametrize("beside", [False, True])
+def test_instruction_placement_preserves_rules_and_framing(tmp_path: Path, beside: bool) -> None:
+    row = _attachment(
+        "instructions",
+        besideToolResults=beside,
+        files=[{"path": "guide", "content": "Check the output."}],
+    )
+    row["rendered"] = [{"content": "Read this first.\nCheck the output."}]
+    rule, framing = claude_units(_write(tmp_path, row))
+    assert rule.kind == "system_rules" and rule.name == "guide" and rule.body == "Check the output."
+    assert framing.kind == "observation" and framing.origin == "system"
+    assert framing.text == "Read this first."
 
 
 def test_verbatim_rule_and_only_new_framing(tmp_path: Path) -> None:
