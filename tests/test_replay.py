@@ -18,6 +18,7 @@ from intent_aligner.evidence import Address
 from intent_aligner.extract import header_block, into_stores
 from intent_aligner.intent import Intent
 from intent_aligner.join import build_join, load_block, seam_window
+from intent_aligner.live import Snapshots
 from intent_aligner.llm import LLM_HOME
 from intent_aligner.replay import (
     RULE_SOURCES,
@@ -39,7 +40,7 @@ from intent_aligner.replay import (
     readable,
     render,
 )
-from intent_aligner.saved_run import SavedRunMismatch
+from intent_aligner.saved_run import CUT_FILE, Cut, SavedRunMismatch
 from intent_aligner.segment import MessageSegments, Segment
 from intent_aligner.units import claude_units
 from intent_aligner.window import (
@@ -1120,6 +1121,149 @@ def test_calls_use_committed_prefix_speaker_and_judged_aggregate(graph_frames: P
         "ai",
         "environment",
     ]
+
+
+def test_page_requires_the_last_assignment(graph_frames: Page) -> None:
+    assert graph_frames.finished and graph_frames.next_part is None
+    records = Path(graph_frames.files["LOOP"])
+    records.write_text("".join(records.read_text().splitlines(keepends=True)[:-1]))
+    page = build_page(parse_run(Path(graph_frames.directory)))
+    assert not page.finished and page.next_part is None
+
+
+def test_page_rejects_a_record_beyond_the_cut(graph_frames: Page) -> None:
+    cut = Path(graph_frames.files["LOOP"]).parent / CUT_FILE
+    cut.parent.mkdir()
+    cut.write_text(Cut(index=1, uuid="u").model_dump_json() + "\n")
+    with pytest.raises(SavedRunMismatch, match="beyond the cut"):
+        build_page(parse_run(Path(graph_frames.directory)))
+
+
+@pytest.fixture
+def moved_frames(graph_frames: Page) -> Page:
+    directory = Path(graph_frames.directory)
+    state = Snapshots(directory, directory / "replay.html")
+    records = Path(graph_frames.files["LOOP"])
+    records.write_text("".join(records.read_text().splitlines(keepends=True)[:2]))
+    state.refresh()
+    assert not json.loads(state.data)["finished"]
+    cut = records.parent / CUT_FILE
+    cut.parent.mkdir()
+    cut.write_text(Cut(index=1, uuid="u").model_dump_json() + "\n")
+    state.refresh()
+    return Page.model_validate_json(state.data)
+
+
+def test_cut_alone_finishes_the_live_snapshot(moved_frames: Page) -> None:
+    assert moved_frames.finished and len(moved_frames.graphs) == 2
+    assert moved_frames.next_part == moved_frames.directory + ".1"
+
+
+def test_browser_explains_moved_intents_and_the_cut(moved_frames: Page, tmp_path: Path) -> None:
+    page = moved_frames.model_copy(update={"next_part": f"{moved_frames.next_part}/<part>&"})
+    check_browser(
+        tmp_path,
+        render(page, None),
+        """<script>
+    try {
+      const byId = id => document.getElementById(id);
+      document.querySelector('#dag rect[data-call="1"]').dispatchEvent(new MouseEvent("click", {bubbles:true}));
+      const cy = byId("bench")._cyreg.cy;
+      if (!byId("gtitle").textContent.includes("这个单元移到了下一块，不会写进这张图")
+        || cy.getElementById("group:unit").data("label") !== "当前单元的意图（移到下一块重新处理）") throw Error("moved unit");
+      const slider = byId("slider");
+      slider.value = slider.max;
+      slider.dispatchEvent(new Event("input"));
+      if (byId("fmeta").textContent !== `上下文已满，从 unit:2 开始的内容移到了下一块 ${PAGE.next_part}，在那里重新处理，所以不在这张图里。`
+        || cy.elements().length) throw Error("cut overview");
+      document.body.dataset.testResult = "ok";
+    } catch (e) { document.body.dataset.testResult = String(e); }
+    </script>""",
+    )
+
+
+def test_browser_final_frame_fits_the_committed_graph(graph_frames: Page, tmp_path: Path) -> None:
+    # Chrome's virtual clock advances timers independently of screen refreshes.
+    page = render(graph_frames, None).replace(
+        "<head>",
+        "<head><script>window.requestAnimationFrame = f => setTimeout(() => f(performance.now()), 16);</script>",
+        1,
+    )
+    check_browser(
+        tmp_path,
+        page,
+        """<script>
+    (async () => {
+      const byId = id => document.getElementById(id);
+      const slider = byId("slider"), stage = document.querySelector(".stage");
+      const last = document.querySelector('#dag rect[data-call="3"]');
+      last.dispatchEvent(new MouseEvent("click", {bubbles:true}));
+      const cy = byId("bench")._cyreg.cy;
+      async function checkFit() {
+        while (cy.animated()) await new Promise(resolve => setTimeout(resolve, 20));
+        const view = cy.extent(), box = cy.elements().boundingBox();
+        if (box.x1 < view.x1 || box.y1 < view.y1 || box.x2 > view.x2 || box.y2 > view.y2) throw Error("graph clipped");
+        if (cy.elements(".faded, .focus, .answer").length || cy.nodes().some(n => n.id().startsWith("group:"))) throw Error("call overlay");
+      }
+      cy.pan({x: -2000, y: -2000});
+      byId("next").click();
+      await checkFit();
+      if (slider.value !== slider.max || byId("badge").textContent !== "完成"
+        || byId("ftitle").textContent !== "这次运行的完整图谱"
+        || byId("fmeta").textContent !== "全部单元都已处理完，图里是最后提交的结果。"
+        || !byId("gtitle").textContent.endsWith("完整图谱")
+        || ["verdict", "freason", "unit"].some(id => byId(id).textContent)) throw Error("overview header");
+      const units = [...document.querySelectorAll('#dag rect[data-id^="unit:"]')];
+      if (!units.length || units.some(r => r.getAttribute("fill") === "var(--pending)")) throw Error("unit not passed");
+      if (getComputedStyle(stage).display !== "none" || document.querySelector('#dag [stroke="var(--active)"]')) throw Error("active call");
+      for (const change of PAGE.graphs) {
+        for (const id of Object.keys(change.nodes)) {
+          if (change.topic === "standing" ? !byId("standing").textContent.includes(id) : !cy.getElementById(id).length) throw Error(id);
+        }
+        for (const e of change.edges) {
+          if (!cy.getElementById(JSON.stringify([e.from, e.to, e.relation])).length) throw Error("missing edge");
+        }
+      }
+      byId("bench").scrollIntoView();
+      byId("bench").dispatchEvent(new WheelEvent("wheel"));
+      cy.pan({x: -2000, y: -2000});
+      byId("prev").click();
+      byId("next").click();
+      if (cy.animated() || cy.pan().x !== -2000) throw Error("free camera moved");
+      document.dispatchEvent(new KeyboardEvent("keydown", {key: "f"}));
+      await checkFit();
+      const floor = cy.minZoom();
+      byId("bench").style.height = "60px";
+      byId("bench").style.minHeight = "0";
+      while (cy.minZoom() === floor) await new Promise(resolve => setTimeout(resolve, 20));
+      await checkFit();
+      byId("prev").click();
+      if (getComputedStyle(stage).display === "none" || last.getAttribute("stroke-width") !== "2") throw Error("last call");
+      document.body.dataset.testResult = "ok";
+    })().catch(e => document.body.dataset.testResult = String(e));
+    </script>""",
+        # The resize step waits for a real screen refresh, which a short budget can outrun.
+        virtual_time_ms=20_000,
+    )
+
+
+def test_browser_autoplay_stops_on_the_final_frame(graph_frames: Page, tmp_path: Path) -> None:
+    check_browser(
+        tmp_path,
+        render(graph_frames, None),
+        """<script>
+    document.querySelector('#dag rect[data-call="3"]').dispatchEvent(new MouseEvent("click", {bubbles:true}));
+    for (let i = 0; i < 3; i++) document.getElementById("speed").click();
+    document.getElementById("play").click();
+    document.addEventListener("replay-stopped", () => {
+      const slider = document.getElementById("slider");
+      const ok = slider.value === slider.max && document.getElementById("badge").textContent === "完成"
+        && !document.querySelector("#play.on");
+      document.body.dataset.testResult = ok ? "ok" : "stopped on wrong frame";
+    }, {once: true});
+    </script>""",
+        virtual_time_ms=2000,
+    )
 
 
 def test_browser_shows_silent_commit_quoted_tag_and_second_outcome(

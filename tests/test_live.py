@@ -7,9 +7,13 @@ import os
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
 from intent_aligner.live import Snapshots
 from intent_aligner.llm import CallLog, CallRecord, CallStarted, producer_identity
 from intent_aligner.replay import journal_calls, parse_run
+from intent_aligner.saved_run import Assignment, UnitRef
+from intent_aligner.segment import MessageSegments, Segment
 
 
 def make_run(directory: Path) -> Path:
@@ -265,18 +269,58 @@ def test_offline_browser_moves_between_retry_and_expanded_evidence(tmp_path: Pat
       if(document.querySelector('#unit .thought mark')?.textContent!=='check') throw Error('thinking evidence');
       if(!result.classList.contains('running') || !document.querySelector('#verdict .verdict-running')
         || document.getElementById('bench')._cyreg.cy.edges().length) throw Error('pending L1 frame');
+      const slider = document.getElementById("slider");
+      slider.value = slider.max;
+      slider.dispatchEvent(new Event("input"));
+      if (document.getElementById("ftitle").textContent !== "到目前为止的完整图谱"
+        || document.getElementById("fmeta").textContent !== "还有单元没有处理完，图里是已经提交的结果。"
+        || document.getElementById("bench")._cyreg.cy.elements().length) throw Error("unfinished overview");
       document.body.dataset.testResult='ok';
     } catch(e) {document.body.dataset.testResult=String(e);}
     </script>"""
     check_browser(tmp_path, page, verify)
 
 
-def check_browser(tmp_path: Path, page: str, verify: str) -> None:
+@pytest.mark.parametrize("finished", [False, True])
+def test_browser_live_follows_the_latest_call_until_finished(
+    tmp_path: Path, finished: bool
+) -> None:
+    directory = make_run(tmp_path / "live")
+    run = parse_run(directory)
+    if finished:
+        segment = Segment(start=0, end=10, text="Run tests.", intents=[], attempts=1)
+        message = MessageSegments(uuid="demo-msg", segments=[segment])
+        run.segments.write_text(message.model_dump_json() + "\n")
+        record = Assignment(
+            unit=UnitRef(kind="user_segment", uuid="demo-msg", chars=(0, 10)),
+            topic=None,
+            attempts=0,
+            placeholder=True,
+        )
+        (run.extract / "assignments.jsonl").write_text(record.model_dump_json() + "\n")
+    else:
+        CallLog(path=run.extract / "calls.jsonl").write(start_event("pending", directory))
+    state = Snapshots(directory, directory / "replay.html")
+    state.refresh()
+    assert json.loads(state.data)["finished"] is finished
+    check_browser(
+        tmp_path,
+        state.html.decode(),
+        """<script>
+    const slider = document.getElementById("slider");
+    const latest = document.getElementById("follow").checked && slider.value === slider.max;
+    const ok = PAGE.finished
+      ? slider.max === "1" && document.getElementById("badge").textContent === "完成"
+      : slider.max === "0" && document.querySelector("#verdict .verdict-running");
+    document.body.dataset.testResult = latest && ok ? "ok" : "wrong live frame";
+    </script>""",
+    )
+
+
+def check_browser(tmp_path: Path, page: str, verify: str, *, virtual_time_ms: int = 0) -> None:
     """Run the assertions inside the same offline page a reader opens."""
     import shutil
     import subprocess
-
-    import pytest
 
     browser = shutil.which("google-chrome") or shutil.which("chromium")
     if not browser:
@@ -291,6 +335,7 @@ def check_browser(tmp_path: Path, page: str, verify: str) -> None:
             "--disable-background-networking",
             "--no-first-run",
             f"--user-data-dir={tmp_path / 'chrome'}",
+            *([f"--virtual-time-budget={virtual_time_ms}"] if virtual_time_ms else []),
             "--dump-dom",
             path.as_uri(),
         ],
