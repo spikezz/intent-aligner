@@ -1842,6 +1842,103 @@ def test_exit_without_text_leaves_the_entry_that_a_later_exit_names(
     ]
 
 
+def _sent(prompt: str, **fields: Any) -> Row:
+    """Several deliveries in one file need different record IDs."""
+    return _attachment("queued_command", prompt=prompt, **fields) | {"uuid": f"sent {prompt}"}
+
+
+@pytest.mark.parametrize("operation", ["dequeue", "remove"])
+@pytest.mark.parametrize("paste", [_NOTE, _PEER])
+@pytest.mark.parametrize("order", ["PSU", "SPU", "PUS", "USP"])
+def test_exits_without_text_recognise_a_pasted_notification(
+    tmp_path: Path, operation: str, paste: str, order: str
+) -> None:
+    """P is pasted by the user, S comes from the system and U is typed."""
+    words = {"P": paste, "S": "from the system", "U": "typed"}
+    rows = [_enqueue(words[name]) for name in order]
+    for name in order:
+        author: Row = {"isMeta": True} if name == "S" else {"origin": {"kind": "human"}}
+        rows += [_queue(operation), _sent(words[name], **author)]
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == [
+        ("observation" if name == "S" else "user_message", words[name]) for name in order
+    ]
+
+
+def test_pasted_notification_can_leave_before_an_older_system_entry(tmp_path: Path) -> None:
+    """The last exit names its entry, so the first two can only take the others."""
+    last = "<task-notification>last</task-notification>"
+    rows = [
+        *(_enqueue(words) for words in ("a", _NOTE, last)),
+        _queue("remove"),
+        _sent(_NOTE, origin={"kind": "human"}),
+        _queue("remove"),
+        _sent("a", isMeta=True),
+        _queue("remove", last),
+        _sent(last, origin={"kind": "task-notification"}),
+    ]
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == [
+        ("user_message", _NOTE),
+        ("observation", "a"),
+        ("observation", last),
+    ]
+
+
+def test_dequeue_keeps_an_older_entry_that_arrives_later(tmp_path: Path) -> None:
+    rows = [
+        *(_enqueue(words) for words in ("a", "b", _NOTE)),
+        *(_queue(operation) for operation in ("remove", "dequeue", "remove")),
+        *(_sent(words, origin={"kind": "human"}) for words in ("a", _NOTE, "b")),
+    ]
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == [
+        ("user_message", words) for words in ("a", _NOTE, "b")
+    ]
+
+
+@pytest.mark.parametrize("first", ["dequeue", "remove"])
+def test_missing_delivery_does_not_shift_later_entries(tmp_path: Path, first: str) -> None:
+    """Only the words that never arrived are recovered from the queue."""
+    rows = [
+        *(_enqueue(words) for words in "abcd"),
+        _queue(first),
+        _queue("dequeue", "b"),
+        user("b", "b"),
+        _queue("dequeue"),
+        user("c", "c", isMeta=True),
+        _queue("remove"),
+        user("d", "d"),
+    ]
+    assert sorted(_texts(list(claude_units(_write(tmp_path, *rows))))) == [
+        ("observation", "c"),
+        *(("user_message", words) for words in "abd"),
+    ]
+
+
+@pytest.mark.parametrize("words", [_NOTE, _PEER])
+@pytest.mark.parametrize("system_first", [False, True])
+@pytest.mark.parametrize("user_has_note", [False, True])
+def test_reminder_is_compared_with_the_users_delivery_of_the_same_ids(
+    tmp_path: Path, words: str, system_first: bool, user_has_note: bool
+) -> None:
+    ids = {"source_uuid": "c", "delivery_id": "d"}
+    arrivals = [
+        _sent(
+            words + (_REM if user_has_note else ""),
+            origin={"kind": "human"},
+            **ids,
+        ),
+        _sent(words + ("" if user_has_note else _REM), isMeta=True, **ids),
+    ]
+    if system_first:
+        arrivals.reverse()
+    alone = _texts(list(claude_units(_write(tmp_path, *arrivals))))
+    copy = [
+        _enqueue(words + _REM),
+        _queue("remove", words + _REM) | {"commandUuid": "c", "deliveryId": "d"},
+    ]
+    missing = [] if user_has_note else [("observation", _REM)]
+    assert _texts(list(claude_units(_write(tmp_path, *copy, *arrivals)))) == missing + alone
+
+
 def test_exit_without_text_cannot_take_only_named_entries(tmp_path: Path) -> None:
     rows = [_enqueue("a"), _queue("dequeue"), _queue("remove", "a"), user("u", "a")]
     assert _texts(list(claude_units(_write(tmp_path, *rows)))) == [("user_message", "a")]

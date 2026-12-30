@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter, OrderedDict, defaultdict, deque
 from heapq import heappop, heappush
 from typing import Any
@@ -124,9 +125,6 @@ def _reserve(entries: list[_Entry], deliveries: list[_Delivery]) -> dict[Positio
                 claim(entry, key)
             if entry.line not in reserved and entry.whole:
                 claim(entry, entry.whole)
-                if entry.line not in reserved:
-                    # The user can paste a notification.
-                    claim(entry, ("user", None, entry.whole))
     return reserved
 
 
@@ -169,12 +167,16 @@ class Ledger:
         text = row.get("content") or ""
         # A named sender in the queue needs a delivery that names the sender too.
         whole = "" if any(p.relay for p in pieces) else _whole(text)
+        keys = [_key(p) for p in pieces if p.kind != "reminder"]
+        if whole and any(p.kind in SYSTEM_DELIVERIES for p in pieces):
+            # The user can paste a notification. Only the delivery tells.
+            keys.append(("user", None, whole))
         self._entries.append(
             _Entry(
                 line=line,
                 text=text,
                 pieces=pieces,
-                keys=tuple(_key(p) for p in pieces if p.kind != "reminder"),
+                keys=tuple(keys),
                 whole=whole,
                 ids=(row.get("commandUuid"), row.get("deliveryId")),
                 operation=row["operation"],
@@ -244,6 +246,11 @@ class Ledger:
             candidate = front(queue, origin.line) if queue else end
             return candidate if candidate < end else None
 
+        def arrives(entry: _Entry, exit_row: _Entry) -> bool:
+            """A delivery after this exit can still belong to the entry."""
+            keys: list[Key | str] = [*entry.keys, entry.whole]
+            return any(key and first(key, exit_row) is not None for key in keys)
+
         def system_copy(entry: _Entry, exit_row: _Entry) -> int | None:
             """An earlier delivery by the user takes the copy.
 
@@ -288,7 +295,6 @@ class Ledger:
                         notes.append(piece.raw)
                         continue
                     found = None
-                    # The user can paste a notification. Only the delivery tells.
                     pasted = piece.kind in SYSTEM_DELIVERIES
                     if not withdrawn:
                         key = ("user", None, entry.whole) if pasted else _key(piece)
@@ -331,14 +337,16 @@ class Ledger:
                 heappop(heap)
             return heap[0] if heap else None
 
+        named_exits = [e.line for e in self._entries if e.text and e.operation != "enqueue"]
+
+        def next_named_exit(line: Position) -> Position:
+            index = bisect_right(named_exits, line)
+            return named_exits[index] if index < len(named_exits) else deliveries[-1].line
+
         def next_position(exit_row: _Entry, oldest: Position) -> Position:
             if matches := reserved.get(exit_row.line):
                 delivery = deliveries[matches[0]]
-                keys: list[Key | str] = [*delivery.wholes] or [delivery.key]
-                if delivery.key[0] == "user":
-                    # The copy of a pasted notification waits under its words.
-                    keys.append(delivery.key[2])
-                for words in keys:
+                for words in delivery.wholes or (delivery.key,):
                     if position := head(waiting[words]):
                         return position
                 return oldest
@@ -358,7 +366,15 @@ class Ledger:
                 if candidate < end:
                     heappush(group.ready, candidate)
                 if candidate == i:
-                    best = i, position
+                    # Past a later exit that names its entry, words alone do not show that
+                    # this exit skipped the oldest entry, whose delivery can be missing.
+                    if (
+                        position == oldest
+                        or key[0] != "user"
+                        or deliveries[i].line <= next_named_exit(exit_row.line)
+                        or arrives(pending[oldest], exit_row)
+                    ):
+                        best = i, position
                     break
             return best[1]
 
@@ -407,7 +423,11 @@ class Ledger:
                     continue
                 position = next_position(e, oldest)
                 if e.operation == "dequeue" and e.line not in reserved:
-                    while (stale := head(unnamed)) and stale < position:
+                    while (
+                        (stale := head(unnamed))
+                        and stale < position
+                        and not arrives(pending[stale], e)
+                    ):
                         finish(take(stale), withdrawn=True)
                 q = take(position)
             else:
