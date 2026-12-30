@@ -13,16 +13,23 @@ from typing import Any
 
 import attrs
 
-from intent_aligner.claude_schema import EDIT_FIELDS, SCHEMA, question_notes, same_json
+from intent_aligner.claude_schema import (
+    EDIT_FIELDS,
+    SCHEMA,
+    bash_edit_diff,
+    question_notes,
+    same_json,
+)
 from intent_aligner.claude_speech import (
     AUTHORS,
     LINE_NUMBER,
     UTTERANCES,
     Part,
+    hook_denial_lead,
     parts,
     rendered_text,
 )
-from intent_aligner.claude_timeline import Timeline, scan, timeline_rows
+from intent_aligner.claude_timeline import Timeline, hook_wording, scan, timeline_rows
 from intent_aligner.seeds import BERLIN
 from intent_aligner.units import (
     THINKING_SEPARATOR,
@@ -90,10 +97,12 @@ _EVENT_ATTACHMENTS = {
     "task_status",
     "read_truncation_notice",
     "hook_non_blocking_error",
+    "hook_blocking_error",
     "hook_cancelled",
     "hook_success",
     "hook_system_message",
     "hook_additional_context",
+    "memory_location_notice",
     "ultrathink_effort",
 }
 _NOT_SENT = {
@@ -228,7 +237,7 @@ def cut(merged: Path, nudges: Counter[str] | None = None) -> Iterator[Item]:
     offset = part.first_line - 1 if part else 0
     size = original.stat().st_size
     timelines = scan(original, size)
-    calls = _Calls()
+    calls = _Calls(proposals={call: {} for t in timelines.values() for call in t.cited_calls})
     states: dict[str, _ClaudeState] = {}
 
     def records(path: Path, start: int, stop: int | None = None) -> Iterator[Item]:
@@ -401,9 +410,12 @@ def _attachment_items(record: dict[str, Any], where: str, state: _ClaudeState) -
         yield from _rule_sources(record, state, entries)
     elif kind in _RULE_TEXT:
         text = _attachment_body(record)
-        if not text.strip():
+        entries = [(kind, text)] if text.strip() else []
+        if kind == "mcp_instructions_delta":
+            entries.extend(_server_instructions(a, text))
+        if not entries:
             raise ValueError(f"{where} rule attachment {kind} has no wording.")
-        sections = list(_sections(record, state, [(kind, text)]))
+        sections = list(_sections(record, state, entries))
         yield from sections
         if kind in _MODES:
             mode = kind.partition("_")[0]
@@ -436,7 +448,15 @@ def _attachment_items(record: dict[str, Any], where: str, state: _ClaudeState) -
     elif kind == "file":
         yield _observation(record, "system", _file_text(record, state))
     elif kind in _EVENT_ATTACHMENTS:
-        yield from _event(record, state, _attachment_body(record))
+        if kind == "hook_blocking_error":
+            text = _blocking_hook(a, rendered_text(record), state.timeline)
+        elif kind == "memory_location_notice":
+            text = rendered_text(record) or "\n".join(a.get("lines") or [])
+            if (reason := a.get("reason")) and reason not in text:
+                text = "\n".join(filter(None, (text, f"reason: {reason}")))
+        else:
+            text = _attachment_body(record)
+        yield from _event(record, state, text)
     elif kind in _NUDGE_ATTACHMENTS and (text := _nudge(record, state)):
         yield _observation(record, "system", text)
 
@@ -711,6 +731,48 @@ def _goal_status_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[
     yield from _event(record, state, _UNSEEN + render_tool_call("goal_status", _present(verdict)))
 
 
+def _blocking_hook(a: dict[str, Any], text: str, timeline: Timeline) -> str:
+    blocking = a.get("blockingError") or {}
+    error = blocking.get("blockingError", "").strip()
+    extra = {}
+    if error:
+        pattern = hook_wording(error)
+        if timeline.hook_delivered(pattern, a.get("toolUseID")):
+            text = pattern.sub("", text).strip()
+        elif not pattern.search(text):
+            extra["blockingError"] = error
+    command = blocking.get("command", "").strip()
+    if (
+        command
+        and command != a.get("command", "").strip()
+        and not hook_wording(command).search(text)
+    ):
+        extra["blockingError.command"] = command
+    if text:
+        return "\n".join([text, *(f"{_UNSEEN}{k}: {v}" for k, v in extra.items())])
+    fields = _captured(a)
+    fields.pop("blockingError", None)
+    values = _present(fields | extra)
+    return _UNSEEN + render_tool_call(a["type"], values) if values else ""
+
+
+def _server_instructions(a: dict[str, Any], text: str) -> Iterator[tuple[str, str]]:
+    value = a.get("addedServerInstructions", [])
+    entries = (
+        value.items()
+        if isinstance(value, dict)
+        else (
+            (a["type"], instruction)
+            for instruction in ([value] if isinstance(value, str) else value)
+        )
+    )
+    existing = [f"\n{block.strip()}\n" for block in (text, *a.get("addedBlocks", []))]
+    for name, instruction in entries:
+        stripped = instruction.strip()
+        if stripped and not any(f"\n{stripped}\n" in block for block in existing):
+            yield name, instruction
+
+
 def _attachment_body(record: dict[str, Any]) -> str:
     a = record["attachment"]
     kind = a["type"]
@@ -743,7 +805,8 @@ def _attachment_text(attachment: dict[str, Any]) -> str:
             f"{e['name']}: {e['description']}" for e in fields["entries"]
         )
     elif kind == "mcp_instructions_delta":
-        fields["addedBlocks"] = "\n\n".join(fields.get("addedBlocks") or [])
+        fields.pop("addedServerInstructions", None)
+        fields["addedBlocks"] = "\n\n".join(fields.get("addedBlocks", []))
     elif kind in ("agent_listing_delta", "deferred_tools_delta"):
         fields["addedLines"] = "\n".join(fields.get("addedLines") or [])
     elif kind == "hook_additional_context":
@@ -762,6 +825,20 @@ def _attachment_text(attachment: dict[str, Any]) -> str:
 def _present(fields: dict[str, Any]) -> dict[str, Any]:
     """The fields that hold a value; False and 0 are values."""
     return {key: value for key, value in fields.items() if value not in (None, "", [], {})}
+
+
+def _hook_details(record: dict[str, Any], pieces: list[Part]) -> str:
+    """Hook labels can occur inside sentences or repeat the event name."""
+    labels = {}
+    if feedback := record.get("hookFeedback"):
+        labels[feedback["event"].strip()] = "hookFeedback.event"
+    for index, kind in enumerate(record.get("hookKinds", ())):
+        labels.setdefault(kind.strip(), f"hookKinds[{index}]")
+    return "\n".join(
+        f"{name}: {label}"
+        for label, name in labels.items()
+        if label and not any(label in p.body for p in pieces)
+    )
 
 
 def _details(fields: dict[str, Any], originals: list[str]) -> str:
@@ -786,25 +863,130 @@ def _details(fields: dict[str, Any], originals: list[str]) -> str:
     return "\n".join(line for name, value in fields.items() for line in lines(name, value))
 
 
-def _result_details(record: dict[str, Any], pieces: list[Part]) -> tuple[Part | None, str]:
-    """Assign supplemental output only when the record identifies a single result."""
+def _render_diff(diff: dict[str, Any], command: str = "") -> str:
+    paths = dict.fromkeys(diff.get("changedFiles") or [], "")
+    paths.update(dict.fromkeys(diff.get("createdFiles") or [], " (created)"))
+    paths.update(dict.fromkeys(diff.get("deletedFiles") or [], " (deleted)"))
+    lines = []
+    for file in diff.get("files") or ():
+        path = file["filePath"]
+        status = paths.pop(path, "")
+        if file.get("created"):
+            status = " (created)"
+        elif file.get("deleted"):
+            status = " (deleted)"
+        lines.append(path + status)
+        hunks = file.get("hunks") or []
+        cited = False
+        if command:
+            added = "\n".join(
+                line[1:] for hunk in hunks for line in hunk["lines"] if line.startswith("+")
+            )
+            if added.strip() and f"\n{added}\n" in f"\n{command}\n":
+                cited = True
+                lines.append("(added lines as in the command)")
+        for hunk in hunks:
+            lines.append(
+                f"@@ -{hunk['oldStart']},{hunk['oldLines']} +{hunk['newStart']},{hunk['newLines']} @@"
+            )
+            lines.extend(line for line in hunk["lines"] if not (cited and line.startswith("+")))
+    lines.extend(path + status for path, status in paths.items())
+    if more := diff.get("moreFiles"):
+        lines.append(f"{more} more files")
+    if diff.get("unavailable"):
+        lines.append("diff unavailable")
+    for name in ("shared", "skipped", "screened"):
+        value = diff.get(name)
+        if value is not False and value not in (None, "", [], {}):
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            lines.append(f"{name}: {text}")
+    return "\n".join(lines)
+
+
+def _shows_json(result: Part, value: Any) -> bool:
+    assert result.block is not None
+    content = result.block.get("content")
+    texts = (
+        [block["text"] for block in content if block["type"] == "text"]
+        if isinstance(content, list)
+        else [result.body]
+    )
+    if same_json(value, {"result": texts}):
+        return True
+    parsed = []
+    for text in texts:
+        try:
+            item = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if same_json(item, value):
+            return True
+        parsed.append(item)
+    if len(parsed) == len(texts) and same_json(value, {"result": parsed}):
+        return True
+    if len(texts) > 1:
+        try:
+            return same_json(json.loads(result.body), value)
+        except json.JSONDecodeError:
+            return False
+    return False
+
+
+def _changed_arguments(values: dict[str, Any], proposed: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in values.items()
+        if key not in proposed or not same_json(proposed[key], value)
+    }
+
+
+def _result_details(
+    record: dict[str, Any],
+    results: list[Part],
+    proposed: dict[str, Any],
+    shown_plan: str | None = None,
+) -> str:
     fields: dict[str, Any] = {
         key: record[key]
-        for key in ("mcpCallNotReadOnly", "toolResultFileRefusal", "toolResultParts")
+        for key in (
+            "mcpCallNotReadOnly",
+            "toolResultFileRefusal",
+            "toolResultParts",
+            "mcpMeta",
+        )
         if key in record
     }
-    if not fields:
-        return None, ""
+    diff = bash_edit_diff(record)
+    lead = hook_denial_lead(record)
+    executed = record.get("executedInput")
+    if not fields and not diff and not lead and not executed:
+        return ""
 
-    results = [p for p in pieces if p.kind == "tool_result"]
-    target = results[0] if len(results) == 1 else None
-    if target is not None and "toolResultParts" in fields:
-        block = target.block
+    if len(results) == 1 and "toolResultParts" in fields:
+        block = results[0].block
         assert block is not None
         content = block.get("content")
         if isinstance(content, list) and same_json(content, fields["toolResultParts"]):
             del fields["toolResultParts"]
-    return target, _details(fields, [p.body for p in results])
+    meta = fields.get("mcpMeta")
+    if (
+        isinstance(meta, dict)
+        and "structuredContent" in meta
+        and any(_shows_json(result, meta["structuredContent"]) for result in results)
+    ):
+        fields["mcpMeta"] = {k: v for k, v in meta.items() if k != "structuredContent"}
+    if lead and not any(lead in p.body for p in results):
+        fields["permissionDecision.hookFraming.lead"] = lead
+    details = [_details(fields, [p.body for p in results])]
+    if executed:
+        changes = _changed_arguments(executed, proposed)
+        if shown_plan and changes.get("plan") == shown_plan:
+            del changes["plan"]
+        if changes:
+            details.append(render_tool_call("Input that ran", changes))
+    if diff:
+        details.append(_render_diff(diff, proposed.get("command", "")))
+    return "\n".join(filter(None, details))
 
 
 def _system_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[Item]:
@@ -831,6 +1013,11 @@ def _system_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[Item]
         yield _observation(record, "system", text)
     elif subtype == "away_summary" and not state.has_history:
         yield from _event(record, state, record["content"], unseen=True)
+    elif subtype == "subagent_file_changes":
+        changes = _render_diff(record.get("bashEditDiff") or {})
+        text = "\n".join(filter(None, (record.get("content"), changes)))
+        if text.strip():
+            yield _observation(record, "system", _UNSEEN + text)
     elif subtype in ("informational", "bridge_status"):
         text = record.get("content") or ""
         for field in ("upgradeNudge", "url"):
@@ -842,7 +1029,13 @@ def _system_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[Item]
         yield from _event(record, state, _UNSEEN + text)
     elif subtype == "stop_hook_summary":
         for error in record.get("hookErrors") or []:
-            yield from _event(record, state, _UNSEEN + error)
+            error = error.strip()
+            if (
+                error
+                and error not in state.timeline.blocking_errors
+                and not state.timeline.hook_delivered(hook_wording(error), record.get("toolUseID"))
+            ):
+                yield from _event(record, state, _UNSEEN + error)
         for context in record.get("hookAdditionalContext") or []:
             yield from _event(record, state, context)
 
@@ -873,7 +1066,10 @@ def _assistant_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[It
             state.calls.names[call_id] = name
             if name in ("ScheduleWakeup", "CronCreate") and args.get("prompt"):
                 state.calls.scheduled[call_id] = args["prompt"]
-            if name in ("Edit", "Write", "NotebookEdit", "ExitPlanMode"):
+            if (
+                name in ("Edit", "Write", "NotebookEdit", "ExitPlanMode")
+                or call_id in state.calls.proposals
+            ):
                 state.calls.proposals[call_id] = args
             if name == "Skill" and args.get("skill"):
                 state.calls.skills[call_id] = args["skill"]
@@ -888,7 +1084,7 @@ def _assistant_items(record: dict[str, Any], state: _ClaudeState) -> Iterator[It
                 state.calls.plans.add(_digest(args["plan"]))
             text = render_tool_call(name, args)
             wire = record.get("wireToolInputs", {}).get(call_id, {})
-            original = {k: v for k, v in wire.items() if k not in args or not same_json(args[k], v)}
+            original = _changed_arguments(wire, args)
             if original:
                 text += "\n" + render_tool_call("Original arguments", original)
             yield ToolCall(
@@ -920,15 +1116,15 @@ def _emit(
     record: dict[str, Any], pieces: list[Part], state: _ClaudeState, delivered: bool = True
 ) -> Iterator[Item]:
     source = _source(record)
-    target, details = _result_details(record, pieces)
+    results = [p for p in pieces if p.kind == "tool_result"]
+    hook = _hook_details(record, pieces)
+    if (lead := record.get("hookTextLead", "").strip()) and not any(lead in p.body for p in pieces):
+        yield from _event(record, state, lead)
     for index, part in enumerate(pieces):
         text = part.body
         kind = part.kind
         if kind == "tool_result":
-            assert part.block is not None
-            yield from _result_items(
-                record, part.block, text, state, details if part is target else ""
-            )
+            yield from _result_items(record, part, state, single=len(results) == 1)
         elif kind in UTTERANCES:
             if kind == "goal":
                 if (state.line, index) in state.timeline.goal_echoes:
@@ -993,6 +1189,11 @@ def _emit(
         elif kind in ("reminder", "scheduled", "meta"):
             if kind == "meta":
                 text = state.cite_goals(text)
+                if hook:
+                    text = "\n".join(filter(None, (text, hook)))
+                    hook = ""
+                elif not text and part.raw != part.body:
+                    continue
             if kind == "meta" and re.fullmatch(
                 r"\[Image: original [^\n]+\]|<local-command-caveat>[^<]*</local-command-caveat>",
                 text,
@@ -1004,8 +1205,10 @@ def _emit(
             yield _observation(
                 record, "system", (_UNSEEN if record.get("isVirtual") else "") + text
             )
-    if target is None and details:
+    if len(results) != 1 and (details := _result_details(record, results, {})):
         yield _observation(record, "system", details)
+    if hook:
+        yield _observation(record, "system", hook)
 
 
 def _answers(answers: dict[str, str], notes: dict[str, str]) -> str:
@@ -1085,8 +1288,11 @@ def _answer_echo(text: str, answers: dict[str, str], notes: dict[str, str]) -> b
 
 
 def _result_items(
-    record: dict[str, Any], block: dict[str, Any], text: str, state: _ClaudeState, details: str
+    record: dict[str, Any], part: Part, state: _ClaudeState, *, single: bool
 ) -> Iterator[Item]:
+    block = part.block
+    assert block is not None
+    text = part.body
     source = _source(record)
     call = block["tool_use_id"]
     tool = state.calls.names.get(call)
@@ -1102,7 +1308,7 @@ def _result_items(
     denial = record.get("toolDenialKind")
     decision = record.get("permissionDecision") or {}
     accepted = decision.get("decision") == "accept"
-    approved = accepted and decision.get("source") == "user_temporary"
+    approved = accepted and decision.get("source") in ("user_temporary", "user_permanent")
     error = bool(block.get("is_error"))
     cancelled = state.line in state.timeline.cancelled
     interrupt = (
@@ -1121,9 +1327,14 @@ def _result_items(
         )
     )
     by_person = record.get("toolDenialByPerson")
+    automatic_rejection = decision.get("decision") == "reject" and decision.get("source") in (
+        "config",
+        "hook",
+        "classifier",
+    )
     rejected = (
-        denial == "user-rejected"
-        or by_person is True
+        by_person is True
+        or (denial == "user-rejected" and not automatic_rejection)
         or (
             not denial
             and by_person is None
@@ -1137,6 +1348,7 @@ def _result_items(
         )
     )
     words = ""
+    correction = ""
     if interrupt:
         yield UserSignal(
             source=source,
@@ -1148,14 +1360,13 @@ def _result_items(
     elif rejected:
         template, words = (
             _rejection(text, answers)
-            if error and not accepted and text.startswith(REJECTION_PREFIXES)
+            if error and text.startswith(REJECTION_PREFIXES)
             else (text, "")
         )
         yield UserSignal(source=source, signal="rejection", text=template, tool_use_id=call)
     else:
         if tool == "Edit" and not error and not denial and decision.get("decision") != "reject":
             state.calls.apply_edit(call, data)
-        correction = ""
         if tool == "ExitPlanMode" and (
             approved
             or (not decision and not denial and text.startswith("User has approved your plan"))
@@ -1181,6 +1392,16 @@ def _result_items(
                 text=f"User approved tool call {call}.",
                 tool_use_id=call,
             )
+    details = ""
+    if single:
+        plan = data.get("plan") if tool == "ExitPlanMode" else None
+        shown = plan if plan and (plan in text or plan in correction) else None
+        details = _result_details(record, [part], proposed, shown)
+    if interrupt or rejected:
+        # A decision replaces the result. Keep tool details separate from the user's words.
+        if details:
+            yield _observation(record, "system", details)
+    else:
         output = (
             "The user answered in the following message."
             if _answer_echo(text, answers, notes)
@@ -1191,9 +1412,6 @@ def _result_items(
         yield Observation(
             source=source, origin="tool_result", text=output, tool_use_id=call, is_error=error
         )
-    if details and (interrupt or rejected):
-        # A decision replaces the result. Keep tool details separate from the user's words.
-        yield _observation(record, "system", details)
     if (
         feedback in answers.values()
         or feedback in notes.values()

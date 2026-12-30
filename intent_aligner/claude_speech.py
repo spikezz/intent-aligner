@@ -304,6 +304,19 @@ def _tool_result(block: Row) -> Part:
     return Part(kind="tool_result", body=text, raw=text, block=block)
 
 
+def has_hook_feedback(row: Row) -> bool:
+    """Hook kinds alone describe the run without establishing authorship."""
+    return bool(
+        row.get("hookText") or row.get("hookTextLead", "").strip() or row.get("hookFeedback")
+    )
+
+
+def hook_denial_lead(row: Row) -> str:
+    """The harness can leave a separator around its introduction to a denial."""
+    framing = (row.get("permissionDecision") or {}).get("hookFraming") or {}
+    return str(framing.get("lead", "")).strip()
+
+
 def _run(row: Row, content: str | list[Row], queued: bool) -> list[Part]:
     blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
     results = [i for i, block in enumerate(blocks) if block["type"] == "tool_result"]
@@ -336,6 +349,8 @@ def _run(row: Row, content: str | list[Row], queued: bool) -> list[Part]:
         elif origin is not None:
             # Only records without an explicit origin can rely on legacy attribution flags.
             raise ValueError("Unknown origin.kind.")
+        elif has_hook_feedback(row):
+            kind = "meta"
         elif row.get("commandMode") == "task-notification":
             kind = "task_notification"
         elif any(row.get(k) for k in ("scheduledTaskId", "scheduledFireId", "wakeupSource")):
@@ -363,7 +378,8 @@ def _run(row: Row, content: str | list[Row], queued: bool) -> list[Part]:
             run = blocks[start:end]
             stopped = kind == "host" or (kind == "meta" and row.get("interruptedByCancel"))
             if kind and not (stopped and text_of(run) in INTERRUPT_MARKERS):
-                pieces.extend(_non_speech(kind, run))
+                lead = row.get("hookTextLead", "").strip() if kind == "meta" else None
+                pieces.extend(_non_speech(kind, run, lead))
             else:
                 pieces.extend(
                     _speech(run, start, spans, queued or bool(results), human, origin == "channel")
@@ -380,13 +396,16 @@ def _run(row: Row, content: str | list[Row], queued: bool) -> list[Part]:
     return pieces
 
 
-def _non_speech(kind: Kind, blocks: list[Row]) -> list[Part]:
+def _non_speech(kind: Kind, blocks: list[Row], lead: str | None) -> list[Part]:
     if kind == "meta" and all(b["type"] in ("image", "document") for b in blocks):
         return []
     text = text_of(blocks)
     if kind == "meta" and text and all(_IMAGE.fullmatch(line) for line in text.splitlines()):
         return [Part(kind="image_source", raw=text, body=text, images=tuple(_IMAGE.findall(text)))]
-    return [Part(kind=kind, raw=text, body=text)]
+    body = text
+    if lead and not lead.startswith("Stop hook feedback") and text.lstrip().startswith(lead):
+        body = text.lstrip().removeprefix(lead).lstrip()
+    return [Part(kind=kind, raw=text, body=body)]
 
 
 def _speech(

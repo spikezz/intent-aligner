@@ -98,6 +98,14 @@ def _text_authors(obj: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
                 yield "textAuthor", span
 
 
+def bash_edit_diff(record: dict[str, Any]) -> dict[str, Any] | None:
+    """Failed commands and subagents place the diff outside toolUseResult."""
+    result = record.get("toolUseResult")
+    if record.get("bashEditDiff") is None and isinstance(result, dict):
+        return result.get("bashEditDiff")
+    return record.get("bashEditDiff")
+
+
 def objects(record: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
     """Visit schema levels in parent-first order, including nested typed content."""
     kind = record.get("type")
@@ -126,6 +134,16 @@ def objects(record: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
             yield "reportPointer", record["reportPointer"]
     if kind == "system":
         yield f"system:{record.get('subtype')}", record
+    if kind in ("user", "system") and isinstance(diff := bash_edit_diff(record), dict):
+        yield "bashEditDiff", diff
+        files = diff.get("files")
+        for file in files if isinstance(files, list) else ():
+            if isinstance(file, dict):
+                yield "bashEditDiff:file", file
+                hunks = file.get("hunks")
+                for hunk in hunks if isinstance(hunks, list) else ():
+                    if isinstance(hunk, dict):
+                        yield "bashEditDiff:hunk", hunk
 
 
 def _spaced(value: Any) -> bool:
@@ -156,6 +174,8 @@ class Structural(str):
 
 _REQUIRED = {
     "origin.kind",
+    "blockingError.blockingError",
+    "hookFeedback.event",
     "forwardedIntent.source",
     "permissionDecision.decision",
     "permissionDecision.source",
@@ -169,6 +189,9 @@ def _parents() -> dict[str, dict[str, set[str]]]:
     for shape, nested in _NESTED.items():
         fields = parents.setdefault(shape, {})
         for _, path, _ in nested:
+            # Each tool defines its own result keys. Only the diff inside it is closed.
+            if path[0] == "toolUseResult":
+                continue
             for index in range(1, len(path)):
                 fields.setdefault(".".join(path[:index]), set()).add(path[index])
     return parents
@@ -196,6 +219,8 @@ def nested_objects(shape: str, obj: dict[str, Any]) -> Iterator[tuple[str, dict[
 
 def _nested(value: Any, path: list[str], key: str, field: Classification) -> str:
     if not path:
+        if value is None and key in ("changedLines.added", "changedLines.removed"):
+            return ""
         if field.values is None and field.handling != "bookkeeping":
             return ""
         return _violation(value, field.values)
@@ -210,6 +235,93 @@ def _nested(value: Any, path: list[str], key: str, field: Classification) -> str
     if name not in value:
         return "missing field" if key in _REQUIRED else ""
     return _nested(value[name], tail, key, field)
+
+
+def _list_of(value: object, item_type: type) -> bool:
+    return isinstance(value, list) and all(isinstance(item, item_type) for item in value)
+
+
+def _structural_errors(shape: str, obj: dict[str, Any]) -> Iterator[str]:
+    if "hookKinds" in obj and not _list_of(obj["hookKinds"], str):
+        yield f"{shape}.hookKinds: expected a list of strings"
+    if shape == "record:user":
+        if not isinstance(obj.get("hookTextLead", ""), str):
+            yield "record:user.hookTextLead: expected string"
+        feedback = obj.get("hookFeedback")
+        if isinstance(feedback, dict) and not isinstance(feedback.get("event", ""), str):
+            yield "record:user.hookFeedback.event: expected string"
+        decision = obj.get("permissionDecision")
+        if isinstance(decision, dict) and (framing := decision.get("hookFraming")) is not None:
+            if not isinstance(framing, dict):
+                yield "record:user.permissionDecision.hookFraming: expected object"
+            elif not isinstance(framing.get("lead", ""), str):
+                yield "record:user.permissionDecision.hookFraming.lead: expected string"
+        if (executed := obj.get("executedInput")) is not None:
+            if not isinstance(executed, dict):
+                yield "record:user.executedInput: expected object"
+            elif not _list_of(executed.get("sources", []), str):
+                yield "record:user.executedInput.sources: expected a list of strings"
+        result = obj.get("toolUseResult")
+        if isinstance(result, dict) and (inner := result.get("bashEditDiff")) is not None:
+            if not isinstance(inner, dict):
+                yield "record:user.toolUseResult.bashEditDiff: expected object"
+            elif (outer := obj.get("bashEditDiff")) is not None and not same_json(outer, inner):
+                yield "record:user.bashEditDiff: conflicts with toolUseResult.bashEditDiff"
+    elif shape == "attachment:hook_blocking_error":
+        if not isinstance(obj.get("command", ""), str):
+            yield f"{shape}.command: expected string"
+        error = obj.get("blockingError")
+        if isinstance(error, dict):
+            for key in ("blockingError", "command"):
+                if key in error and not isinstance(error[key], str):
+                    yield f"{shape}.blockingError.{key}: expected string"
+    elif shape == "attachment:hook_additional_context":
+        if not _list_of(obj.get("content"), str):
+            yield f"{shape}.content: expected a list of strings"
+    elif shape == "attachment:memory_location_notice":
+        if not _list_of(obj.get("lines", []), str):
+            yield f"{shape}.lines: expected a list of strings"
+        if not isinstance(obj.get("reason", ""), str):
+            yield f"{shape}.reason: expected string"
+    elif shape == "attachment:mcp_instructions_delta":
+        if not _list_of(obj.get("addedBlocks", []), str):
+            yield f"{shape}.addedBlocks: expected a list of strings"
+        rules = obj.get("addedServerInstructions", [])
+        if not (
+            isinstance(rules, str)
+            or _list_of(rules, str)
+            or (
+                isinstance(rules, dict)
+                and all(isinstance(k, str) and isinstance(v, str) for k, v in rules.items())
+            )
+        ):
+            yield f"{shape}.addedServerInstructions: expected text, a list of strings or server names mapped to text"
+    elif shape == "system:stop_hook_summary":
+        for key in ("hookErrors", "hookAdditionalContext"):
+            if obj.get(key) is not None and not _list_of(obj[key], str):
+                yield f"{shape}.{key}: expected a list of strings"
+    elif shape == "system:subagent_file_changes":
+        if obj.get("content") is not None and not isinstance(obj["content"], str):
+            yield f"{shape}.content: expected string or null"
+    elif shape == "bashEditDiff":
+        for key in ("changedFiles", "createdFiles", "deletedFiles"):
+            if obj.get(key) is not None and not _list_of(obj[key], str):
+                yield f"{shape}.{key}: expected a list of paths"
+        if obj.get("changedLines") is not None and not isinstance(obj["changedLines"], dict):
+            yield f"{shape}.changedLines: expected object"
+        if obj.get("files") is not None and not _list_of(obj["files"], dict):
+            yield f"{shape}.files: expected a list of objects"
+    elif shape == "bashEditDiff:file":
+        if not isinstance(obj.get("filePath"), str):
+            yield f"{shape}.filePath: expected string"
+        if obj.get("hunks") is not None and not _list_of(obj["hunks"], dict):
+            yield f"{shape}.hunks: expected a list of objects"
+    elif shape == "bashEditDiff:hunk":
+        for key in ("oldStart", "oldLines", "newStart", "newLines"):
+            if key not in obj:
+                yield f"{shape}.{key}: missing field"
+        if not _list_of(obj.get("lines"), str):
+            yield f"{shape}.lines: expected a list of strings"
 
 
 def unclassified(record: dict[str, Any]) -> list[str]:
@@ -256,6 +368,8 @@ def unclassified(record: dict[str, Any]) -> list[str]:
         errors.append(Structural("record:attachment.attachment: expected object"))
     if kind == "declined-call" and not isinstance(record.get("call"), dict):
         errors.append(Structural("record:declined-call.call: expected object"))
+    if (diff := record.get("bashEditDiff")) is not None and not isinstance(diff, dict):
+        errors.append(Structural(f"record:{kind}.bashEditDiff: expected object"))
     if kind == "assistant" and "declinedCalls" in record:
         calls = record["declinedCalls"]
         if not isinstance(calls, list) or not all(isinstance(c, dict) for c in calls):
@@ -272,6 +386,7 @@ def unclassified(record: dict[str, Any]) -> list[str]:
         ):
             errors.append(Structural(f"record:{kind}.toolLimits: expected a tool allow-list"))
     for shape, obj in objects(record):
+        errors.extend(map(Structural, _structural_errors(shape, obj)))
         if "textAuthors" in obj:
             spans = obj["textAuthors"]
             if not isinstance(spans, list) or not all(isinstance(s, dict) for s in spans):
@@ -306,6 +421,8 @@ def unclassified(record: dict[str, Any]) -> list[str]:
             field = known.fields.get(key) if known else None
             if not field or "." in key:
                 errors.append(f"{shape}.{key}: unknown field")
+            elif shape == "bashEditDiff" and key == "moreFiles" and value is None:
+                continue
             elif (field.handling == "bookkeeping" or field.values is not None) and (
                 why := _violation(value, field.values)
             ):
@@ -314,7 +431,9 @@ def unclassified(record: dict[str, Any]) -> list[str]:
             for key in parent.keys() - _PARENTS[shape][prefix]:
                 errors.append(f"{shape}.{prefix}.{key}: unknown field")
         for key, path, spec in _NESTED.get(shape, ()):
-            if path[0] not in obj or (path[0] == "origin" and obj[path[0]] is None):
+            if path[0] not in obj or (
+                path[0] in ("origin", "hookFeedback", "blockingError") and obj[path[0]] is None
+            ):
                 continue
             if why := _nested(obj, path, key, spec):
                 message = f"{shape}.{key}: {why}"
@@ -351,6 +470,12 @@ def conversation_payload(record: dict[str, Any]) -> dict[str, Any]:
         fields = SCHEMA.root[shape].fields
         payload = {}
         for key, value in obj.items():
+            if value is None and (
+                shape.startswith("bashEditDiff")
+                or key
+                in ("hookFeedback", "executedInput", "blockingError", "bashEditDiff", "mcpMeta")
+            ):
+                continue
             if (
                 key in ("_merge", "sessionId", "forkedFrom")
                 or fields[key].handling == "bookkeeping"
@@ -359,6 +484,11 @@ def conversation_payload(record: dict[str, Any]) -> dict[str, Any]:
             if key == "toolUseResult":
                 if not isinstance(value, dict):
                     continue
+                # Forks can repeat the same diff at either level. Compare it once.
+                if "bashEditDiff" in value:
+                    if obj.get("bashEditDiff") is None and value["bashEditDiff"] is not None:
+                        payload["bashEditDiff"] = reduced[id(value["bashEditDiff"])]
+                    value = {k: v for k, v in value.items() if k != "bashEditDiff"}
                 if not value.get("userModified"):
                     decisions = {
                         k: v
@@ -371,6 +501,8 @@ def conversation_payload(record: dict[str, Any]) -> dict[str, Any]:
                     if not decisions:
                         continue
                     value = decisions
+            elif key == "permissionDecision" and value.get("hookFraming") is None:
+                value = {k: v for k, v in value.items() if k != "hookFraming"}
             elif isinstance(value, list):
                 value = [reduced.get(id(v), v) for v in value]
             else:
