@@ -1913,6 +1913,72 @@ def test_missing_delivery_does_not_shift_later_entries(tmp_path: Path, first: st
     ]
 
 
+def _by_user(words: str, **fields: Any) -> Row:
+    return _sent(words, origin={"kind": "human"}, **fields)
+
+
+_ID = {"commandUuid": "c"}
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        pytest.param(
+            [
+                *(_enqueue(words) for words in "abc"),
+                _queue("remove"),
+                _queue("remove") | _ID,
+                _queue("remove", "b"),
+                _by_user("c"),
+                _sent("a", isMeta=True, source_uuid="c"),
+                _sent("b", isMeta=True),
+            ],
+            [("user_message", "c"), ("observation", "a"), ("observation", "b")],
+            id="a later exit has reserved the oldest entry's delivery",
+        ),
+        pytest.param(
+            [
+                *(_enqueue(words) for words in "ab"),
+                _queue("dequeue"),
+                _by_user("b"),
+                _queue("dequeue") | _ID,
+                _by_user("a", source_uuid="c"),
+            ],
+            [("user_message", "b"), ("user_message", "a")],
+            id="dequeue keeps an entry with a reserved delivery",
+        ),
+        pytest.param(
+            [
+                *(_enqueue(words) for words in "ab"),
+                _queue("dequeue") | {"commandUuid": "other"},
+                _by_user("b"),
+                _queue("dequeue"),
+                _by_user("a", source_uuid="c"),
+            ],
+            [("user_message", "b"), ("user_message", "a")],
+            id="an exit with an unknown ID keeps an entry with an identified delivery",
+        ),
+        pytest.param(
+            [
+                *(_enqueue(words) for words in "dcf"),
+                _queue("remove"),
+                _queue("dequeue", "c"),
+                _queue("popAll"),
+                _queue("remove"),
+                _by_user("f"),
+                _sent("c", isMeta=True),
+            ],
+            [("user_message", "d"), ("user_message", "f"), ("observation", "c")],
+            id="popAll empties the queue before another exit",
+        ),
+    ],
+)
+def test_oldest_entry_is_skipped_only_for_a_delivery_of_its_successor(
+    tmp_path: Path, rows: list[Row], expected: list[tuple[str, str]]
+) -> None:
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == expected
+
+
 @pytest.mark.parametrize("words", [_NOTE, _PEER])
 @pytest.mark.parametrize("system_first", [False, True])
 @pytest.mark.parametrize("user_has_note", [False, True])

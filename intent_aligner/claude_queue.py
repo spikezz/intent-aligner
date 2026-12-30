@@ -246,10 +246,22 @@ class Ledger:
             candidate = front(queue, origin.line) if queue else end
             return candidate if candidate < end else None
 
-        def arrives(entry: _Entry, exit_row: _Entry) -> bool:
-            """A delivery after this exit can still belong to the entry."""
+        last_claim: dict[Key | str, Position] = {}
+        for exit_line, group_ids in sorted(reserved.items()):
+            for i in group_ids:
+                last_claim[deliveries[i].key] = exit_line
+                for whole in filter(None, deliveries[i].wholes):
+                    last_claim[whole] = exit_line
+
+        def arrives(entry: _Entry, line: Position) -> bool:
+            """A later delivery, or one that a later exit has reserved, can be the entry's."""
             keys: list[Key | str] = [*entry.keys, entry.whole]
-            return any(key and first(key, exit_row) is not None for key in keys)
+            for key in keys:
+                if key in last_claim and last_claim[key] > line:
+                    return True
+                if (queue := everything.queues.get(key)) and front(queue, line) < end:
+                    return True
+            return False
 
         def system_copy(entry: _Entry, exit_row: _Entry) -> int | None:
             """An earlier delivery by the user takes the copy.
@@ -337,11 +349,29 @@ class Ledger:
                 heappop(heap)
             return heap[0] if heap else None
 
-        named_exits = [e.line for e in self._entries if e.text and e.operation != "enqueue"]
+        named_exits: list[Position] = []
+        blank_exits: list[Position] = []
+        withdrawals: list[Position] = []
+        for e in self._entries:
+            if e.operation == "enqueue":
+                continue
+            if e.text:
+                named_exits.append(e.line)
+            elif e.operation == "popAll":
+                withdrawals.append(e.line)
+            elif e.line not in reserved:
+                blank_exits.append(e.line)
 
-        def next_named_exit(line: Position) -> Position:
-            index = bisect_right(named_exits, line)
-            return named_exits[index] if index < len(named_exits) else deliveries[-1].line
+        def another_exit_can_take(line: Position, delivery: Position) -> bool:
+            """Past the next exit that names its entry, the delivery can belong to a later exit."""
+
+            def after(exits: list[Position]) -> Position:
+                index = bisect_right(exits, line)
+                return exits[index] if index < len(exits) else delivery
+
+            return after(named_exits) < delivery and after(blank_exits) < min(
+                delivery, after(withdrawals)
+            )
 
         def next_position(exit_row: _Entry, oldest: Position) -> Position:
             if matches := reserved.get(exit_row.line):
@@ -366,13 +396,12 @@ class Ledger:
                 if candidate < end:
                     heappush(group.ready, candidate)
                 if candidate == i:
-                    # Past a later exit that names its entry, words alone do not show that
-                    # this exit skipped the oldest entry, whose delivery can be missing.
+                    # Words alone then do not show that this exit skipped the oldest entry,
+                    # whose delivery can be missing.
                     if (
-                        position == oldest
-                        or key[0] != "user"
-                        or deliveries[i].line <= next_named_exit(exit_row.line)
-                        or arrives(pending[oldest], exit_row)
+                        key[0] != "user"
+                        or not another_exit_can_take(exit_row.line, deliveries[i].line)
+                        or arrives(pending[oldest], exit_row.line)
                     ):
                         best = i, position
                     break
@@ -426,7 +455,7 @@ class Ledger:
                     while (
                         (stale := head(unnamed))
                         and stale < position
-                        and not arrives(pending[stale], e)
+                        and not arrives(pending[stale], e.line)
                     ):
                         finish(take(stale), withdrawn=True)
                 q = take(position)
