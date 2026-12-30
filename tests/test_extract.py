@@ -53,6 +53,7 @@ from intent_aligner.store import (
     completed,
     dump_store,
     graph_with_status,
+    load_standing,
     load_store,
     write_evidence,
 )
@@ -164,6 +165,10 @@ def _no_edges(prompt: str) -> str:
     return json.dumps({"edges": []})
 
 
+def _no_links(prompt: str) -> str:
+    return '{"links":[]}'
+
+
 def _no_outcomes(prompt: str) -> str:
     return json.dumps({"outcomes": []})
 
@@ -186,16 +191,19 @@ def _assignments(
     *,
     signal: Ask = _no_signal_intents,
     registry: Ask = _all_new,
+    rule_registry: Ask = _all_new,
     aggregate: Ask = _one_aggregate,
     tool_intent: Ask = _no_repeats,
     stores: Stores | None = None,
     relation: Ask = _no_edges,
     step_relation: Ask = _no_edges,
+    standing: Ask = _no_links,
     outcome: Ask = _no_outcomes,
     outcome_summary: Ask = _no_outcomes_summary,
     outcome_update: Ask = _unchanged_outcomes,
     round_ask: Ask = _no_round,
     segment: Ask = _not_asked,
+    rule_segment: Ask = _not_asked,
 ) -> list[Assignment]:
     asks = Asks(
         topic=ask,
@@ -205,11 +213,14 @@ def _assignments(
         tool_intent=tool_intent,
         relation=relation,
         step_relation=step_relation,
+        standing=standing,
         outcome=outcome,
         outcome_summary=outcome_summary,
         outcome_update=outcome_update,
         round=round_ask,
         segment=segment,
+        rule_segment=rule_segment,
+        rule_registry=rule_registry,
         expand=NO_EXPANSION,
     )
     stores = stores or Stores(merged_file="merged.jsonl", items=items)
@@ -923,11 +934,14 @@ def _long_run(
         tool_intent=_no_repeats,
         relation=_no_edges,
         step_relation=_no_edges,
+        standing=_not_asked,
         outcome=_no_outcomes,
         outcome_summary=_no_outcomes_summary,
         outcome_update=_unchanged_outcomes,
         round=ask_round,
         segment=_not_asked,
+        rule_segment=_not_asked,
+        rule_registry=_not_asked,
         expand=NO_EXPANSION,
     )
     stores = Stores(merged_file="merged.jsonl", items=LONG)
@@ -1085,11 +1099,14 @@ def test_an_earlier_round_is_compressed_before_the_current_one(no_following: Non
         tool_intent=_no_repeats,
         relation=_no_edges,
         step_relation=_no_edges,
+        standing=_not_asked,
         outcome=_no_outcomes,
         outcome_summary=_no_outcomes_summary,
         outcome_update=_unchanged_outcomes,
         round=lambda _: json.dumps({"summary": "压缩"}),
         segment=_not_asked,
+        rule_segment=_not_asked,
+        rule_registry=_not_asked,
         expand=NO_EXPANSION,
     )
     stores = Stores(merged_file="merged.jsonl", items=items)
@@ -1221,7 +1238,7 @@ def test_call_c_pages_through_a_long_record_and_quotes_its_second_page(
     text = "y" * 4_500 + late + "y" * 500
     first_result = _result("c1").model_copy(update={"text": text})
     items = [ONE_ROUND[0], ONE_ROUND[1], first_result, *ONE_ROUND[3:]]
-    asked = [["O001"], ["R2"], ["R2.2"], []]
+    asked = [["O001"], ["X2"], ["X2.2"], []]
 
     def need(prompt: str) -> str:
         shown = prompt.count("的原文（") + ("<展开的工具记录>" in prompt)
@@ -1230,7 +1247,7 @@ def test_call_c_pages_through_a_long_record_and_quotes_its_second_page(
     tasks: list[str] = []
 
     def relation(prompt: str) -> str:
-        if "R2.2 的原文" not in prompt:
+        if "X2.2 的原文" not in prompt:
             return '{"edges": []}'
         tasks.append(prompt)
         edge = {"from": "O001", "to": "G002", "relation": "triggers", "evidence": late}
@@ -1245,18 +1262,18 @@ def test_call_c_pages_through_a_long_record_and_quotes_its_second_page(
     listing, first, second = shown.split("\n\n")
     assert listing.splitlines() == [
         "O001 的工具记录（第 1 轮展开）：",
-        "R1【AI 的工具调用】",
+        "X1【AI 的工具调用】",
         "Bash 意图：意图c1 对象：对象c1",
-        "R2【工具结果】",
+        "X2【工具结果】",
         "结果c1",
     ], listing
     page = RECORD_CHARS
     assert first == (
-        f"R2 的原文（第 2 轮展开，第 1 页，共 2 页，字符 [0, {page})）：\n{text[:page]}"
-        f"\n（这条记录共 {len(text)} 个字符，其余各页的编号是 R2.2。）"
+        f"X2 的原文（第 2 轮展开，第 1 页，共 2 页，字符 [0, {page})）：\n{text[:page]}"
+        f"\n（这条记录共 {len(text)} 个字符，其余各页的编号是 X2.2。）"
     ), first[-120:]
     assert second == (
-        f"R2.2 的原文（第 3 轮展开，第 2 页，共 2 页，字符 [{page}, {len(text)})）：\n{text[page:]}"
+        f"X2.2 的原文（第 3 轮展开，第 2 页，共 2 页，字符 [{page}, {len(text)})）：\n{text[page:]}"
     ), second[:120]
     edges = [e for e in stores.stores["T001"].meta.graph.edges if e.relation == "triggers"]
     begin = text.index(late)
@@ -1685,15 +1702,14 @@ def test_a_whole_rule_section_of_facts_is_a_placeholder_without_review() -> None
         Digests(),
         _new_then_first([]),
         stores=stores,
-        segment=_Script('{"intents":[],"segment_end":"One file."}'),
-        registry=_not_asked,
+        rule_segment=_Script('{"intents":[],"segment_end":"One file."}'),
+        rule_registry=_not_asked,
         relation=_not_asked,
     )
     assert record.placeholder and not record.needs_review and record.review_reason is None
     assert any("rule section" in line and "placeholder" in line for line in log_lines(record))
-    topic = stores.stores["T001"]
-    assert not topic.meta.graph.nodes
-    (span,) = topic.spans
+    assert not stores.stores and not stores.standing.graph.nodes
+    (span,) = stores.standing.spans
     assert span.text == rule.body and not span.intents and not span.needs_review
 
 
@@ -1714,14 +1730,16 @@ def test_a_fact_segment_needs_no_review_but_an_unlocated_rule_segment_does() -> 
         Digests(),
         _new_then_first([]),
         stores=stores,
-        segment=cut,
-        registry=_not_asked,
+        rule_segment=cut,
+        rule_registry=_not_asked,
         relation=_not_asked,
     )
     assert not first.placeholder and not first.needs_review
     assert not last.placeholder and last.needs_review
     assert [s.needs_review for s in segments["r"]] == [False, True]
-    assert [(s.text, s.needs_review) for s in stores.stores["T001"].spans] == [
+    assert last.review_reason == segments["r"][1].review_reason
+    assert last.review_reason and "Missing." in last.review_reason
+    assert [(s.text, s.needs_review) for s in stores.standing.spans] == [
         ("One file. ", None),
         ("Read it.", True),
     ]
@@ -1962,7 +1980,7 @@ def _pushed(uuid: str) -> Observation:
     )
 
 
-def test_rules_share_one_topic_per_section_even_when_resuming(
+def test_rules_have_no_topic_even_when_resuming(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     first = SystemRules(
@@ -1989,33 +2007,36 @@ def test_rules_share_one_topic_per_section_even_when_resuming(
         segments,
         digests,
         _new_then_first(topics),
-        segment=segment,
-        registry=registry,
+        rule_segment=segment,
+        rule_registry=registry,
         relation=_not_asked,
         stores=stores,
     )
-    assert [a.attempts for a in records] == [1, 1, 0, 1]
-    assert [a.topic for a in records] == ["T001"] * 4
-    assert len(topics) == len(segment.prompts) == 3
-    assert first.body in topics[1] and second.body in topics[2]
-    assert [_header(p)["candidates"] for p in matches] == [["I001"], ["I001", "I002"]]
-    for prompt in [*topics[1:], *segment.prompts, *matches]:
+    assert [a.attempts for a in records] == [1, 0, 0, 0]
+    assert [a.topic for a in records] == ["T001", None, None, None]
+    assert len(topics) == 1 and len(segment.prompts) == 3
+    assert [_header(p)["candidates"] for p in matches] == [["R001"], ["R001", "R002"]]
+    for prompt in [*segment.prompts, *matches]:
         assert "<此前的对话>" not in prompt and "window-only" not in prompt
+        assert "graph" not in prompt and "E001" not in prompt
+    for prompt in segment.prompts:
+        assert "<header>" not in prompt and "R001" not in prompt
+        assert all(tag in prompt for tag in ("<规则来源>", "<说话的一方>", "<已处理>", "<剩余>"))
+    assert all(set(_header(p)) == {"unit", "standing", "candidates"} for p in matches)
     assert all(not a.intents[0].done_when_said for a in records[1:])
-    topic = stores.stores["T001"]
-    assert not completed(topic.meta.graph)
+    topic = stores.standing
+    assert not completed(topic.graph)
     assert [(s.kind, s.source.heading) for s in topic.spans] == [
         ("system_text", "Tests"),
         ("system_text", "Tests"),
         ("system_text", "Docs"),
     ]
     assert "".join(s.text for s in topic.spans) == first.body + second.body
-    for node in topic.meta.graph.nodes.values():
+    for node in topic.graph.nodes.values():
         if isinstance(node, IntentNode):
             assert node.actor == "system" and not node.done_when_said
-    path = tmp_path / "topic.yaml"
-    path.write_text(dump_store(topic))
-    assert load_store(path) == topic
+    write_topic_files(tmp_path, topics_from(records, tmp_path), stores)
+    assert load_standing(tmp_path / "standing.yaml") == topic
     path = tmp_path / "segments.jsonl"
     path.write_text(
         MessageSegments(
@@ -2031,11 +2052,11 @@ def test_rules_share_one_topic_per_section_even_when_resuming(
         digests,
         _new_then_first(calls),
         done=records[:2],
-        segment=_Script(_rule_answer("Verify."), _rule_answer("Write.")),
+        rule_segment=_Script(_rule_answer("Verify."), _rule_answer("Write.")),
         relation=_not_asked,
         stores=resumed,
     )
-    assert len(calls) == 1 and second.body in calls[0]
+    assert not calls and resumed.standing == topic
     assert tail == records[2:] and resumed.stores == stores.stores
 
 
@@ -2052,20 +2073,14 @@ def test_only_user_and_ai_can_respond_and_rules_never_become_outcomes() -> None:
     }
     digests = Digests(pushed={"p": PushedDigest(uuid="p", summaries=["visible"])})
 
-    def edge(relation: str, quote: str) -> str:
-        return json.dumps(
-            {"edges": [{"from": "I002", "to": "I001", "relation": relation, "evidence": quote}]}
-        )
-
     c = _Script(
-        edge("responds", "第一项"),
-        edge("serves", "Check."),
-        edge("serves", "第一项"),
+        '{"edges":[{"from":"I001","to":"R001","relation":"responds","evidence":"第一项"}]}',
+        _no_edges(""),
         _no_edges(""),
     )
     d = _Script(
-        '{"outcomes":[{"target":"I001","relation":"satisfies"}],"summary":"bad"}',
-        '{"outcomes":[{"target":"I002","relation":"satisfies"}],"summary":"done"}',
+        '{"outcomes":[{"target":"R001","relation":"satisfies"}],"summary":"bad"}',
+        '{"outcomes":[{"target":"I001","relation":"satisfies"}],"summary":"done"}',
     )
     stores = Stores(merged_file="merged.jsonl", items=items)
     records = _assignments(
@@ -2074,25 +2089,30 @@ def test_only_user_and_ai_can_respond_and_rules_never_become_outcomes() -> None:
         digests,
         _new_then_first([]),
         stores=stores,
-        segment=_Script(_rule_answer("Check.")),
+        rule_segment=_Script(_rule_answer("Check.")),
         relation=c,
+        standing=_Script(
+            '{"links":[{"from":"I001","to":"R001","evidence":"第一项"}]}',
+            _no_links(""),
+        ),
         registry=_not_asked,
+        rule_registry=_not_asked,
         outcome_summary=d,
     )
     assert all(not a.needs_review for a in records)
-    assert "系统规则" in c.prompts[1]
+    assert "candidates" in c.prompts[1]
     assert [_header(p)["candidates"] for p in (c.prompts[0], c.prompts[-1], d.prompts[0])] == [
+        [],
         ["I001"],
         ["I001", "I002"],
-        ["I002", "I003"],
     ]
-    assert "常驻" in c.prompts[0] and "Check." not in c.prompts[0]
+    assert all("R001" not in p and "Check." not in p for p in [*c.prompts, *d.prompts])
     assert "visible" in d.prompts[0] and "raw" * 100 not in d.prompts[0]
     graph = stores.stores["T001"].meta.graph
-    assert [(e.relation, e.to) for e in graph.edges] == [("serves", "I001"), ("satisfies", "I002")]
+    assert [(e.relation, e.to) for e in graph.edges] == [("serves", "R001"), ("satisfies", "I001")]
     assert graph.edges[-1].evidence == (Address(3, "d", 0, 7),)
-    assert completed(graph) == {"I002"}
-    bad = graph.edges[-1].model_copy(update={"to": "I001"})
+    assert completed(graph) == {"I001"}
+    bad = graph.edges[-1].model_copy(update={"to": "R001"})
     assert not completed(graph.model_copy(update={"edges": [bad]}))
 
 
@@ -2161,7 +2181,7 @@ def test_expanding_a_short_push_keeps_its_digest_address(monkeypatch: pytest.Mon
         _new_then_first([]),
         relation=c,
     )
-    assert "O001（记录 R0） 的原文" in c.prompts[0]
+    assert "O001（记录 X0） 的原文" in c.prompts[0]
     assert records[1].edges[0].evidence == (Address(0, "d", 0, 6),)
 
 
@@ -2290,15 +2310,17 @@ def test_compression_passage_includes_thinking_and_surrounding_tools(no_followin
 @pytest.mark.parametrize(
     "source,target,relation",
     [
-        ("O999", "I002", "triggers"),
-        ("I002", "I999", "serves"),
-        ("O001", "I001", "satisfies"),
-        ("O001", "I001", "blocks"),
-        ("I001", "O001", "serves"),
-        ("I002", "I001", "responds"),
-        ("I002", "G001", "triggers"),
+        ("O999", "I001", "triggers"),
+        ("I001", "I999", "serves"),
+        ("O001", "R001", "satisfies"),
+        ("O001", "R001", "blocks"),
+        ("R001", "O001", "serves"),
+        ("I001", "R001", "responds"),
+        ("R001", "I001", "serves"),
+        ("O001", "R001", "triggers"),
+        ("I001", "G001", "triggers"),
         ("O001", "O002", "blocks"),
-        ("I002", "G001", "satisfies"),
+        ("I001", "G001", "satisfies"),
     ],
 )
 def test_graph_rejects_invalid_edges_on_insert_and_load(
@@ -2323,26 +2345,26 @@ def test_system_rule_cannot_be_registered_or_loaded_as_completed() -> None:
     with pytest.raises(ValueError, match=r"T001.*I001"):
         stores.register_intent("T001", "I001", "Check", "system", True)
     data = load_store(Path("examples/topic.yaml")).model_dump()
-    data["meta"]["graph"]["nodes"]["I001"]["done_when_said"] = True
-    with pytest.raises(ValueError, match=r"T001.*I001"):
+    data["meta"]["graph"]["nodes"]["R001"]["done_when_said"] = True
+    with pytest.raises(ValueError, match=r"T001.*R001"):
         TopicStore.model_validate(data)
 
 
-@pytest.mark.parametrize("wrong_id", ["I001", "G001", "I999", "L001"])
+@pytest.mark.parametrize("wrong_id", ["R001", "G001", "I999", "L001"])
 def test_span_cannot_reuse_another_actors_or_missing_intent(wrong_id: str) -> None:
     topic = load_store(Path("examples/topic.yaml"))
     stores = Stores(merged_file="demo", items=[], stores={"T001": topic})
-    ref = topic.spans[1].intents[0].model_copy(update={"id": wrong_id})
+    ref = topic.spans[0].intents[0].model_copy(update={"id": wrong_id})
     with pytest.raises(ValueError, match=f"T001.*{wrong_id}"):
         stores.add_segment("T001", _user("other", "Go"), (0, 2), [ref], False)
     with pytest.raises(ValueError, match=f"T001.*{wrong_id}"):
         stores.add_user_signal("T001", REJECTION, [ref], False)
-    with pytest.raises(ValueError, match=r"T001.*I002"):
+    with pytest.raises(ValueError, match=r"T001.*I001"):
         stores.add_tool_call(
-            "T001", _call("c"), 0, topic.spans[1].intents, frozenset({"G001"}), False
+            "T001", _call("c"), 0, topic.spans[0].intents, frozenset({"G001"}), False
         )
     data = topic.model_dump()
-    data["spans"][1]["intents"] = [ref.model_dump()]
+    data["spans"][0]["intents"] = [ref.model_dump()]
     with pytest.raises(ValueError, match=f"T001.*{wrong_id}"):
         TopicStore.model_validate(data)
 
@@ -2356,10 +2378,13 @@ def _offline_answers(monkeypatch: pytest.MonkeyPatch) -> None:
 
     replies: dict[str, Ask] = {
         "segment": segment,
+        "rule_segment": segment,
+        "rule_registry": _all_new,
         "topic": _new_then_first([]),
         "signal": _no_signal_intents,
         "registry": _all_new,
         "relation": _no_edges,
+        "standing": _no_links,
         "aggregate": _one_aggregate,
         "outcome": lambda _: _SATISFIES_G001,
         "outcome_summary": _no_outcomes_summary,
@@ -2501,7 +2526,26 @@ def test_prompts_describe_the_actual_signal_and_window_formats() -> None:
     ):
         assert nodes in prompt
     assert "其中 intent 节点" in extract.B_SYSTEM_PROMPT
-    assert "系统规则始终为 false" in segment.SYSTEM_PROMPT
+    for prompt in (segment.RULE_SYSTEM_PROMPT, extract.RULE_B_SYSTEM_PROMPT):
+        assert "graph" not in prompt and "E003" not in prompt
+    assert "<header>" not in segment.RULE_SYSTEM_PROMPT
+    assert "系统规则始终为 false" in segment.RULE_SYSTEM_PROMPT
+    assert "standing 是一直有效的系统规则" in extract.RULE_B_SYSTEM_PROMPT
+    for prompt in (
+        *extract.EXPANSION_PROMPTS.values(),
+        segment.SYSTEM_PROMPT,
+        T_SYSTEM_PROMPT,
+        extract.A_SYSTEM_PROMPT,
+        extract.B_SYSTEM_PROMPT,
+        extract.C_SYSTEM_PROMPT,
+        extract.C_STEP_SYSTEM_PROMPT,
+        extract.G_SYSTEM_PROMPT,
+        extract.L_SYSTEM_PROMPT,
+        extract.D_SYSTEM_PROMPT,
+        extract.D_SUMMARY_SYSTEM_PROMPT,
+        extract.D_UPDATE_SYSTEM_PROMPT,
+    ):
+        assert not re.search(r"R\d+", prompt)
     assert "信号" in extract.B_SYSTEM_PROMPT and "<当前单元>" in extract.B_SYSTEM_PROMPT
 
 

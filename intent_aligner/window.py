@@ -304,6 +304,8 @@ def resolve_address(
 ) -> str:
     """Slice the exact raw, digest or compression representation named by the address."""
     index, basis, begin, end = address
+    if basis == "s":
+        raise ValueError("Standing evidence requires the standing store.")
     if not 0 <= index < len(items):
         raise ValueError(f"unknown evidence item {index}")
     if basis == "r":

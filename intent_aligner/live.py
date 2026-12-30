@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from intent_aligner.llm import CALLS_FILE, producer_identity
+from intent_aligner.parts import INITIAL_STANDING
 from intent_aligner.replay import (
     GRAPH_LIBRARIES,
     TEMPLATE,
@@ -28,6 +29,7 @@ def inputs(run: Run) -> Iterator[Path]:
     """The files whose change can change the page."""
     yield run.directory / "run.sh"
     yield run.merged
+    yield run.merged.parent / INITIAL_STANDING
     yield run.digests
     yield run.segments
     yield run.extract / "assignments.jsonl"

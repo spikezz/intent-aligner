@@ -11,6 +11,32 @@ const COL_GAP = 170, BOW_CLEAR = 24, ROW_GAP = 18, KINDS = ["I", "A", "S", "G", 
 const INTENT_KINDS = {user: "I", ai: "A", system: "S"};
 const KIND_NAMES = {I: "用户意图", A: "AI 意图", S: "系统意图", G: "聚合", O: "观测"};
 const kindOf = n => n.type === "intent" ? INTENT_KINDS[n.actor] : n.type === "aggregate" ? "G" : "O";
+/* Only links from the result map seed the search. A chain of rules can run either way. */
+function connectedRules(standing, links) {
+  const reached = new Set(links.filter(e => e.to in standing.nodes && !(e.from in standing.nodes)).map(e => e.to));
+  const neighbors = new Map(Object.keys(standing.nodes).map(id => [id, []]));
+  for (const e of standing.edges) {
+    neighbors.get(e.from).push(e.to);
+    neighbors.get(e.to).push(e.from);
+  }
+  for (const id of reached) for (const next of neighbors.get(id)) reached.add(next);
+  return reached;
+}
+function showStanding(standing, reached) {
+  const list = document.getElementById("standing");
+  list.replaceChildren();
+  for (const [id, n] of Object.entries(standing.nodes)) {
+    const row = document.createElement("li");
+    row.textContent = [n.id ?? id, n.label, n.name, n.heading, reached.has(id) ? "已连接" : "未连接"].filter(Boolean).join(" · ");
+    list.append(row);
+  }
+  return list.childElementCount - reached.size;
+}
+function graphCounts(elements, hidden) {
+  const nodes = elements.filter(x => x.group === "nodes" && x.data.h !== undefined).length;
+  const edges = elements.filter(x => x.group === "edges").length;
+  return `（${nodes} 个节点，${edges} 条边${hidden ? "；另有 " + hidden + " 条常驻规则没有连接，未画出" : "；未连接的常驻规则 0 条"}）`;
+}
 function nodeDetails(n) {
   const calls = n.approved_tool_use_ids;
   return (n.label ?? "") + (calls?.length ? "\n用户已批准的调用\n" + calls.join("\n") : "");
@@ -84,7 +110,7 @@ function orderLayout(cy, kids) {
    null when the focus is not in the topic. */
 function fanLayout(cy, connected, focusId) {
   const centre = cy.getElementById(focusId);
-  if (!connected.anySame(centre)) return null;
+  if (!centre.length || !connected.anySame(centre)) return null;
   const depth = new Map([[focusId, 0]]), order = [focusId];
   for (let i = 0; i < order.length; i++) {
     const next = [];

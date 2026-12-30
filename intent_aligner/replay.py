@@ -46,7 +46,7 @@ from intent_aligner.llm import (
     producer_identity,
     qwen_tokens,
 )
-from intent_aligner.parts import PART_FILE, Part, unit_start
+from intent_aligner.parts import PART_FILE, Part, initial_standing, unit_start
 from intent_aligner.saved_run import (
     Assignment,
     TextSegment,
@@ -59,7 +59,7 @@ from intent_aligner.saved_run import (
     walk_so_far,
 )
 from intent_aligner.segment import Segment
-from intent_aligner.store import IntentNode, Stores, completed
+from intent_aligner.store import Graph, IntentNode, Stores, completed
 from intent_aligner.units import (
     Actor,
     AIThinking,
@@ -89,16 +89,18 @@ GRAPH_LIBRARIES = [
 ]
 
 # The first stage of segmentation; its prompt is segmentation's and so is its subject.
-SEGMENTING = frozenset({"segment", "expand_SEG"})
+SEGMENTING = frozenset({"segment", "rule_segment", "expand_SEG"})
 # The letter each extract ask goes by in review_reason ("call T gave no valid answer ...").
 LETTERS = {
     "topic": "T",
     "signal": "A",
     "registry": "B",
+    "rule_registry": "B",
     "aggregate": "G",
     "tool_intent": "L",
     "relation": "C",
     "step_relation": "C",
+    "standing": "S",
     "outcome": "D",
     "outcome_summary": "D",
     "outcome_update": "D",
@@ -394,6 +396,7 @@ class Conversation:
         return Stores(
             merged_file=str(run.merged),
             items=self.items,
+            standing=initial_standing(run.merged),
             digests=self.digests,
             compressions=self.compressions,
         )
@@ -759,7 +762,7 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
             if defaults_for_call.schema != exchange.schema:
                 overrides["schema"] = exchange.schema
             graph_call = (
-                call.ask in LETTERS or call.ask in SEGMENTING or call.ask.startswith("expand_")
+                call.ask in LETTERS or call.ask == "segment" or call.ask.startswith("expand_")
             )
             match = _header_match(base) if graph_call else None
             display = readable(base) + exchange.prompt[len(base) :] if match else exchange.prompt
@@ -959,19 +962,29 @@ def _gave_up(call: Call, conversation: Conversation, base: str) -> str | None:
     """The record's review reason when it says this call's ask never got a valid answer."""
     if call.ask.startswith("expand_"):
         return _expansion_gave_up(call, conversation, base)
-    if call.ask == "segment":
+    if call.ask in ("segment", "rule_segment"):
         uuid, offset = call.subject.removeprefix("message:").rsplit(":", 1)
-        if any(
-            str(s.start) == offset and s.needs_review for s in conversation.segments.get(uuid, [])
-        ):
-            return "切分尝试未能定位段落，流水线将剩余文本标记为需复核。"
+        return next(
+            (
+                s.review_reason
+                for s in conversation.segments.get(uuid, [])
+                if str(s.start) == offset
+            ),
+            None,
+        )
     if call.ask not in LETTERS:
         return None
     position = int(call.subject.split(":")[1])
     if position >= len(conversation.assignments):
         return None
     reason = conversation.assignments[position].review_reason or ""
-    return reason if reason.startswith(f"call {LETTERS[call.ask]} gave no valid answer") else None
+    prefix = f"call {LETTERS[call.ask]} gave no valid answer"
+    if call.ask in ("standing", "registry", "rule_registry") and (match := _header_match(base)):
+        header = json.loads(match[1])
+        ids = header.get("standing", {}).get("nodes") or header.get("candidates")
+        if ids:
+            prefix += f" in {extract.CALL_ATTEMPTS} attempts ({next(iter(ids))})"
+    return reason if any(line.startswith(prefix) for line in reason.splitlines()) else None
 
 
 # The modules whose string literals build prompts; units.py is left out because the
@@ -1055,13 +1068,16 @@ RULE_SOURCES: dict[str, tuple[str, ...]] = {
     "result": ("compress._compress_result", "compress._ask_until_valid"),
     "round": ("compress.summarize_trajectory", "compress._ask_until_valid"),
     "segment": ("segment.next_segment", "segment.locate_end"),
+    "rule_segment": ("segment.next_segment", "segment.locate_end"),
     "topic": ("extract._assign.parse", "extract._ask_until_valid"),
     "signal": ("extract._with_intents.parse_a", "extract._ask_until_valid"),
-    "registry": ("extract._match_intents.parse_b", "extract._ask_until_valid"),
+    "registry": ("extract._parse_matches", "extract._ask_until_valid"),
+    "rule_registry": ("extract._parse_matches", "extract._ask_until_valid"),
     "aggregate": ("extract._file_under_aggregates.parse", "extract._ask_until_valid"),
     "tool_intent": ("extract._match_tool_intents.parse", "extract._ask_until_valid"),
     "relation": ("extract._relate.parse", "extract._ask_until_valid"),
     "step_relation": ("extract._relate.parse", "extract._ask_until_valid"),
+    "standing": ("extract._parse_links", "extract._ask_until_valid"),
     "outcome": ("extract._parse_outcomes", "extract._ask_until_valid"),
     "outcome_summary": ("extract._parse_outcomes", "extract._ask_until_valid"),
     "outcome_update": ("extract._parse_outcomes", "extract._ask_until_valid"),
@@ -1364,7 +1380,7 @@ def _route(unit: Unit, record: Assignment, stores: Stores) -> list[str]:
     """The call letters on `unit`'s path, given the graph before it ran.
 
     Mirrors the branches of the extract loop. Without a topic the graph that decides
-    calls B and L is unknown, so they end in ?; so do B and C after call A, whose answer
+    calls B and L is unknown, so they end in ?; so do B, C and S after call A, whose answer
     decides whether the unit has intents at all.
     """
     store = stores.stores.get(record.topic) if record.topic is not None else None
@@ -1372,18 +1388,15 @@ def _route(unit: Unit, record: Assignment, stores: Stores) -> list[str]:
         return []
     if isinstance(unit, Observation):
         return ["D"] if unit.tool_use_id is not None else ["T", "D"]
+    links = ["C", "S"] if stores.standing.graph.nodes else ["C"]
     if isinstance(unit, ToolCall):
         may_match = record.topic is None or (store is not None and store.meta.tool_intents)
-        return ["T", "G", *(["L?"] if may_match else []), "C"]
-    topic = (
-        []
-        if isinstance(unit, TextSegment)
-        and isinstance(unit.item, SystemRules)
-        and unit.segment.start
-        else ["T"]
-    )
-    if isinstance(unit, TextSegment) and not unit.segment.intents:
-        return topic
+        return ["T", "G", *(["L?"] if may_match else []), *links]
+    if isinstance(unit, TextSegment):
+        if isinstance(unit.item, SystemRules):
+            return ["B"] if unit.segment.intents and stores.standing.graph.nodes else []
+        if not unit.segment.intents:
+            return ["T"]
     actor = unit.item.speaker if isinstance(unit, TextSegment) else "user"
     known = record.topic is not None
     done = set() if store is None else completed(store.meta.graph)
@@ -1393,11 +1406,9 @@ def _route(unit: Unit, record: Assignment, stores: Stores) -> list[str]:
     )
     if isinstance(unit, TextSegment):
         registry = ["B"] if has_candidates else [] if known else ["B?"]
-        if isinstance(unit.item, SystemRules):
-            return [*topic, *registry]
-        return [*topic, *registry, "C"]
+        return ["T", *registry, *links]
     registry = ["B?"] if has_candidates or not known else []
-    return ["T", "A", *registry, "C?"]
+    return ["T", "A", *registry, *(f"{link}?" for link in links)]
 
 
 class LogLine(BaseModel):
@@ -1427,71 +1438,78 @@ def _dump(model: BaseModel | None) -> Any:
     return None if model is None else model.model_dump(mode="json")
 
 
-class GraphChange(BaseModel):
-    """What one extract unit changed in its topic's graph when its record was folded in.
-
-    `nodes` are the nodes it added or changed, `edges` the edges it added, each with its
-    evidence text under "quote" because the store keeps only addresses, and the text of
-    each tool-call intent in its `via` under "via_text"; `removed` and
-    `removed_edges` what it took away. A null topic identifies the unassigned store.
-    """
+class GraphView(BaseModel):
+    """Edges carry their excerpts so the page needs no access to the corpus."""
 
     model_config = ConfigDict(frozen=True)
+    nodes: dict[str, Any]
+    edges: list[dict[str, Any]]
+
+
+def graph_view(stores: Stores, graph: Graph, topic: str | None) -> GraphView:
+    data = graph.model_dump(mode="json", by_alias=True, exclude_none=True)
+    if topic == "standing":
+        for key, source in stores.standing.sources().items():
+            if key in data["nodes"]:
+                data["nodes"][key].update(name=source.name, heading=source.heading)
+    members = (
+        {
+            key: text
+            for listed in stores.stores[topic].meta.tool_intents.values()
+            for key, text in listed.items()
+        }
+        if topic in stores.stores
+        else {}
+    )
+    for edge, original in zip(data["edges"], graph.edges, strict=True):
+        edge["quote"] = stores.resolve(original.evidence)
+        if original.via:
+            edge["via_text"] = [members[i] for i in original.via]
+    return GraphView.model_validate(data)
+
+
+class GraphChange(GraphView):
+    """A unit changes one topic, the unassigned graph (null), or the standing registry."""
 
     topic: str | None
-    nodes: dict[str, Any]
-    edges: list[Any]
     removed: list[str]
-    removed_edges: list[Any]
+    removed_edges: list[dict[str, Any]]
 
 
 def graph_changes(run: Run, conversation: Conversation) -> list[GraphChange]:
-    """Fold assignments.jsonl into the stores as extract does, one unit at a time."""
+    """Keep standing changes separate so a new rule can affect several topics at once."""
     stores = conversation.empty_stores(run)
-    before: dict[str | None, tuple[dict[str, Any], list[Any]]] = {}
+    before: dict[str | None, Graph] = {"standing": stores.standing.graph}
     changes: list[GraphChange] = []
     for position, (step, record) in enumerate(conversation.assigned):
         fold_saved(stores, position, step, record)
         topic = record.topic
-        if topic not in stores.stores:
-            changes.append(
-                GraphChange(topic=topic, nodes={}, edges=[], removed=[], removed_edges=[])
-            )
-            continue
-        graph = stores.stores[topic].meta.graph.model_dump(
-            mode="json", by_alias=True, exclude_none=True
+        if record.unit.kind == "system_segment":
+            topic = "standing"
+            graph = stores.standing.graph
+        else:
+            store = stores.stores.get(topic)
+            graph = store.meta.graph if store else Graph()
+        old = before.get(topic, Graph())
+        # Resolve only the changed excerpts. Old tool results can be long.
+        previous = {(e.from_, e.to, e.relation): e for e in old.edges}
+        current = {(e.from_, e.to, e.relation): e for e in graph.edges}
+        delta = Graph(
+            nodes={k: v for k, v in graph.nodes.items() if old.nodes.get(k) != v},
+            edges=[e for k, e in current.items() if previous.get(k) != e],
         )
-        nodes, edges = graph["nodes"], graph["edges"]
-        old_nodes, old_edges = before.get(topic, ({}, []))
-        members = {
-            i: text
-            for listed in stores.stores[topic].meta.tool_intents.values()
-            for i, text in listed.items()
-        }
-        old_keys = {json.dumps(e, sort_keys=True) for e in old_edges}
-        keys = {json.dumps(e, sort_keys=True) for e in edges}
+        view = graph_view(stores, delta, topic)
+        removed = Graph(edges=[e for k, e in previous.items() if current.get(k) != e])
         changes.append(
             GraphChange(
                 topic=topic,
-                nodes={k: v for k, v in nodes.items() if old_nodes.get(k) != v},
-                edges=[
-                    {
-                        **e,
-                        "quote": stores.resolve(original.evidence),
-                        **(
-                            {"via_text": [members[i] for i in original.via]} if original.via else {}
-                        ),
-                    }
-                    for e, original in zip(
-                        edges, stores.stores[topic].meta.graph.edges, strict=True
-                    )
-                    if json.dumps(e, sort_keys=True) not in old_keys
-                ],
-                removed=[k for k in old_nodes if k not in nodes],
-                removed_edges=[e for e in old_edges if json.dumps(e, sort_keys=True) not in keys],
+                nodes=view.nodes,
+                edges=view.edges,
+                removed=[k for k in old.nodes if k not in graph.nodes],
+                removed_edges=graph_view(stores, removed, topic).edges if removed.edges else [],
             )
         )
-        before[topic] = (nodes, edges)
+        before[topic] = graph
     return changes
 
 
@@ -1568,6 +1586,7 @@ class Page(BaseModel):
     timeline: list[TimelineEntry]
     verbatim_chars: int = compress.VERBATIM_CHARS
     empty_relays: dict[int, tuple[str, str]]
+    standing: GraphView
     graphs: list[GraphChange]
     topics: dict[str, str]
     files: dict[str, str]
@@ -1594,7 +1613,9 @@ def build_page(run: Run) -> Page:
     calls = logged_calls(run)
     conversation = Conversation.load(run)
     asks = {c.ask for c in calls}
-    jobs = run_jobs(conversation, conversation.empty_stores(run))
+    stores = conversation.empty_stores(run)
+    standing = graph_view(stores, stores.standing.graph, "standing")
+    jobs = run_jobs(conversation, stores)
     known_jobs = {j.id for j in jobs}
     positions: dict[str, tuple[Segmentable, int, int]] = {}
     column = 0
@@ -1644,6 +1665,7 @@ def build_page(run: Run) -> Page:
             for item, number, _ in positions.values()
             if isinstance(item, UserMessage) and item.relay and not item.body
         },
+        standing=standing,
         graphs=graph_changes(run, conversation),
         topics={a.topic: a.new_title for a in conversation.assignments if a.topic and a.new_title},
         files={

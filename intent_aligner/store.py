@@ -1,7 +1,7 @@
-"""Topic store files and the builder that fills them as the pointer walks.
+"""Topic and standing store files and the builder that fills them as the pointer walks.
 
 The YAML shape is the one docs/public/storage.md defines; the models below are
-that shape, and the synthetic examples/topic.yaml load through them. The builder
+that shape, and the synthetic files in examples/ load through them. The builder
 is a pure fold over the units and their records, so a resumed run rebuilds the same
 stores by replaying assignments.jsonl. System intents are standing rules. Every
 pushed observation has a node, including pushes with no edges.
@@ -17,12 +17,13 @@ import attrs
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from intent_aligner.evidence import Pointers
+from intent_aligner.evidence import Address, Pointers
 from intent_aligner.units import (
     Actor,
     Item,
     PushedOrigin,
     Segmentable,
+    Speech,
     SystemRules,
     ToolCall,
     UserSignal,
@@ -31,13 +32,14 @@ from intent_aligner.window import Digests, ToolCompression, resolve_address
 
 STORE_HEADER = "# 结构和填写规则见 docs/public/storage.md（路径相对于工具根目录）\n"
 UNASSIGNED_FILE = "unassigned.yaml"
+STANDING_FILE = "standing.yaml"
 EVIDENCE_FILE = "evidence.jsonl"
 
 Relation = Literal["serves", "satisfies", "blocks", "triggers", "responds"]
 
 
 class IntentNode(BaseModel):
-    """An intent someone stated in a topic's registry; `label` is its one standard text.
+    """An intent in a topic or the standing registry; `label` is its one standard text.
 
     `done_when_said` marks an intent that saying it already did, which is done from the start.
     """
@@ -108,7 +110,7 @@ Node = Annotated[
 
 
 class Edge(BaseModel):
-    """A relation between two nodes of one topic.
+    """A relation within a topic, to a standing rule, or between two rules.
 
     `span` is the span that set it up; satisfies and blocks come from an observation,
     which has no span, so theirs is None. `via` lists the tool-call intents of the one
@@ -128,7 +130,7 @@ class Edge(BaseModel):
 
 
 class Graph(BaseModel):
-    """A topic's intent graph; its intent nodes are also the topic's intent registry."""
+    """A set of intents, aggregates and observations with their relations."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -150,8 +152,8 @@ class Meta(BaseModel):
     """`topic` is None for the unassigned file.
 
     `tool_intents` maps aggregate id -> tool-call intent id -> its text, and `tool_pairs`
-    aggregate id -> its calls with their results. They sit outside `graph` because the
-    graph goes into every call's header and these do not.
+    aggregate id -> its calls with their results. Keeping them outside `graph`
+    lets calls request just the tool records they need.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -208,6 +210,8 @@ class Span(BaseModel):
 
 
 def _check_node(topic: str | None, node_id: str, node: Node, nodes: Mapping[str, Node]) -> None:
+    if isinstance(node, IntentNode) and not node_id.startswith("R" if _rule(node) else "I"):
+        raise ValueError(f"{topic}: {node_id} has the wrong id for actor {node.actor}.")
     if isinstance(node, IntentNode) and node.actor == "system" and node.done_when_said:
         raise ValueError(f"{topic}: system intent {node_id} cannot have done_when_said.")
     if isinstance(node, AggregateObservationNode) and not isinstance(
@@ -216,8 +220,14 @@ def _check_node(topic: str | None, node_id: str, node: Node, nodes: Mapping[str,
         raise ValueError(f"{topic}: observation {node_id} needs aggregate {node.aggregate}.")
 
 
-def _check_edge(meta: Meta, edge: Edge) -> None:
+def _rule(node: Node) -> bool:
+    return isinstance(node, IntentNode) and node.actor == "system"
+
+
+def _check_edge(meta: Meta, edge: Edge, standing: Graph | None = None) -> None:
     source, target = (meta.graph.nodes.get(i) for i in (edge.from_, edge.to))
+    if target is None and standing is not None:
+        target = standing.nodes.get(edge.to)
     where = f"{meta.topic}: {edge.from_} {edge.relation} {edge.to}"
     if source is None or target is None:
         raise ValueError(f"{where} has a missing endpoint.")
@@ -226,12 +236,8 @@ def _check_edge(meta: Meta, edge: Edge) -> None:
         edge.relation in ("serves", "responds")
     ):
         raise ValueError(f"{where} cannot link {source.type} to {target.type}.")
-    if (
-        edge.relation in ("satisfies", "blocks")
-        and isinstance(target, IntentNode)
-        and target.actor == "system"
-    ):
-        raise ValueError(f"{where} targets a standing system rule.")
+    if (_rule(source) or _rule(target)) and (edge.relation != "serves" or not _rule(target)):
+        raise ValueError(f"{where} cannot involve a standing rule.")
     if edge.relation == "responds" and {
         n.actor if isinstance(n, IntentNode) else "ai" for n in (source, target)
     } != {"user", "ai"}:
@@ -283,16 +289,127 @@ class TopicStore(BaseModel):
                 raise ValueError(f"{meta.topic}: tool intents require aggregate {group}.")
         for edge in meta.graph.edges:
             _check_edge(meta, edge)
+        rules = {key for key, node in meta.graph.nodes.items() if _rule(node)}
+        if rules and _connected_rules(rules, meta.graph.edges) != rules:
+            raise ValueError(f"{meta.topic}: unconnected standing rules in topic file.")
         actors: dict[str, Actor | None] = {
             "user_text": "user",
             "user_signal": "user",
-            "system_text": "system",
             "ai_text": "ai",
             "tool_calls": None,
         }
         for span in self.spans:
+            if span.kind == "system_text":
+                raise ValueError("Rule spans belong in standing.yaml. Start a fresh run.")
             _check_intents(meta, span.intents, actors[span.kind])
         return self
+
+
+class StandingStore(BaseModel):
+    """The session registry in registration order. All evidence is local to its spans."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    graph: Graph
+    spans: list[Span]
+
+    @model_validator(mode="after")
+    def _references(self) -> StandingStore:
+        nodes = self.graph.nodes
+        for number, (key, node) in enumerate(nodes.items(), 1):
+            if key != f"R{number:03d}" or not _rule(node):
+                raise ValueError(f"Invalid standing rule {key}, expected R{number:03d}.")
+            _check_node(None, key, node, nodes)
+        registered: dict[str, int] = {}
+        ends: dict[str, int] = {}
+        for index, span in enumerate(self.spans):
+            if (
+                span.id != f"RS{index + 1:03d}"
+                or span.kind != "system_text"
+                or not span.source.uuid
+                or span.source.name is None
+                or span.source.heading is None
+                or span.chars is None
+                or span.chars[0] != ends.get(span.source.uuid, 0)
+                or span.chars[1] - span.chars[0] != len(span.text)
+            ):
+                raise ValueError(f"Invalid standing span {span.id}.")
+            ends[span.source.uuid] = span.chars[1]
+            for intent in span.intents:
+                if intent.id not in nodes or any(
+                    a.source != "s" or a.item != index or a.end > len(span.text)
+                    for a in intent.evidence
+                ):
+                    raise ValueError(f"Invalid standing reference {intent.id} in {span.id}.")
+                registered.setdefault(intent.id, index)
+        if list(registered) != list(nodes):
+            raise ValueError("Each rule needs a source span in registration order.")
+        meta = Meta(topic=None, graph=self.graph)
+        refinements: set[str] = set()
+        for edge in self.graph.edges:
+            _check_edge(meta, edge)
+            index = edge.evidence[0].item
+            if (
+                index != registered[edge.from_]
+                or registered[edge.to] >= index
+                or edge.from_ in refinements
+                or edge.via is not None
+                or edge.span != self.spans[index].id
+                or not any(
+                    i.id == edge.from_ and i.evidence == edge.evidence
+                    for i in self.spans[index].intents
+                )
+            ):
+                raise ValueError(f"Invalid standing edge from {edge.from_} to {edge.to}.")
+            refinements.add(edge.from_)
+        return self
+
+    def sources(self) -> dict[str, SpanSource]:
+        """The section that first registered each rule, even if it recurs later."""
+        sources: dict[str, SpanSource] = {}
+        for span in self.spans:
+            for intent in span.intents:
+                sources.setdefault(intent.id, span.source)
+        return sources
+
+    def excerpt(self, address: Address) -> str:
+        if address.item >= len(self.spans) or address.end > len(self.spans[address.item].text):
+            raise ValueError(f"Invalid standing address {address}.")
+        return self.spans[address.item].text[address.begin : address.end]
+
+
+def load_standing(path: Path) -> StandingStore:
+    return StandingStore.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+
+
+def _connected_rules(rules: set[str], edges: Sequence[Edge]) -> set[str]:
+    reached: set[str] = set()
+    neighbors: dict[str, set[str]] = {}
+    for edge in edges:
+        if edge.to not in rules:
+            continue
+        if edge.from_ in rules:
+            neighbors.setdefault(edge.from_, set()).add(edge.to)
+            neighbors.setdefault(edge.to, set()).add(edge.from_)
+        else:
+            reached.add(edge.to)
+    pending = list(reached)
+    while pending:
+        for other in neighbors.get(pending.pop(), set()) - reached:
+            pending.append(other)
+            reached.add(other)
+    return reached
+
+
+def result_graph(topic: Graph, standing: Graph) -> Graph:
+    """Close the topic's rule links over both directions of the standing graph."""
+    if not any(edge.to in standing.nodes for edge in topic.edges):
+        return topic
+    reached = _connected_rules(set(standing.nodes), [*topic.edges, *standing.edges])
+    return Graph(
+        nodes={**topic.nodes, **{k: n for k, n in standing.nodes.items() if k in reached}},
+        edges=[*topic.edges, *(e for e in standing.edges if e.from_ in reached)],
+    )
 
 
 def load_store(path: Path) -> TopicStore:
@@ -321,7 +438,7 @@ def graph_with_status(
     expanded: Mapping[str, int],
     resolve: Callable[[Pointers], str],
 ) -> dict[str, object]:
-    """The graph as a call's header shows it: each intent and aggregate with its status.
+    """Render a topic's local nodes with completion status and its edges with evidence IDs.
 
     Each edge's evidence is shown as its id in `evidence_ids`, so the header grows by an
     id per edge instead of an excerpt; the store and the evidence table hold its source ranges.
@@ -333,9 +450,7 @@ def graph_with_status(
         by_alias=True, exclude_none=True, exclude={"edges": {"__all__": {"via"}}}
     )
     for node_id, node in data["nodes"].items():
-        if node.get("actor") == "system":
-            node["status"] = "常驻"
-        elif node["type"] in ("intent", "aggregate"):
+        if node["type"] in ("intent", "aggregate"):
             node["status"] = "已完成" if node_id in done else "待完成"
     for edge, original in zip(data["edges"], graph.edges, strict=True):
         evidence_id = evidence_ids[original.evidence]
@@ -409,6 +524,7 @@ class Stores:
 
     merged_file: str
     items: Sequence[Item]
+    standing: StandingStore = attrs.field(factory=lambda: StandingStore(graph=Graph(), spans=[]))
     stores: dict[str | None, TopicStore] = attrs.field(factory=dict)
     intents: int = 0
     aggregates: int = 0
@@ -420,6 +536,82 @@ class Stores:
     evidence_ids: dict[Pointers, str] = attrs.field(factory=dict)
     _calls: dict[str, _Call] = attrs.field(factory=dict)
     _open_tool_span: _OpenToolSpan | None = None
+
+    def __attrs_post_init__(self) -> None:
+        for edge in self.standing.graph.edges:
+            self._index_evidence(edge)
+
+    def _index_evidence(self, edge: Edge) -> None:
+        self.evidence_ids.setdefault(edge.evidence, f"E{len(self.evidence_ids) + 1:03d}")
+
+    def next_rule_id(self, offset: int = 0) -> str:
+        return f"R{len(self.standing.graph.nodes) + offset + 1:03d}"
+
+    def add_rules(
+        self,
+        message: SystemRules,
+        chars: tuple[int, int],
+        intents: list[SpanIntent],
+        labels: Mapping[str, str],
+        details: Mapping[str, str],
+        needs_review: bool,
+    ) -> None:
+        """Rebase raw section offsets onto the span so a cut cannot invalidate evidence."""
+        index = len(self.standing.spans)
+        span_id = f"RS{index + 1:03d}"
+        source = self._source(message.source.session, message.source.timestamp.isoformat())
+        start, end = chars
+        local = []
+        for intent in intents:
+            if any(a.source != "r" or a.begin < start or a.end > end for a in intent.evidence):
+                raise ValueError(f"Rule {intent.id} cites text outside its segment.")
+            addresses = tuple(
+                Address(index, "s", a.begin - start, a.end - start) for a in intent.evidence
+            )
+            local.append(intent.model_copy(update={"evidence": addresses}))
+        span = Span(
+            id=span_id,
+            kind="system_text",
+            chars=chars,
+            text=message.body[start:end],
+            source=source.model_copy(
+                update={
+                    "uuid": message.source.uuid,
+                    "name": message.name,
+                    "heading": message.heading,
+                }
+            ),
+            intents=local,
+            needs_review=True if needs_review else None,
+        )
+        graph = self.standing.graph
+        if len({i.id for i in intents}) != len(intents):
+            raise ValueError(f"Duplicate rule id in {span_id}.")
+        nodes = dict(graph.nodes)
+        for offset, (key, label) in enumerate(labels.items()):
+            if key != self.next_rule_id(offset):
+                raise ValueError(f"Unexpected rule {key}, expected {self.next_rule_id(offset)}.")
+            nodes[key] = IntentNode(actor="system", label=label)
+        edges = [
+            Edge.model_validate(
+                {
+                    "from": i.id,
+                    "to": details[i.id],
+                    "relation": "serves",
+                    "span": span_id,
+                    "evidence": i.evidence,
+                }
+            )
+            for i in local
+            if i.id in details
+        ]
+        self.standing = StandingStore(
+            graph=Graph(nodes=nodes, edges=[*graph.edges, *edges]),
+            spans=[*self.standing.spans, span],
+        )
+        for edge in edges:
+            self._index_evidence(edge)
+        self._open_tool_span = None
 
     def fork(self) -> Stores:
         """Rollback must validate the discarded suffix without publishing its changes.
@@ -532,7 +724,10 @@ class Stores:
     def resolve(self, evidence: Pointers) -> str:
         """The text the evidence's ranges cut from the representations the calls were shown."""
         return "…".join(
-            resolve_address(p, self.items, self.digests, self.compressions) for p in evidence
+            self.standing.excerpt(p)
+            if p.source == "s"
+            else resolve_address(p, self.items, self.digests, self.compressions)
+            for p in evidence
         )
 
     def add_edges(self, topic: str | None, edges: Sequence[Edge]) -> None:
@@ -543,14 +738,14 @@ class Stores:
         """
         store = self._store(topic)
         for edge in edges:
-            _check_edge(store.meta, edge)
+            _check_edge(store.meta, edge, self.standing.graph)
         kept = list(store.meta.graph.edges)
         seen = {(e.from_, e.to, e.relation) for e in kept}
         for edge in edges:
             if (edge.from_, edge.to, edge.relation) not in seen:
                 seen.add((edge.from_, edge.to, edge.relation))
                 kept.append(edge)
-                self.evidence_ids.setdefault(edge.evidence, f"E{len(self.evidence_ids) + 1:03d}")
+                self._index_evidence(edge)
         graph = store.meta.graph.model_copy(update={"edges": kept})
         self.stores[topic] = store.model_copy(
             update={"meta": store.meta.model_copy(update={"graph": graph})}
@@ -617,7 +812,7 @@ class Stores:
     def add_segment(
         self,
         topic: str | None,
-        message: Segmentable,
+        message: Speech,
         chars: tuple[int, int],
         intents: list[SpanIntent],
         needs_review: bool,
@@ -626,8 +821,6 @@ class Stores:
         _check_intents(self._store(topic).meta, intents, message.speaker)
         source = self._source(message.source.session, message.source.timestamp.isoformat())
         source = source.model_copy(update={"uuid": message.source.uuid})
-        if isinstance(message, SystemRules):
-            source = source.model_copy(update={"name": message.name, "heading": message.heading})
         span = self._span(
             kind=f"{message.speaker}_text",
             source=source,
@@ -736,8 +929,11 @@ class Stores:
         """Raise when the message's spans across all stores do not tile its body exactly."""
         chars = sorted(
             span.chars
-            for store in self.stores.values()
-            for span in store.spans
+            for span in (
+                self.standing.spans
+                if isinstance(message, SystemRules)
+                else (s for store in self.stores.values() for s in store.spans)
+            )
             if span.kind in ("user_text", "ai_text", "system_text")
             and span.source.uuid == message.source.uuid
             and span.chars is not None
@@ -781,8 +977,15 @@ def write_evidence(path: Path, stores: Stores) -> None:
 
 
 def write_stores(topics_dir: Path, stores: Stores, files: dict[str, Path]) -> None:
-    """Write every store: a topic's to its file, the unassigned one to unassigned.yaml."""
+    """Write the registry beside the topic directory and project its connected rules into each file."""
     topics_dir.mkdir(parents=True, exist_ok=True)
     for topic, store in stores.stores.items():
         path = files[topic] if topic is not None else topics_dir / UNASSIGNED_FILE
-        path.write_text(dump_store(store), encoding="utf-8")
+        graph = result_graph(store.meta.graph, stores.standing.graph)
+        meta = store.meta.model_copy(update={"graph": graph})
+        path.write_text(dump_store(store.model_copy(update={"meta": meta})), encoding="utf-8")
+    data = stores.standing.model_dump(by_alias=True, exclude_none=True)
+    (topics_dir.parent / STANDING_FILE).write_text(
+        STORE_HEADER + yaml.dump(data, Dumper=_TopicDumper, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
