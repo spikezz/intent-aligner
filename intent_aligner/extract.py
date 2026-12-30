@@ -77,7 +77,6 @@ from intent_aligner.expand import (
     expand,
     expansion_prompt,
 )
-from intent_aligner.hook import check_build_cutter
 from intent_aligner.intent import (
     DONE_WHEN_SAID_RULE,
     STATED_INTENT_SCHEMA,
@@ -2413,7 +2412,6 @@ def main() -> None:
         help="hive only: read the reply as a stream or as one block",
     )
     args = parser.parse_args()
-    check_build_cutter()
 
     merged, out, segments = args.merged, args.out, args.segments
     while (cut := _run_part(args, merged, out, segments)) is not None:
