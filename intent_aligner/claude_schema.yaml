@@ -256,6 +256,23 @@ attachment:hook_non_blocking_error:
     toolUseID: *toolUseID_2_1_114
     type: *type_2_1_114
 
+attachment:hook_success:
+  what: Output from a successful hook, including context supplied to the model.
+  since: 2.1.358
+  owner: system
+  fields:
+    command: {since: 2.1.358, owner: system, handling: captured, note: "Keep the hook invocation with the raw output when no rendering is available."}
+    content: {since: 2.1.358, owner: system, handling: captured, note: "The hook supplies this context. Prefer the wording in record:attachment.rendered when present."}
+    durationMs: {since: 2.1.358, owner: none, handling: bookkeeping, values: integer, note: "Elapsed milliseconds measure execution time and carry no message text."}
+    exitCode: {since: 2.1.358, owner: system, handling: captured, values: integer, note: "Keep the numeric process result, including zero, with unrendered hook output."}
+    hookEvent: {since: 2.1.358, owner: system, handling: captured, note: "Identifies the event that triggered the hook when no rendering supplies the context."}
+    hookKinds: {since: 2.1.358, owner: system, handling: captured, note: "Keep the list of hook kinds with the raw event because the labels may add context."}
+    hookName: {since: 2.1.358, owner: system, handling: captured, note: "Identifies the source of the hook output when no rendering supplies the name."}
+    stderr: {since: 2.1.358, owner: system, handling: captured, note: "A successful hook can still emit diagnostic text. Keep it when there is no rendering."}
+    stdout: {since: 2.1.358, owner: system, handling: captured, note: "Keep distinct raw output. Omit a copy of content with an optional final line ending."}
+    toolUseID: {since: 2.1.358, owner: none, handling: bookkeeping, note: "A correlation ID links the hook to its execution and contains no message."}
+    type: {since: 2.1.358, owner: none, handling: bookkeeping, note: "The attachment shape fixes this routing tag. It has no independent wording."}
+
 attachment:hook_system_message:
   what: A hook notice shown only to the user.
   since: 2.1.252
@@ -406,6 +423,7 @@ attachment:queued_command:
     forwardedIntent.lineage: {since: 2.1.358, owner: none, handling: captured, note: "Groups deliveries of the same forwarded prompt."}
     humanTurn: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Delivery identifiers, routing flags or timestamps. Original text is read from prompt."}
     imagePasteIds: {since: 2.1.158, owner: none, handling: bookkeeping, note: "Image identifiers. The source paths arrive in separate meta records."}
+    inlinedImagePaths: {since: 2.1.358, owner: none, handling: captured, note: "Keep inline image references with the queued delivery, separate from the sender’s words. A channel header can already supply the same path."}
     isMeta: &isMeta_2_1_147 {since: 2.1.147, owner: none, handling: captured, values: boolean, note: "Selects harness content after checking explicit authorship."}
     origin: {since: 2.1.147, owner: user, handling: captured, note: "Route by origin or task notification marker. Keep each channel sender, envelope and image path separate from their text."}
     origin.kind: {since: 2.1.147, owner: none, handling: captured, values: ["human", "channel", "peer", "task-notification", "auto-continuation", "unclassified", "coordinator"], note: "Checked within the enclosing field."}
@@ -811,6 +829,7 @@ record:assistant:
     refusedMessageId: &refusedMessageId_2_1_318 {since: 2.1.318, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
     requestId: {since: 2.0.74, owner: none, handling: captured, note: "Identifies which refusal explanation an event accounts for."}
     requestRef: {since: 2.1.318, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
+    requestSessionId: {since: 2.1.358, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
     requestedModel: {since: 2.1.299, owner: none, handling: bookkeeping, values: text, note: "Request position, configuration or attribution labels, without the response body."}
     serverClassifierRequest: {since: 2.1.299, owner: none, handling: bookkeeping, values: text, note: "Classifier routing, directory, platform and repository status metadata. No extra message body."}
     sessionId: &sessionId_2_0_74 {since: 2.0.74, owner: none, handling: captured, note: "Source identity or time for emitted units. State-only records have no separate speech."}
@@ -911,6 +930,7 @@ record:cost-state:
   owner: none
   fields:
     hasUnknownModelCost: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
+    modelCallCostUSD: {since: 2.1.358, owner: none, handling: bookkeeping, note: "A cost counter, without message text."}
     modelUsage: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
     sessionId: *sessionId_2_1_252
     startTime: {since: 2.1.252, owner: none, handling: bookkeeping, note: "A usage, cost, duration or line count, without message text."}
@@ -948,6 +968,7 @@ record:data-flow-records:
   owner: none
   fields:
     agentId: {since: 2.1.358, owner: none, handling: bookkeeping, note: "Subagent identifier for the tracking record."}
+    delta: {since: 2.1.358, owner: none, handling: bookkeeping, note: "The last tool call already recorded and the total number, without messages."}
     records: {since: 2.1.353, owner: none, handling: bookkeeping, values: text, note: "Tracking identifiers and flow status without messages."}
     sessionId: *sessionId_2_1_353
     snapshot: {since: 2.1.353, owner: none, handling: bookkeeping, note: "Event identifiers and tracking status, without messages."}
@@ -1180,6 +1201,7 @@ record:system:
     originalModel: &originalModel_2_1_170 {since: 2.1.170, owner: none, handling: bookkeeping, values: text, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
     parentUuid: *parentUuid_2_1_32
     pendingBackgroundAgentCount: &pendingBackgroundAgentCount_2_1_322 {since: 2.1.322, owner: none, handling: bookkeeping, note: "Timing, retry, count or display parameters."}
+    pluginRow: &pluginRow_2_1_358 {since: 2.1.358, owner: system, handling: captured, note: "Keep plugin details with the informational UI notice. Its content may omit wording present in the structured row."}
     preventedContinuation: &preventedContinuation_2_1_114 {since: 2.1.114, owner: none, handling: bookkeeping, note: "Execution identifiers, hook configuration, scheduler settings or status. Hook errors and delivered text are handled separately."}
     prompt: &prompt_2_1_322 {since: 2.1.322, owner: ai, handling: repeats, note: "Retain a prompt without a matching schedule alongside the firing event."}
     refusedUserMessageUuid: &refusedUserMessageUuid_2_1_220 {since: 2.1.220, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
@@ -1223,6 +1245,7 @@ record:user:
     toolLimits: *toolLimits
     brief: {since: 2.1.358, owner: none, handling: bookkeeping, values: ["other"], note: "Task prompt category. The message holds the actual prompt."}
     forkedFrom: *forkedFrom
+    acceptedSuggestion: {since: 2.1.358, owner: user, handling: captured, values: boolean, note: "Preserve the user’s acceptance of a suggested prompt on its source. The submitted words remain in the message."}
     agentId: *agentId_2_0_74
     appContinue: {since: 2.1.358, owner: none, handling: captured, values: boolean, note: "The desktop app supplied a continuation. Explicit origins take precedence."}
     classifierBoundary: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Classifier routing, directory, platform and repository status metadata. No extra message body."}
@@ -1233,6 +1256,7 @@ record:user:
     gitBranch: *gitBranch_2_0_74
     hostSaysNotTyped: {since: 2.1.352, owner: none, handling: captured, values: boolean, note: "The host supplied the prompt. Human and channel origins still identify user speech."}
     imagePasteIds: {since: 2.1.112, owner: none, handling: bookkeeping, note: "Image identifiers. The source paths arrive in separate meta records."}
+    interruptedByCancel: {since: 2.1.358, owner: user, handling: captured, values: boolean, note: "Cancel identifies the cause of a user interrupt. Keep one signal with the tool result when available."}
     interruptedBySendNow: {since: 2.1.299, owner: user, handling: captured, values: boolean, note: "Explicit user decisions become signals. Automatic decisions add no user speech."}
     interruptedMessageId: {since: 2.1.158, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
     invokedSkill: {since: 2.1.358, owner: system, handling: captured, note: "Identifies a loaded skill. The meta message supplies its rule text."}
@@ -1241,6 +1265,7 @@ record:user:
     isSidechain: *isSidechain_2_0_74
     isVirtual: {since: 2.1.322, owner: none, handling: captured, values: boolean, note: "A display flag. A virtual notice is marked outside the model context."}
     isVisibleInTranscriptOnly: {since: 2.1.91, owner: none, handling: bookkeeping, values: boolean, note: "A visibility flag on compaction recaps."}
+    mcpCallNotReadOnly: {since: 2.1.358, owner: none, handling: captured, note: "Retain the MCP call’s read-only classification with the tool details. It does not establish a user decision."}
     mayBeFromLink: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "The user sent the message even if a link prefilled it."}
     mayNotBeTyped: {since: 2.1.352, owner: none, handling: captured, values: boolean, note: "Remote Control may mark typed messages this way. Suppress the textNotTyped inference when true."}
     mcpMeta: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Execution flags, write category or MCP transport metadata. The response is in the result block."}
@@ -1248,7 +1273,7 @@ record:user:
     nestedSession: *nestedSession_2_1_353
     origin: {since: 2.1.92, owner: user, handling: captured, note: "Selects the author and peer name. Channel messages are user speech. The channel source and user, user_id or sender_id go into relay metadata."}
     origin.producer: {since: 2.1.92, owner: none, handling: bookkeeping, note: "Fork copies can omit the producer code. The kind and sender carry authorship."}
-    origin.kind: {since: 2.1.92, owner: none, handling: captured, values: ["human", "channel", "peer", "task-notification", "auto-continuation"], note: "Checked within the enclosing field."}
+    origin.kind: {since: 2.1.92, owner: none, handling: captured, values: ["human", "channel", "peer", "task-notification", "auto-continuation", "coordinator"], note: "Route coordinator context as a system observation and keep identified user relays as user messages."}
     origin.server: {since: 2.1.114, owner: none, handling: repeats, note: "The delivered channel markup names the same source."}
     origin.runId: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Groups notifications of one background run."}
     origin.body: {since: 2.1.299, owner: ai, handling: repeats, note: "The delivered message content contains the peer's text."}
@@ -1262,6 +1287,7 @@ record:user:
     origin.verifiedPeerPid: {since: 2.1.299, owner: none, handling: bookkeeping, values: integer, note: "Transport identifiers of the sending process."}
     origin.verifiedPeerProcStart: {since: 2.1.299, owner: none, handling: bookkeeping, note: "Transport identifiers of the sending process."}
     origin.handback: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Marks the final report of a subagent. The delivered text says so."}
+    ownNote: {since: 2.1.358, owner: none, handling: captured, values: boolean, note: "Preserve the note flag on the item source. It supplies no words and does not establish authorship or delivery."}
     parentUuid: *parentUuid_2_0_74
     permissionDecision: {since: 2.1.299, owner: user, handling: captured, note: "Explicit acceptance gives one approval unless the user answered a question or changed the proposal. A correction already includes approval."}
     permissionDecision.source: {since: 2.1.299, owner: none, handling: captured, values: ["user_temporary", "user_abort", "user_reject", "config"], note: "Checked within the enclosing field."}
@@ -1302,13 +1328,16 @@ record:user:
     timestamp: *timestamp_2_0_74
     todos: {since: 2.1.32, owner: none, handling: bookkeeping, values: empty, note: "Reserved for task state without any user wording."}
     toolCallEnded: {since: 2.1.353, owner: user, handling: captured, values: ["stopped_during_run"], note: "Explicit user decisions become signals. Automatic decisions add no user speech."}
+    toolDenialAfterRun: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Like toolDenialBeforeRun, this flag records only the phase of a denial. The result carries the wording and toolDenialByPerson identifies a personal decision."}
     toolDenialBeforeRun: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Execution phase of the denial."}
     toolDenialByPerson: {since: 2.1.358, owner: user, handling: captured, values: boolean, note: "Identifies a personal denial before any wording is interpreted."}
     toolDenialAskedLater: {since: 2.1.358, owner: system, handling: bookkeeping, values: boolean, note: "Execution state outside the result text."}
     toolDenialKind: {since: 2.1.220, owner: user, handling: captured, values: ["cancelled", "interrupted", "permission-rule", "user-rejected", "automode-blocked"], note: "Explicit user decisions become signals. Automatic decisions add no user speech."}
     toolEndsTurn: {since: 2.1.322, owner: none, handling: bookkeeping, values: boolean, note: "Execution state outside the result text."}
     toolRefusal: {since: 2.1.358, owner: system, handling: repeats, note: "The accompanying result or message already carries the wording."}
+    toolResultFileRefusal: {since: 2.1.358, owner: system, handling: captured, note: "Keep file refusal details missing from the result. A file refusal alone does not establish who denied the call."}
     toolResultForClaude: {since: 2.1.358, owner: system, handling: repeats, note: "The accompanying result or message already carries the wording."}
+    toolResultParts: {since: 2.1.358, owner: system, handling: captured, note: "Preserve ordered tool output fragments that add information to the result block."}
     toolResultRemedy: {since: 2.1.358, owner: none, handling: bookkeeping, values: text, note: "A rule action code and tool name for a UI affordance, without new wording."}
     toolResultScreened: {since: 2.1.353, owner: none, handling: bookkeeping, values: boolean, note: "Execution state outside the result text."}
     toolResultWriteKind: {since: 2.1.353, owner: none, handling: bookkeeping, values: text, note: "Execution flags, write category or MCP transport metadata. The response is in the result block."}
@@ -1467,6 +1496,7 @@ system:informational:
     isSidechain: {since: 2.1.147, owner: none, handling: captured, values: boolean, note: "Identifies subagent execution and prompts."}
     level: {since: 2.1.147, owner: none, handling: bookkeeping, values: text, note: "Status labels, compaction metadata or model identifiers. The event carries the displayed text."}
     parentUuid: {since: 2.1.147, owner: none, handling: bookkeeping, note: "Session-local ancestry for images. Copied messages can be reparented in forks."}
+    pluginRow: *pluginRow_2_1_358
     sessionId: *sessionId_2_1_147
     session_id: {since: 2.1.280, owner: none, handling: bookkeeping, note: "Links to messages, requests or sessions contain identifiers only."}
     slug: {since: 2.1.147, owner: none, handling: bookkeeping, values: text, note: "Execution location, session provenance or branch metadata. Message text resides in the payload."}

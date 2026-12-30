@@ -374,7 +374,7 @@ def _texts(items: list[units.Item]) -> list[tuple[str, str]]:
 def test_every_attachment_and_subtype_is_classified_once() -> None:
     kinds = [name for name in SCHEMA.root if name.startswith("attachment:")]
     subtypes = [name for name in SCHEMA.root if name.startswith("system:")]
-    assert len(kinds) == 50 and len(subtypes) == 11
+    assert len(kinds) == 51 and len(subtypes) == 11
     for name in subtypes:
         assert SCHEMA.root[name].fields.keys() <= SCHEMA.root["record:system"].fields.keys()
 

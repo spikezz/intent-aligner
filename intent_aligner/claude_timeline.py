@@ -70,16 +70,19 @@ class Timeline:
     _current_goal: str = ""
     _goal_sources: dict[str, str] = attrs.Factory(dict)
     _pending_goals: dict[str, tuple[Position, int]] = attrs.Factory(dict)
+    goal_deliveries: dict[Position, Part] = attrs.Factory(dict)
     goal_echoes: set[tuple[Position, int]] = attrs.Factory(set)
     refusals: set[tuple[str, str]] = attrs.Factory(set)
     queued_next: set[Position] = attrs.Factory(set)
     skipped: set[Position] = attrs.Factory(set)
     repeated_stops: set[Position] = attrs.Factory(set)
+    cancelled: set[Position] = attrs.Factory(set)
     commands: dict[Position, str] = attrs.Factory(dict)
+    command_args: set[Position] = attrs.Factory(set)
     tool_logs: dict[Position, list[Row]] = attrs.Factory(dict)
     ledger: Ledger = attrs.Factory(Ledger)
     _previous_user: Position | None = None
-    _stopped: bool = False
+    _stopped: Position | None = None
     _unknown: Position | None = None
     images: dict[str, list[str]] = attrs.Factory(dict)
     _parents: dict[str, str] = attrs.Factory(dict)
@@ -95,7 +98,6 @@ class Timeline:
             )
         previous = self._unknown
         self._unknown = None
-        stopped = self._stopped
         kind = row["type"]
         if kind == "call-started":
             self.tool_logs[line] = [
@@ -104,6 +106,7 @@ class Timeline:
         elif kind == "declined-call":
             self.tool_logs[line] = [row["call"]]
         elif kind == "assistant":
+            self._stopped = None
             for block in row["message"]["content"]:
                 if block["type"] == "tool_use":
                     tools.calls[block["id"]] = block
@@ -114,12 +117,10 @@ class Timeline:
         elif kind == "attachment":
             if "uuid" in row and row.get("parentUuid"):
                 self._parents[row["uuid"]] = row["parentUuid"]
-
         elif kind == "user":
             if self._previous_user is not None and row.get("promptSource") == "queued":
                 self.queued_next.add(self._previous_user)
             self._previous_user = line
-            self._stopped = row.get("toolCallEnded") == "stopped_during_run"
         elif kind == "system":
             text = row.get("content") or ""
             if row["subtype"] in ("model_refusal_fallback", "model_refusal_no_fallback") and (
@@ -137,20 +138,24 @@ class Timeline:
                     args = text.partition(":")[2].strip()
                     if previous is not None:
                         self.commands[previous] += " " + args
-                        self.skipped.add(line)
+                        if "pluginRow" in row:
+                            self.command_args.add(line)
+                        else:
+                            self.skipped.add(line)
                     else:
                         self.commands[line] = args
 
         if kind in ("attachment", "user", "system"):
             pieces = parts(row)
-            if (
-                kind == "user"
-                and row.get("parentUuid")
-                and "uuid" in row
-                and pieces
-                and all(p.kind in ("meta", "shell_output", "reminder") for p in pieces)
-            ):
-                self._parents[row["uuid"]] = row["parentUuid"]
+            if kind == "user":
+                self._link_interrupt(row, line, pieces)
+                if (
+                    row.get("parentUuid")
+                    and "uuid" in row
+                    and pieces
+                    and all(p.kind in ("meta", "shell_output", "reminder") for p in pieces)
+                ):
+                    self._parents[row["uuid"]] = row["parentUuid"]
             needs_unmarked = any(p.kind == "host" or p.kind in AUTHORS for p in pieces)
             full_goal = self._index_unmarked_prompt(row, line) if needs_unmarked else ""
             for index, part in enumerate(pieces):
@@ -169,7 +174,9 @@ class Timeline:
                         not status and goal in self._pending_goals
                     ):
                         if not status:
-                            del self._pending_goals[goal]
+                            source, _ = self._pending_goals.pop(goal)
+                            if part.queued or part.images or part.relay:
+                                self.goal_deliveries[source] = part
                         self.goal_echoes.add((line, index))
                         if "uuid" in row:
                             self._parents[row["uuid"]] = self._goal_sources[goal]
@@ -192,8 +199,24 @@ class Timeline:
                     self._sources.append((line, row.get("parentUuid", ""), part.images))
                 if part.kind == "meta" and part.body.lstrip().startswith("Stop hook feedback"):
                     self.feedback.setdefault(self._current_goal, []).append(part.body)
-                if part.kind == "interrupt" and stopped:
-                    self.repeated_stops.add(line)
+
+    def _link_interrupt(self, row: Row, line: Position, pieces: list[Part]) -> None:
+        """A harness marker can repeat a tool stop in this or the preceding user record."""
+        previous = self._stopped
+        self._stopped = None
+        cancelled = row.get("interruptedByCancel")
+        if (cancelled or row.get("toolCallEnded") == "stopped_during_run") and any(
+            p.kind == "tool_result" for p in pieces
+        ):
+            self._stopped = line
+        stopped = self._stopped or previous
+        # A flag alongside new words has no raw marker to match against an earlier stop.
+        if stopped is not None and any(p.kind == "interrupt" and p.raw for p in pieces):
+            self.repeated_stops.add(line)
+            if cancelled:
+                self.cancelled.add(stopped)
+        elif cancelled:
+            self.cancelled.add(line)
 
     def _index_unmarked_prompt(self, row: Row, line: Position) -> str:
         """Queue, last-prompt and goal rows repeat the full text without attribution.
@@ -317,7 +340,11 @@ def scan(path: Path, byte_limit: int) -> dict[str, Timeline]:
         position = entry.line, entry.part
         attachment = row.get("attachment", {})
         if intent := attachment.get("forwardedIntent"):
-            prompt = json.dumps(attachment["prompt"], sort_keys=True, ensure_ascii=False)
+            prompt = json.dumps(
+                [attachment["prompt"], attachment.get("inlinedImagePaths", [])],
+                sort_keys=True,
+                ensure_ascii=False,
+            )
             identity = intent["lineage"], hashlib.sha256(prompt.encode()).digest()
             copied = copied or identity in forwarded
             forwarded.add(identity)

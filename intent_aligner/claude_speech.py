@@ -313,17 +313,32 @@ def _run(row: Row, content: str | list[Row], queued: bool) -> list[Part]:
         return [_tool_result(block) for block in blocks]
 
     origin = (row.get("origin") or {}).get("kind")
-    if origin not in (None, "peer", "task-notification", "auto-continuation", "human", "channel"):
-        raise ValueError("Unknown origin.kind.")
+    coordinator = origin == "coordinator"
+    human = origin == "human" or (coordinator and row.get("promptSource") == "typed")
     kind: Kind | None = None
-    if origin not in ("human", "channel"):
-        if origin == "peer":
+    if not human and origin != "channel":
+        if coordinator:
+            # Context also travels in the user role. Look for an actual submission or relay.
+            body = strip_system_reminders(text_of(content)).lstrip()
+            if not (
+                _CHANNEL.match(body)
+                or body.startswith(("<bridge_context>", "/goal "))
+                or _COMMAND.match(body)
+                or (queued and not row.get("isMeta"))
+            ):
+                kind = "meta"
+        elif origin == "peer":
             kind = "peer"
-        elif origin == "task-notification" or row.get("commandMode") == "task-notification":
+        elif origin == "task-notification":
             kind = "task_notification"
-        elif origin == "auto-continuation" or any(
-            row.get(k) for k in ("scheduledTaskId", "scheduledFireId", "wakeupSource")
-        ):
+        elif origin == "auto-continuation":
+            kind = "scheduled"
+        elif origin is not None:
+            # Only records without an explicit origin can rely on legacy attribution flags.
+            raise ValueError("Unknown origin.kind.")
+        elif row.get("commandMode") == "task-notification":
+            kind = "task_notification"
+        elif any(row.get(k) for k in ("scheduledTaskId", "scheduledFireId", "wakeupSource")):
             kind = "scheduled"
         elif row.get("isMeta"):
             kind = "skill" if row.get("sourceToolUseID") or row.get("invokedSkill") else "meta"
@@ -346,13 +361,22 @@ def _run(row: Row, content: str | list[Row], queued: bool) -> list[Part]:
     for end in [*results, len(blocks)]:
         if start < end or not results:
             run = blocks[start:end]
-            if kind and not (kind == "host" and text_of(run) in INTERRUPT_MARKERS):
+            stopped = kind == "host" or (kind == "meta" and row.get("interruptedByCancel"))
+            if kind and not (stopped and text_of(run) in INTERRUPT_MARKERS):
                 pieces.extend(_non_speech(kind, run))
             else:
-                pieces.extend(_speech(run, start, spans, queued or bool(results), origin))
+                pieces.extend(
+                    _speech(run, start, spans, queued or bool(results), human, origin == "channel")
+                )
         if end < len(blocks):
             pieces.append(_tool_result(blocks[end]))
             start = end + 1
+    if coordinator:
+        relay = Relay(via="coordinator", sender=None, envelope="")
+        pieces = [
+            p.model_copy(update={"relay": relay}) if p.kind in UTTERANCES and not p.relay else p
+            for p in pieces
+        ]
     return pieces
 
 
@@ -366,11 +390,11 @@ def _non_speech(kind: Kind, blocks: list[Row]) -> list[Part]:
 
 
 def _speech(
-    blocks: list[Row], start: int, spans: _Spans, queued: bool, origin: str | None
+    blocks: list[Row], start: int, spans: _Spans, queued: bool, human: bool, channel: bool
 ) -> list[Part]:
     texts = [(i, b["text"]) for i, b in enumerate(blocks, start) if b["type"] == "text"]
     if not texts:
-        return _typed(text_of(blocks), queued, origin == "human", origin == "channel")
+        return _typed(text_of(blocks), queued, human, channel)
     attributed = bool(spans) and any(
         author != "pressed" for i, _ in texts for _, _, author in spans.get(i, ())
     )
@@ -381,7 +405,7 @@ def _speech(
     def flush() -> None:
         text = "\n".join(buffered)
         if buffered and (text.strip() or not attributed):
-            result.extend(_typed(text, queued, origin == "human", origin == "channel"))
+            result.extend(_typed(text, queued, human, channel))
         buffered.clear()
         result.extend(after_speech)
         after_speech.clear()
@@ -389,13 +413,13 @@ def _speech(
     for index, block in texts:
         if attributed and _SYSTEM_REMINDER.fullmatch(block.strip()):
             notes = after_speech if buffered else result
-            notes.extend(_typed(block, queued, origin == "human", origin == "channel"))
+            notes.extend(_typed(block, queued, human, channel))
             continue
         if _COMMAND.match(block.lstrip()) or (
-            origin != "human" and block.lstrip().startswith("<bridge_context>")
+            not human and block.lstrip().startswith("<bridge_context>")
         ):
             flush()
-            result.extend(_typed(block, queued, origin == "human", origin == "channel"))
+            result.extend(_typed(block, queued, human, channel))
             continue
         if index not in spans:
             buffered.append(block)
@@ -460,13 +484,37 @@ def _queued(record: Row, a: Row) -> list[Part]:
     return [Part(kind="meta", body=text, raw=prompt)]
 
 
+def _inline_images(a: Row, pieces: list[Part]) -> None:
+    """Keep channel images on their own messages and attach remaining paths once."""
+    paths = a.get("inlinedImagePaths", [])
+    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+        raise ValueError("Expected queued_command.inlinedImagePaths to be a list of paths.")
+    if not paths:
+        return
+    assigned = {path for piece in pieces for path in piece.images}
+    extra = tuple(path for path in dict.fromkeys(paths) if path not in assigned)
+    if not extra:
+        return
+    for index, piece in enumerate(pieces):
+        if piece.kind in UTTERANCES:
+            pieces[index] = piece.model_copy(update={"images": (*piece.images, *extra)})
+            return
+    if not pieces:
+        pieces.append(Part(kind="speech", body="", raw="", images=extra, queued=True))
+    else:
+        text = "\n".join(f"[Image: source: {path}]" for path in extra)
+        pieces.append(Part(kind="meta", body=text, raw=text))
+
+
 def parts(record: Row) -> list[Part]:
     """Only non-result runs in a mixed record are implicitly queued."""
     kind = record["type"]
     if kind == "attachment":
         a = record["attachment"]
         if a["type"] == "queued_command":
-            return _with_report(a, _queued(record, a))
+            pieces = _queued(record, a)
+            _inline_images(a, pieces)
+            return _with_report(a, pieces)
         if a["type"] == "goal_status":
             return [Part(kind="goal", body=a["condition"], raw=a["condition"])]
     if kind == "system" and record["subtype"] == "local_command":
@@ -486,6 +534,11 @@ def parts(record: Row) -> list[Part]:
         text = text_of(content)
         return [Part(kind="summary", body=text, raw=text)]
     pieces = _run(record, content, record.get("promptSource") == "queued")
+    if record.get("interruptedByCancel") and not any(
+        p.kind in ("interrupt", "tool_result") for p in pieces
+    ):
+        # Keep accompanying words separate from the user's action.
+        pieces.insert(0, Part(kind="interrupt", body=INTERRUPT_MARKERS[0], raw=""))
     return _with_report(record, pieces)
 
 
@@ -497,6 +550,7 @@ def _check_decisions(record: Row) -> None:
             "permissionDecision",
             "toolDenialKind",
             "toolDenialByPerson",
+            "interruptedByCancel",
             "interruptedBySendNow",
             "toolCallEnded",
             "userFeedback",
