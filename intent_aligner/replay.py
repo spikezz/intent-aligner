@@ -35,17 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field
 from intent_aligner import compress, expand, extract, llm, segment, window
 from intent_aligner.corpus import TOOL_ROOT
 from intent_aligner.evidence import Address, locate_quote
-from intent_aligner.extract import (
-    Assignment,
-    TextSegment,
-    Unit,
-    into_stores,
-    load_assignments,
-    load_compressions,
-    load_segments,
-    render_unit,
-    walk_so_far,
-)
+from intent_aligner.extract import fold_saved, render_unit
 from intent_aligner.jsonl import checkpoint_lines, journal_objects
 from intent_aligner.llm import (
     CALLS_FILE,
@@ -57,9 +47,21 @@ from intent_aligner.llm import (
     qwen_tokens,
 )
 from intent_aligner.parts import PART_FILE, Part, unit_start
+from intent_aligner.saved_run import (
+    Assignment,
+    TextSegment,
+    Unit,
+    _Step,
+    load_assignments,
+    load_compressions,
+    load_segments,
+    paired,
+    walk_so_far,
+)
 from intent_aligner.segment import Segment
 from intent_aligner.store import IntentNode, Stores, completed
 from intent_aligner.units import (
+    Actor,
     AIThinking,
     Item,
     Observation,
@@ -353,56 +355,48 @@ def _request_settings(request: dict[str, Any]) -> dict[str, Any]:
 class Conversation:
     """The run's conversation and what the run wrote about it.
 
-    `units` are the extract units' <当前单元> blocks ("" while their digests are
-    missing) and `unit_items` their timeline indexes. `round_of` maps a tool call to
-    the speech that opened its round, "" before the first one. `start` is the index of
-    the first unit (parts.unit_start).
+    Only the committed prefix of the reached steps has assignments.
     """
 
     items: Sequence[Item]
     start: int
     digests: Digests
+    compressions: list[window.ToolCompression]
     segments: dict[str, list[Segment]]
     assignments: list[Assignment]
-    units: list[str]
-    unit_items: list[int]
-    round_of: dict[str, str]
+    steps: list[_Step]
+    assigned: list[tuple[_Step, Assignment]]
     window_rounds: int
 
     @classmethod
     def load(cls, run: Run) -> Conversation:
         """Everything the run wrote so far."""
         items = list(conversation_units(run.merged))
+        assignments = load_assignments(run.extract / "assignments.jsonl", snapshot=True)
+        segments = load_segments(run.segments, snapshot=True)
         digests = load_digests(run.digests, snapshot=True) if run.digests.exists() else Digests()
-        segments = load_segments(run.segments, snapshot=True) if run.segments.exists() else {}
-        done = run.extract / "assignments.jsonl"
         start = unit_start(run.merged, items)
         steps = walk_so_far(items, segments, digests, start)
-        round_of: dict[str, str] = {}
-        opening = ""
-        for item in items:
-            if isinstance(item, Speech):
-                opening = item.source.uuid
-            elif isinstance(item, ToolCall):
-                round_of[item.tool_use_id] = opening
         return cls(
             items=items,
             start=start,
             digests=digests,
             segments=segments,
-            assignments=load_assignments(done, snapshot=True) if done.exists() else [],
-            units=[_unit_block(step.unit, digests) for step in steps],
-            unit_items=[step.index for step in steps],
-            round_of=round_of,
+            compressions=load_compressions(run.extract / "tool_compressions.jsonl", snapshot=True),
+            assignments=assignments,
+            steps=steps,
+            assigned=paired(steps, assignments),
             window_rounds=run.window_rounds,
         )
 
-
-def _unit_block(unit: Unit, digests: Digests) -> str:
-    try:
-        return f"<当前单元>\n{render_unit(unit, digests)}\n</当前单元>"
-    except KeyError:
-        return ""
+    def empty_stores(self, run: Run) -> Stores:
+        """All folds must resolve evidence against the same snapshot."""
+        return Stores(
+            merged_file=str(run.merged),
+            items=self.items,
+            digests=self.digests,
+            compressions=self.compressions,
+        )
 
 
 @attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
@@ -565,6 +559,8 @@ class TokenUse(BaseModel):
 class Attempt(BaseModel):
     """One call as the page shows it, judged among the calls of its question.
 
+    `committed_before` counts assignments on the timeline before this job.
+    `aggregate` names the tool aggregate being judged by an outcome call.
     A question is a first prompt and the retries that extend it with feedback;
     `feedback_at` is where a retry's feedback starts in its prompt. `verdict` is
     "accepted", "rejected" (the pipeline asked again, or gave up and marked the
@@ -589,6 +585,8 @@ class Attempt(BaseModel):
     stage: str
     ask: str
     subject: str
+    committed_before: int
+    aggregate: str | None
     attempt: int
     verdict: str
     reason: str
@@ -741,6 +739,12 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
     }
     defaults = {c.ask: c.exchange for c in calls}
     literals = literal_texts()
+    # Segmentation precedes assignment at the same offset. A live call can be
+    # one step beyond the last record, including when its segment is still pending.
+    positions = {f"unit:{n}": n for n in range(len(conversation.assigned))}
+    for n, (step, record) in enumerate(conversation.assigned):
+        if isinstance(step.unit, TextSegment):
+            positions[f"message:{record.unit.uuid}:{step.unit.segment.start}"] = n
     judged: list[Attempt] = []
     for key, question, question_verdicts in zip(keys, questions, verdicts, strict=True):
         base = question[0].exchange.prompt
@@ -767,6 +771,12 @@ def judge(calls: Sequence[Call], conversation: Conversation) -> list[Attempt]:
                     stage=call.stage,
                     ask=call.ask,
                     subject=call.subject,
+                    committed_before=0
+                    if call.stage == "L1"
+                    else positions.get(call.subject, len(conversation.assigned)),
+                    aggregate=json.loads(match[1]).get("aggregate")
+                    if match and LETTERS.get(call.ask) == "D"
+                    else None,
                     attempt=k + 1,
                     verdict=verdict,
                     reason=reason,
@@ -873,13 +883,6 @@ def _header_match(prompt: str) -> re.Match[str] | None:
     return HEADER.match(prompt, start + 2) if start >= 0 else None
 
 
-def _header_of(prompt: str) -> Any:
-    match = _header_match(prompt)
-    if match is None:
-        raise ValueError(f"an extract prompt without a <header> block: {prompt[:200]!r}")
-    return json.loads(match.group(1))
-
-
 def readable(prompt: str) -> str:
     """The prompt with its header indented for people; the model got the compact layout."""
     match = _header_match(prompt)
@@ -902,9 +905,9 @@ def _window_seen(call: Call, conversation: Conversation) -> tuple[list[str] | No
     items = conversation.items
     speeches = [i for i, item in enumerate(items) if isinstance(item, Speech)]
     if kind == "unit":
-        if int(rest) >= len(conversation.unit_items):
+        if int(rest) >= len(conversation.steps):
             return None, 0
-        index = conversation.unit_items[int(rest)]
+        index = conversation.steps[int(rest)].index
     else:
         uuid = rest.rsplit(":", 1)[0]
         index = next(
@@ -1212,8 +1215,7 @@ class Job(BaseModel):
     of the calls its path goes through, so the page can show the ones that were never sent;
     a letter ending in ? runs only if a model answer the unit did not get asks for it.
     `text` is what the job works on when its
-    prompt does not show it alone: an extract unit's block or a message's body. `log`
-    are the run.log lines about an extract unit.
+    prompt does not show it alone: an extract unit's block or a message's body.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -1224,11 +1226,11 @@ class Job(BaseModel):
     label: str
     column: int
     after: list[str]
+    actor: Actor | Literal["environment"] | None = None
     speaker: str = ""
     envelope: str | None = None
     route: list[str] = []
     text: str = ""
-    log: list[str] = []
     record: Any
 
 
@@ -1236,7 +1238,7 @@ def _envelope(item: Item) -> str | None:
     return item.relay.envelope if isinstance(item, UserMessage) and item.relay else None
 
 
-def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> list[Job]:
+def run_jobs(conversation: Conversation, stores: Stores) -> list[Job]:
     """Every job the run had to do, whether or not it called the model.
 
     `stores` starts empty and has each unit folded in, because whether a unit needs a
@@ -1310,6 +1312,7 @@ def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> l
                     label=f"{part.start}–{part.end}",
                     column=columns[index],
                     after=previous,
+                    actor=item.speaker,
                     speaker=speaker_label(item),
                     envelope=_envelope(item),
                     text=item.body,
@@ -1317,17 +1320,11 @@ def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> l
                 )
             )
             previous = [job_id]
-    compressions_path = extract_dir / "tool_compressions.jsonl"
-    compressions = (
-        load_compressions(compressions_path, snapshot=True) if compressions_path.exists() else []
-    )
-    log_path = extract_dir / "run.log"
-    log = log_path.read_text(encoding="utf-8").splitlines() if log_path.exists() else []
-    steps = walk_so_far(items, conversation.segments, conversation.digests, conversation.start)
-    for position, (block, step) in enumerate(zip(conversation.units, steps, strict=True)):
-        index = conversation.unit_items[position]
+    for position, step in enumerate(conversation.steps):
+        index = step.index
+        block = f"<当前单元>\n{render_unit(step.unit, digests)}\n</当前单元>"
         assignment = (
-            conversation.assignments[position] if position < len(conversation.assignments) else None
+            conversation.assigned[position][1] if position < len(conversation.assigned) else None
         )
         route = (
             _route(step.unit, assignment, stores)
@@ -1335,7 +1332,7 @@ def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> l
             else []
         )
         if assignment is not None:
-            into_stores(stores, step, assignment)
+            fold_saved(stores, position, step, assignment)
         made.append(
             Job(
                 id=f"unit:{position}",
@@ -1349,11 +1346,13 @@ def run_jobs(conversation: Conversation, extract_dir: Path, stores: Stores) -> l
                 after=[f"unit:{position - 1}"] if position else [],
                 route=route,
                 text=block,
-                log=[] if assignment is None else _log_lines(log, assignment),
+                actor=extract.unit_actor(step.unit),
                 record={
                     "assignment": _dump(assignment),
                     "compressions": [
-                        c.model_dump(mode="json") for c in compressions if c.through == index
+                        c.model_dump(mode="json")
+                        for c in conversation.compressions
+                        if c.through == index
                     ],
                 },
             )
@@ -1401,13 +1400,27 @@ def _route(unit: Unit, record: Assignment, stores: Stores) -> list[str]:
     return ["T", "A", *registry, "C?"]
 
 
-def _log_lines(log: Sequence[str], assignment: Assignment) -> list[str]:
-    """run.log names a unit by its tool_use_id, or its uuid (and chars for a segment)."""
-    ref = assignment.unit
-    marks = [ref.tool_use_id] if ref.tool_use_id else [ref.uuid]
-    if ref.chars is not None:
-        marks.append(f"chars [{ref.chars[0]}, {ref.chars[1]}]")
-    return [line for line in log if all(mark in line for mark in marks)]
+class LogLine(BaseModel):
+    """The committed unit that produced a run.log entry."""
+
+    model_config = ConfigDict(frozen=True)
+    position: int
+    text: str
+
+
+def _log_lines(path: Path, conversation: Conversation) -> list[LogLine]:
+    # The writer can be between flushing an assignment and flushing its log.
+    if not path.exists():
+        return []
+    written = path.read_text(encoding="utf-8").split("\n")
+    lines: list[LogLine] = []
+    for position, (_, record) in enumerate(conversation.assigned):
+        for entry in extract.log_lines(record):
+            for text in entry.split("\n"):
+                if len(lines) >= len(written) - 1 or written[len(lines)] != text:
+                    return lines
+                lines.append(LogLine(position=position, text=text))
+    return lines
 
 
 def _dump(model: BaseModel | None) -> Any:
@@ -1434,18 +1447,11 @@ class GraphChange(BaseModel):
 
 def graph_changes(run: Run, conversation: Conversation) -> list[GraphChange]:
     """Fold assignments.jsonl into the stores as extract does, one unit at a time."""
-    stores = Stores(merged_file=str(run.merged), items=conversation.items)
-    stores.digests = conversation.digests
-    compressions_path = run.extract / "tool_compressions.jsonl"
-    if compressions_path.exists():
-        stores.compressions = load_compressions(compressions_path, snapshot=True)
+    stores = conversation.empty_stores(run)
     before: dict[str | None, tuple[dict[str, Any], list[Any]]] = {}
     changes: list[GraphChange] = []
-    steps = walk_so_far(
-        conversation.items, conversation.segments, conversation.digests, conversation.start
-    )
-    for step, record in zip(steps, conversation.assignments, strict=False):
-        into_stores(stores, step, record)
+    for position, (step, record) in enumerate(conversation.assigned):
+        fold_saved(stores, position, step, record)
         topic = record.topic
         if topic not in stores.stores:
             changes.append(
@@ -1503,7 +1509,8 @@ class TimelineEntry(BaseModel):
 def _timeline(conversation: Conversation) -> list[TimelineEntry]:
     items = conversation.items
     cited: dict[int, list[Address]] = defaultdict(list)
-    for index, record in zip(conversation.unit_items, conversation.assignments, strict=False):
+    for step, record in conversation.assigned:
+        index = step.index
         for pointers in [i.evidence for i in record.intents] + [e.evidence for e in record.edges]:
             for address in pointers:
                 if address.source != "c" and isinstance(items[address.item], AIThinking):
@@ -1557,6 +1564,7 @@ class Page(BaseModel):
     window_rounds: int
     calls: list[Attempt]
     jobs: list[Job]
+    log: list[LogLine]
     timeline: list[TimelineEntry]
     verbatim_chars: int = compress.VERBATIM_CHARS
     empty_relays: dict[int, tuple[str, str]]
@@ -1586,9 +1594,7 @@ def build_page(run: Run) -> Page:
     calls = logged_calls(run)
     conversation = Conversation.load(run)
     asks = {c.ask for c in calls}
-    jobs = run_jobs(
-        conversation, run.extract, Stores(merged_file=str(run.merged), items=conversation.items)
-    )
+    jobs = run_jobs(conversation, conversation.empty_stores(run))
     known_jobs = {j.id for j in jobs}
     positions: dict[str, tuple[Segmentable, int, int]] = {}
     column = 0
@@ -1611,6 +1617,7 @@ def build_page(run: Run) -> Page:
                     column=column,
                     label=offset + "–…",
                     after=[],
+                    actor=message.speaker,
                     speaker=speaker_label(message),
                     envelope=_envelope(message),
                     text=message.body,
@@ -1630,6 +1637,7 @@ def build_page(run: Run) -> Page:
         window_rounds=conversation.window_rounds,
         calls=judge(calls, conversation),
         jobs=jobs,
+        log=_log_lines(run.extract / "run.log", conversation),
         timeline=_timeline(conversation),
         empty_relays={
             number: (speaker_label(item), item.relay.envelope)

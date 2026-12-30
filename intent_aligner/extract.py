@@ -53,6 +53,7 @@ import argparse
 import json
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from itertools import chain
 from pathlib import Path
 from typing import Any, Literal, NoReturn
 
@@ -81,7 +82,6 @@ from intent_aligner.intent import (
     StatedIntent,
     stray_evidence,
 )
-from intent_aligner.jsonl import checkpoint_lines
 from intent_aligner.llm import (
     CALL_SUBJECT,
     CALLS_FILE,
@@ -95,6 +95,27 @@ from intent_aligner.llm import (
     qwen_tokens,
 )
 from intent_aligner.parts import next_part_dir, record_line, unit_start, write_part
+from intent_aligner.saved_run import (
+    CUT_FILE,
+    Assignment,
+    Cut,
+    NewAggregateObservation,
+    NewObservation,
+    SavedRunMismatch,
+    TextSegment,
+    Unit,
+    UnitIntent,
+    UnitRef,
+    _Step,
+    block_stop,
+    load_assignments,
+    load_compressions,
+    load_segments,
+    paired,
+    require_complete,
+    unit_ref,
+    walk_so_far,
+)
 from intent_aligner.segment import (
     EXPANSION_PROMPT as SEGMENT_EXPANSION_PROMPT,
 )
@@ -147,6 +168,7 @@ from intent_aligner.window import (
     COMPRESSION_BATCH,
     DEFAULT_WINDOW_ROUNDS,
     PROMPT_BUDGET,
+    TOOL_WINDOW_DESCRIPTION,
     CallDigest,
     Count,
     Digests,
@@ -174,8 +196,6 @@ CALL_ATTEMPTS = 3
 # Room kept free for retry feedback, which quotes a pydantic error at most.
 FEEDBACK_ROOM = 500
 NEW = "NEW"
-# Where a cut part keeps the records of the units the next part runs again.
-AFTER_CUT_DIR = "after-cut"
 
 _T_TASK = "判断对话里的一个单元属于哪个 topic"
 
@@ -185,7 +205,7 @@ topic 是对话里一件独立的事情。一个 session 里可以穿插几件�
 _T_CONTEXT = f"""\
 <header> 是结构化的信息：topics 是已经登记的 topic 列表（编号和标题）；graphs 是每个 topic 的意图图谱，键是 topic 编号，nodes 是已经登记的意图、聚合和观测，edges 是它们之间的依赖；unit 是当前单元的类型、发出者和时间，发言段落还有它在发言正文里的字符区间 chars。发言段落的 unit_intents 列出切分时提取的意图，尚未分配图谱节点编号。系统规则按整节判断，name 和 heading 标明来源和标题路径。{EVIDENCE_NOTE}
 
-有 <此前的对话> 时，它是当前单元之前的对话。更早的轮次里，AI 的工具操作压成了每轮一段概括（【AI 的工具操作】）；当前这一轮已经发生的工具调用和工具结果逐条列出，每条是一句概括（【AI 的工具调用】【工具结果】）。
+有 <此前的对话> 时，它是当前单元之前的对话。{TOOL_WINDOW_DESCRIPTION}。
 
 <当前单元> 是要判断的单元。发言段落给出整次发言，用 <当前段落> 和 </当前段落> 标出要判断的那一段；工具调用给出它的意图和操作对象的概括。"""
 
@@ -209,15 +229,17 @@ T_SCHEMA = {
     "additionalProperties": False,
 }
 
+_GRAPH_NODES = "nodes 是已有节点（intent 是用户、AI 或系统的意图，actor 说明是谁，aggregate 是工具操作的意图聚合，observation 是环境推送的观测，aggregate_observation 是一个聚合到目前为止的观测）"
+
 _A_TASK = "判断用户的一个信号表达了什么意图"
 
 _A_INTRO = """\
 中断包括用户停止正在执行的调用、按 ESC 或立即发送排队消息。拒绝表示用户没有允许这次调用。修改表示用户改动了 AI 的编辑提议或计划后才批准，判断意图时看用户改了什么、最终批准了什么。以信号标签为准，系统模板可能把中断也写成拒绝。用户另写的话和已选答案保存在后续用户消息里。"""
 
 _A_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个信号所属的 topic；unit 是这个信号的类型和时间；graph 是这个 topic 的意图图谱，nodes 是已经登记的意图（编号、发出者、标准文本），edges 是它们之间的关系。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个信号所属的 topic；unit 是这个信号的类型和时间；graph 是这个 topic 的意图图谱，{_GRAPH_NODES}，edges 是它们之间的关系。{EVIDENCE_NOTE}
 
-<此前的对话> 是这个信号之前的对话。更早的轮次里，AI 的工具操作压成了每轮一段概括；当前这一轮已经发生的工具调用和工具结果逐条列出，每条是一句概括。
+<此前的对话> 是这个信号之前的对话。{TOOL_WINDOW_DESCRIPTION}。
 
 <当前单元> 是这个信号的原文。"""
 
@@ -249,9 +271,9 @@ _B_TASK = "判断对话里一个单元的每个意图是这个 topic 已经登�
 _B_INTRO = ""
 
 _B_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个单元所属的 topic；unit 是这个单元的类型、发出者和时间；graph 是这个 topic 的意图图谱，nodes 是已经登记的意图（编号、发出者、标准文本），也就是注册表，edges 是它们之间的关系；candidates 是可以回答的已有编号，只包含和这个单元同一发出者的待完成意图或常驻规则。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个单元所属的 topic；unit 是这个单元的类型、发出者和时间；graph 是这个 topic 的意图图谱，{_GRAPH_NODES}，edges 是它们之间的关系；其中 intent 节点组成注册表，candidates 是可以回答的已有编号，只包含和这个单元同一发出者的待完成意图或常驻规则。{EVIDENCE_NOTE}
 
-有 <此前的对话> 时，它是这个单元之前的对话。<当前单元> 给出整次发言或整节系统规则，用 <当前段落> 和 </当前段落> 标出这一段。<本单元的意图> 按顺序列出这个单元的每个意图：编号、文本和原文依据。"""
+有 <此前的对话> 时，它是这个单元之前的对话。<当前单元> 给出用户信号原文，或整次发言、整节系统规则；后两者用 <当前段落> 和 </当前段落> 标出这一段。<本单元的意图> 按顺序列出这个单元的每个意图：编号、文本和原文依据。"""
 
 B_SYSTEM_PROMPT = answer_prompt(
     _B_TASK,
@@ -366,7 +388,7 @@ _C_TASK = "判断对话里一个单元的意图和这个 topic 的其他节点�
 _C_INTRO = ""
 
 _C_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个单元所属的 topic；unit 是这个单元的类型、发出者和时间；graph 是这个 topic 的意图图谱，nodes 是已有节点（intent 是用户、AI 或系统的意图，actor 说明是谁，aggregate 是工具操作的意图聚合，observation 是环境推送的观测，aggregate_observation 是一个聚合到目前为止的观测），edges 是已有的边；unit_intents 是这个单元的意图或聚合（编号和文本）；candidates 是可以连接的图谱节点编号；relations 是可以使用的关系，from 和 to 说明两端的节点种类，intent 既指用户、AI 或系统的意图，也指聚合。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个单元所属的 topic；unit 是这个单元的类型、发出者和时间；graph 是这个 topic 的意图图谱，{_GRAPH_NODES}，edges 是已有的边；unit_intents 是这个单元的意图或聚合（编号和文本）；candidates 是可以连接的图谱节点编号；relations 是可以使用的关系，from 和 to 说明两端的节点种类，intent 既指用户、AI 或系统的意图，也指聚合。{EVIDENCE_NOTE}
 
 <此前的对话> 是这个单元之前的对话。<当前单元> 是这个单元：发言段落给出整次发言，用 <当前段落> 和 </当前段落> 标出这一段；工具调用给出它的意图和操作对象的概括。"""
 
@@ -502,105 +524,6 @@ D_SUMMARY_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-UnitKind = Literal[
-    "user_segment", "ai_segment", "system_segment", "user_signal", "tool_call", "observation"
-]
-
-
-@attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
-class TextSegment:
-    """One segment of a speech or a section of standing rules."""
-
-    item: Segmentable
-    segment: Segment
-
-
-Unit = TextSegment | UserSignal | ToolCall | Observation
-
-
-class UnitRef(BaseModel):
-    """Where a unit sits in the merged conversation; a resumed run checks it still matches."""
-
-    model_config = ConfigDict(frozen=True)
-
-    kind: UnitKind
-    uuid: str
-    tool_use_id: str | None = None
-    chars: tuple[int, int] | None = None
-
-
-class UnitIntent(BaseModel):
-    """One intent of a unit under its registry id, with how it shows up in the unit.
-
-    `label` is set when this unit registered the node. `details_of` is the existing
-    intent call B found incomplete; this new one serves it. `done_when_said` is what the
-    stating call judged; it decides a new node's status, and a tool call's intent never has it. A tool call's intent has its
-    own `id` and its `aggregate`; `text` is set when this unit registered it, and `label`
-    when it opened that aggregate.
-    """
-
-    model_config = ConfigDict(frozen=True)
-
-    id: str
-    aggregate: str | None = None
-    text: str | None = None
-    evidence: Pointers
-    explicit: bool
-    note: str
-    label: str | None = None
-    details_of: str | None = None
-    done_when_said: bool = False
-
-
-class NewObservation(BaseModel):
-    """A standalone observation created at its source unit."""
-
-    model_config = ConfigDict(frozen=True)
-
-    id: str
-    label: str
-
-
-class NewAggregateObservation(BaseModel):
-    """The latest text of `aggregate`'s observation node, new or updated by this unit."""
-
-    model_config = ConfigDict(frozen=True)
-
-    id: str
-    aggregate: str
-    label: str
-
-
-class Assignment(BaseModel):
-    """One line of assignments.jsonl; `topic` is None when the unit is unassigned.
-
-    `new_title` is set on the unit that opened its topic. `review_reason` says why a
-    unit failed and needs review; `capped_reviews` say which answers the unit was built
-    from although their thinking reached the cap, so a human checks a unit that went on.
-    `attempts` counts call T's calls and is 0 when none was made.
-    `edges` are the edges this unit set up, their spans filled in when the stores are
-    folded. `observations` holds the standalone node for a push or failed result.
-    `aggregate_observations` update the nodes of a tool result's aggregates,
-    and `tool_result` is the text paired with its call. `placeholder` marks a whole
-    speech or rule section without intents.
-    """
-
-    model_config = ConfigDict(frozen=True)
-
-    unit: UnitRef
-    topic: str | None
-    new_title: str | None = None
-    intents: list[UnitIntent] = Field(default_factory=list)
-    needs_review: bool = False
-    review_reason: str | None = None
-    capped_reviews: list[str] = Field(default_factory=list)
-    attempts: int
-    edges: list[Edge] = Field(default_factory=list)
-    observations: list[NewObservation] = Field(default_factory=list)
-    aggregate_observations: list[NewAggregateObservation] = Field(default_factory=list)
-    tool_result: str | None = None
-    placeholder: bool = False
-
 
 class TopicEntry(BaseModel):
     """One topic of topics.yaml."""
@@ -731,75 +654,6 @@ class Asks:
     expand: Mapping[str, Ask]
 
 
-@attrs.frozen(slots=True, auto_attribs=True, kw_only=True)
-class _Step:
-    """A unit, the timeline index of its item, and where that item's round opens.
-
-    `round_start` is None for tool work before the first speech.
-    """
-
-    unit: Unit
-    index: int
-    round_start: int | None
-
-
-def walk(
-    items: Sequence[Item], segments: dict[str, list[Segment]], start: int = 0
-) -> Iterator[_Step]:
-    """The units in timeline order, from items[start] (parts.unit_start); earlier items only open rounds."""
-    round_start: int | None = None
-    for index, item in enumerate(items):
-        if isinstance(item, Speech):
-            round_start = index
-        if index < start or isinstance(item, AIThinking):
-            continue
-        if isinstance(item, Segmentable):
-            if item.source.uuid not in segments:
-                raise ValueError(f"Item {item.source.uuid} has no segments; run extraction first.")
-            for segment in segments[item.source.uuid]:
-                unit = TextSegment(item=item, segment=segment)
-                yield _Step(unit=unit, index=index, round_start=round_start)
-        else:
-            yield _Step(unit=item, index=index, round_start=round_start)
-
-
-def walk_so_far(
-    items: Sequence[Item], segments: dict[str, list[Segment]], digests: Digests, start: int = 0
-) -> list[_Step]:
-    """The units a run has reached: those before the first one still lacking its segments or digest."""
-    reached: list[Item] = list(items[:start])
-    for item in items[start:]:
-        if isinstance(item, Segmentable) and item.source.uuid not in segments:
-            break
-        if isinstance(item, ToolCall) and item.tool_use_id not in digests.calls:
-            break
-        if isinstance(item, AIThinking) and item.source.uuid not in digests.thinking:
-            break
-        if isinstance(item, Observation):
-            available = digests.pushed if item.tool_use_id is None else digests.results
-            if item.digest_key not in available:
-                break
-        reached.append(item)
-    return list(walk(reached, segments, start))
-
-
-def unit_ref(unit: Unit) -> UnitRef:
-    """The UnitRef of `unit`."""
-    if isinstance(unit, TextSegment):
-        chars = (unit.segment.start, unit.segment.end)
-        return UnitRef.model_validate(
-            {"kind": f"{unit.item.speaker}_segment", "uuid": unit.item.source.uuid, "chars": chars}
-        )
-    kind: UnitKind = (
-        "user_signal"
-        if isinstance(unit, UserSignal)
-        else "tool_call"
-        if isinstance(unit, ToolCall)
-        else "observation"
-    )
-    return UnitRef(kind=kind, uuid=unit.source.uuid, tool_use_id=unit.tool_use_id)
-
-
 def topics_from(assignments: Sequence[Assignment], out: Path) -> list[TopicEntry]:
     """The topics the assignments opened, in opening order, with their files under `out`."""
     return [
@@ -843,24 +697,25 @@ def extract_units(
         window_rounds=window_rounds,
         stores=stores,
         expand=asks.expand,
-        start=start,
     )
     call_topics: dict[str, str | None] = {}
     section_topics: dict[str, str | None] = {}
+    saved = paired(walk_so_far(items, segments, digests, start), done)
+    for position, (step, record) in enumerate(saved):
+        fold_saved(stores, position, step, record)
+        if record.unit.kind == "system_segment":
+            section_topics[record.unit.uuid] = record.topic
+        if isinstance(step.unit, ToolCall):
+            call_topics[step.unit.tool_use_id] = record.topic
     position = 0
 
     def process(step: _Step) -> Iterator[Assignment | ToolCompression]:
         nonlocal position
+        if position < len(saved):
+            position += 1
+            return
         ref = unit_ref(step.unit)
-        if position < len(done):
-            record = done[position]
-            if record.unit != ref:
-                raise ValueError(
-                    f"Unit {position} is {ref} but assignments.jsonl has {record.unit}; "
-                    "the conversation or its segments changed, so start a new --out."
-                )
-            into_stores(stores, step, record)
-        elif isinstance(step.unit, UserSignal) and step.unit.signal == "approval":
+        if isinstance(step.unit, UserSignal) and step.unit.signal == "approval":
             call = step.unit.tool_use_id
             assert call is not None
             record = Assignment(unit=ref, topic=call_topics.get(call), attempts=0)
@@ -907,21 +762,25 @@ def extract_units(
             call_topics[step.unit.tool_use_id] = record.topic
         position += 1
 
-    round_start: int | None = None
-    for index, item in enumerate(items):
-        if isinstance(item, Speech):
-            round_start = index
-        if index < start or isinstance(item, AIThinking):
-            continue
-        if isinstance(item, Segmentable):
-            for made in _text_segments(index, item, segments, compressions, context, asks):
-                if isinstance(made, Segment):
-                    unit = TextSegment(item=item, segment=made)
-                    yield from process(_Step(unit=unit, index=index, round_start=round_start))
-                else:
-                    yield made
-        else:
-            yield from process(_Step(unit=item, index=index, round_start=round_start))
+    def run() -> Iterator[Assignment | ToolCompression | MessageSegments]:
+        round_start: int | None = None
+        for index, item in enumerate(items):
+            if isinstance(item, Speech):
+                round_start = index
+            if index < start or isinstance(item, AIThinking):
+                continue
+            if isinstance(item, Segmentable):
+                for made in _text_segments(index, item, segments, compressions, context, asks):
+                    if isinstance(made, Segment):
+                        unit = TextSegment(item=item, segment=made)
+                        yield from process(_Step(unit=unit, index=index, round_start=round_start))
+                    else:
+                        yield made
+                stores.check_coverage(item)
+            else:
+                yield from process(_Step(unit=item, index=index, round_start=round_start))
+
+    return run()
 
 
 def _graphs(stores: Stores, expanded: Mapping[str, int]) -> dict[str, object]:
@@ -1095,25 +954,20 @@ def _text_segments(
         segments[uuid] = []
         yield MessageSegments(uuid=uuid, segments=[])
         return
-    known = segments.get(uuid)
-    yielded = 0
-    while True:
-        if known is not None and yielded < len(known):
-            segment = known[yielded]
-        elif known is not None and (not known or known[-1].end >= len(body)):
-            return
-        else:
-            window = _Round(in_force=compressions, ask=asks.round)
-            start = 0 if known is None else known[-1].end
-            segment = _make_segment(index, item, start, context, window, asks.segment)
-            reviews = [*window.capped_reviews, *segment.capped_reviews]
-            segment = segment.model_copy(update={"capped_reviews": reviews})
-            yield from window.fresh
-            known = segments.setdefault(uuid, [])
-            known.append(segment)
-            yield MessageSegments(uuid=uuid, segments=[segment])
+    known = segments.get(uuid, [])
+    yield from known
+    start = known[-1].end if known else 0
+    while start < len(body):
+        window = _Round(in_force=compressions, ask=asks.round)
+        segment = _make_segment(index, item, start, context, window, asks.segment)
+        reviews = [*window.capped_reviews, *segment.capped_reviews]
+        segment = segment.model_copy(update={"capped_reviews": reviews})
+        yield from window.fresh
+        known.append(segment)
+        segments[uuid] = known
+        yield MessageSegments(uuid=uuid, segments=[segment])
         yield segment
-        yielded += 1
+        start = segment.end
 
 
 def _make_segment(
@@ -1166,7 +1020,6 @@ class _Context:
     window_rounds: int
     stores: Stores
     expand: Mapping[str, Ask]
-    start: int
 
 
 def _round_low(step: _Step) -> int:
@@ -1197,10 +1050,8 @@ def _within_budget(
 ) -> str:
     """`attempt(rounds)`, compressing the oldest tool records until it fits.
 
-    Drop a round when even its fixed content exceeds the budget or when all tool records
-    have been compressed. When one round does not fit, raises ContextFull once the run
-    has a graph, which a new part of the session would not carry, and WindowError before
-    or when the round began at the part's first unit, so no round of the part ends before it.
+    With a graph in the header, only a new part can free more room after the
+    final round. The part runner checks whether that cut would leave any work.
     """
     rounds = context.window_rounds
     while True:
@@ -1227,7 +1078,7 @@ class ContextFull(Exception):
 
 
 def _raise_when_graph(index: int, context: _Context, error: WindowError) -> NoReturn:
-    if context.topics and _cut_index(context.items, index) > context.start:
+    if context.topics:
         raise ContextFull(index, error) from error
     raise error
 
@@ -1448,6 +1299,11 @@ def _with_intents(
     """
     unit, topic = step.unit, record.topic
     assert not isinstance(unit, Observation)
+    if isinstance(unit, TextSegment) and unit.segment.needs_review:
+        reason = "Could not locate the end of this text segment."
+        return _review(
+            record, f"{record.review_reason} {reason}" if record.review_reason else reason
+        )
     if topic is None:
         return record
     if record.new_title is not None:
@@ -1494,16 +1350,9 @@ def _with_intents(
             )
         intents = answered
     if not intents:
-        if (
-            isinstance(unit, TextSegment)
-            and isinstance(unit.item, SystemRules)
-            and unit.segment.needs_review
-        ):
-            return _review(record, "Could not locate the end of this rule segment.")
-        whole = (
-            isinstance(unit, TextSegment)
-            and (unit.segment.start, unit.segment.end) == (0, len(unit.item.body))
-            and not unit.segment.needs_review
+        whole = isinstance(unit, TextSegment) and (unit.segment.start, unit.segment.end) == (
+            0,
+            len(unit.item.body),
         )
         return record.model_copy(update={"placeholder": whole})
     return _match_intents(step, record, topic, intents, context, window, asks.registry, stores)
@@ -2066,6 +1915,18 @@ def _review(record: Assignment, reason: str) -> Assignment:
     return record.model_copy(update={"needs_review": True, "review_reason": reason})
 
 
+def fold_saved(stores: Stores, position: int, step: _Step, record: Assignment) -> None:
+    """A bad graph reference invalidates the checkpoint before publication."""
+    try:
+        for intent in record.intents:
+            stores.resolve(intent.evidence)
+        for edge in record.edges:
+            stores.resolve(edge.evidence)
+        into_stores(stores, step, record)
+    except (ValueError, KeyError) as error:
+        raise SavedRunMismatch(f"Unit {position} ({record.unit})", str(error)) from error
+
+
 def into_stores(stores: Stores, step: _Step, record: Assignment) -> None:
     """Register the record's new intents and put the unit's span in its store.
 
@@ -2187,6 +2048,15 @@ def _prompt(
     return f"<此前的对话>\n{window}\n</此前的对话>\n\n{current}\n\n{head}"
 
 
+def unit_actor(unit: Unit) -> Actor | Literal["environment"]:
+    """The source role shared by prompt headers and replay."""
+    if isinstance(unit, Observation):
+        return "system" if unit.origin == "system" else "environment"
+    if isinstance(unit, ToolCall):
+        return "ai"
+    return _actor(unit)
+
+
 def _header(
     unit: Unit,
     topics: Sequence[tuple[str, str]],
@@ -2196,18 +2066,9 @@ def _header(
 ) -> str:
     ref = unit_ref(unit)
     source = unit.item.source if isinstance(unit, TextSegment) else unit.source
-    actor = {
-        "user_segment": "user",
-        "ai_segment": "ai",
-        "system_segment": "system",
-        "user_signal": "user",
-        "tool_call": "ai",
-    }.get(ref.kind, "environment")
-    if isinstance(unit, Observation) and unit.origin == "system":
-        actor = "system"
     described: dict[str, object] = {
         "kind": ref.kind,
-        "actor": actor,
+        "actor": unit_actor(unit),
         "session": source.session,
         "timestamp": source.timestamp.isoformat(),
     }
@@ -2248,33 +2109,6 @@ def write_topic_files(out: Path, topics: Sequence[TopicEntry], stores: Stores) -
     )
     write_stores(out / "topics", stores, {topic.id: Path(topic.file) for topic in topics})
     write_evidence(out / EVIDENCE_FILE, stores)
-
-
-def load_assignments(path: Path, *, snapshot: bool = False) -> list[Assignment]:
-    """The lines of an assignments.jsonl, or none when it does not exist yet."""
-    if not path.exists():
-        return []
-    lines = checkpoint_lines(path, snapshot=snapshot)
-    return [Assignment.model_validate_json(line) for line in lines]
-
-
-def load_compressions(path: Path, *, snapshot: bool = False) -> list[ToolCompression]:
-    """The lines of a tool_compressions.jsonl, or none when it does not exist yet."""
-    if not path.exists():
-        return []
-    lines = checkpoint_lines(path, snapshot=snapshot)
-    return [ToolCompression.model_validate_json(line) for line in lines]
-
-
-def load_segments(path: Path, *, snapshot: bool = False) -> dict[str, list[Segment]]:
-    """Segments by item key. A speech or rule section may span multiple checkpoint lines."""
-    segments: dict[str, list[Segment]] = {}
-    if not path.exists():
-        return segments
-    for line in checkpoint_lines(path, snapshot=snapshot):
-        message = MessageSegments.model_validate_json(line)
-        segments.setdefault(message.uuid, []).extend(message.segments)
-    return segments
 
 
 def log_lines(assignment: Assignment) -> list[str]:
@@ -2344,7 +2178,6 @@ def main() -> None:
 def _run_part(args: argparse.Namespace, merged: Path, out: Path, segments: Path) -> str | None:
     """Run one part; the uuid of the record to cut the session before when its context fills."""
     items = list(conversation_units(merged))
-    out.mkdir(parents=True, exist_ok=True)
     assignments_path = out / "assignments.jsonl"
     done = load_assignments(assignments_path)
     topics = topics_from(done, out)
@@ -2352,7 +2185,7 @@ def _run_part(args: argparse.Namespace, merged: Path, out: Path, segments: Path)
     calls = CallLog(path=out / CALLS_FILE)
 
     def ask(name: str, system: str, schema: dict[str, Any]) -> Ask:
-        return asker(
+        send = asker(
             args.backend,
             args.model,
             args.effort,
@@ -2363,6 +2196,14 @@ def _run_part(args: argparse.Namespace, merged: Path, out: Path, segments: Path)
             name,
             refuse_capped=True,
         )
+
+        def logged(prompt: str) -> str:
+            # Fitting the first prompt can fail before the call log is needed.
+            if not out.is_dir():
+                out.mkdir(parents=True, exist_ok=True)
+            return send(prompt)
+
+        return logged
 
     asks = Asks(
         segment=ask("segment", SEGMENT_SYSTEM_PROMPT, SEGMENT_SCHEMA),
@@ -2384,10 +2225,11 @@ def _run_part(args: argparse.Namespace, merged: Path, out: Path, segments: Path)
     )
     stores = Stores(merged_file=str(merged), items=items)
     start = unit_start(merged, items)
+    cached, digests = load_segments(segments), load_digests(args.digests)
     results = extract_units(
         items,
-        load_segments(segments),
-        load_digests(args.digests),
+        cached,
+        digests,
         done,
         load_compressions(compressions_path),
         asks,
@@ -2396,15 +2238,30 @@ def _run_part(args: argparse.Namespace, merged: Path, out: Path, segments: Path)
         args.window_rounds,
         start,
     )
+    stop = block_stop(out, items)
+    if stop < len(items):
+        require_complete(items, start, stop, cached, digests, done)
+        write_topic_files(out, topics, stores)
+        return items[stop].source.uuid
     position = len(done)
-    with (
-        assignments_path.open("a", encoding="utf-8") as assignment_file,
-        compressions_path.open("a", encoding="utf-8") as compressions,
-        (out / "run.log").open("a", encoding="utf-8") as log,
-        segments.open("a", encoding="utf-8") as segment_file,
-    ):
-        try:
-            for assignment in results:
+    try:
+        # Empty speeches have no unit. Delay their checkpoint until a cut can
+        # leave some work in this part, or extraction ends successfully.
+        pending: list[Assignment | ToolCompression | MessageSegments] = []
+        for event in results:
+            pending.append(event)
+            if not isinstance(event, MessageSegments) or event.segments:
+                break
+        out.mkdir(parents=True, exist_ok=True)
+        with (
+            assignments_path.open("a", encoding="utf-8") as assignment_file,
+            compressions_path.open("a", encoding="utf-8") as compressions,
+            (out / "run.log").open("w", encoding="utf-8") as log,
+            segments.open("a", encoding="utf-8") as segment_file,
+        ):
+            log.writelines(line + "\n" for record in done for line in log_lines(record))
+            log.flush()
+            for assignment in chain(pending, results):
                 if isinstance(assignment, MessageSegments):
                     segment_file.write(assignment.model_dump_json() + "\n")
                     segment_file.flush()
@@ -2430,26 +2287,30 @@ def _run_part(args: argparse.Namespace, merged: Path, out: Path, segments: Path)
                 print(f"{position}: {assignment.unit.kind} -> {assignment.topic}", flush=True)
                 position += 1
 
-        except ContextFull as full:
-            cut = _cut_index(items, full.index)
-        else:
-            return None
-    _roll_back(out, items, load_segments(segments), load_digests(args.digests), start, cut, merged)
-    return items[cut].source.uuid
+    except ContextFull as full:
+        cut = _cut_index(items, full.index)
+        try:
+            _roll_back(out, items, cached, digests, start, cut, merged)
+        except WindowError as error:
+            raise WindowError(f"{full}. {error}") from full
+        return items[cut].source.uuid
+    write_topic_files(out, topics, stores)
+    return None
 
 
 def _cut_index(items: Sequence[Item], index: int) -> int:
-    """Where a new part starts when items[index] did not fit: the start of its round, so a part
-    holds whole rounds; a tool result's round is its call's, so the two stay in one part."""
-    item = items[index]
-    if isinstance(item, Observation) and item.tool_use_id is not None:
-        call = item.tool_use_id
-        index = next(
-            i
-            for i, c in enumerate(items[:index])
-            if isinstance(c, ToolCall) and c.tool_use_id == call
-        )
-    return round_start(items, index)
+    """Rewinding to one call can expose another pair across the new boundary."""
+    cut = round_start(items, index)
+    results = {
+        item.tool_use_id: i
+        for i, item in enumerate(items)
+        if isinstance(item, Observation) and item.tool_use_id is not None
+    }
+    for i in range(cut - 1, -1, -1):
+        call = items[i]
+        if i < cut and isinstance(call, ToolCall) and results.get(call.tool_use_id, -1) >= cut:
+            cut = round_start(items, i)
+    return cut
 
 
 def _roll_back(
@@ -2464,18 +2325,27 @@ def _roll_back(
     """Take the units from items[cut] on out of this part, since the next part runs them again.
 
     Their records, and the store files of the topics only they opened, move to
-    AFTER_CUT_DIR; the other store files are rewritten from the records kept.
+    after-cut/. The retained records define the remaining stores.
     """
     assignments_path = out / "assignments.jsonl"
     done = load_assignments(assignments_path)
     steps = walk_so_far(items, segments, digests, start)
-    kept = sum(1 for step, _ in zip(steps, done, strict=False) if step.index < cut)
+    saved = paired(steps, done)
+    kept = sum(1 for step, _ in saved if step.index < cut)
+    if not kept:
+        raise WindowError(f"No complete round before the cut at item {cut}.")
     stores = Stores(merged_file=str(merged), items=items)
     stores.digests = digests
     stores.compressions = load_compressions(out / "tool_compressions.jsonl")
-    for step, record in zip(steps, done[:kept], strict=False):
-        into_stores(stores, step, record)
-    moved = out / AFTER_CUT_DIR
+    for position, (step, record) in enumerate(saved[:kept]):
+        fold_saved(stores, position, step, record)
+    require_complete(items, start, cut, segments, digests, done[:kept])
+    if kept < len(saved):
+        remainder = stores.fork()
+        for position, (step, record) in enumerate(saved[kept:], kept):
+            fold_saved(remainder, position, step, record)
+    boundary = Cut(index=cut, uuid=items[cut].source.uuid)
+    moved = (out / CUT_FILE).parent
     (moved / "topics").mkdir(parents=True, exist_ok=True)
     (moved / "assignments.jsonl").write_text(
         "".join(a.model_dump_json() + "\n" for a in done[kept:]), encoding="utf-8"
@@ -2489,7 +2359,12 @@ def _roll_back(
     for path in stale:
         if path.exists():
             path.replace(moved / "topics" / path.name)
+    (out / "run.log").write_text(
+        "".join(line + "\n" for record in done[:kept] for line in log_lines(record)),
+        encoding="utf-8",
+    )
     write_topic_files(out, topics_from(done[:kept], out), stores)
+    (out / CUT_FILE).write_text(boundary.model_dump_json() + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

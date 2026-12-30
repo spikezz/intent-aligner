@@ -308,6 +308,7 @@ def test_result_compression_uses_the_correction_without_changing_the_proposal() 
     done = Digests()
     _run([call, signal, _result("c1")], done, calls, results)
     assert "green" not in calls.prompts[0]
+    assert f"\n原文：\n{call.text}\n" in results.prompts[0]
     assert "<用户修改>\nFinal: green\n</用户修改>" in results.prompts[0]
     assert render_items([signal], 0, 1, done, []) == "【用户修改】\nFinal: green"
 
@@ -328,6 +329,8 @@ def test_oversize_correction_stays_in_the_window_and_the_result_still_compresses
     results = _Script(_result_answer(""))
     done = Digests()
     _run([_call("c1"), signal, _result("c1")], done, _call_answer, results)
+    assert "\n原文：\n" not in results.prompts[0]
+    assert "有“原文”一栏时还给出调用原文" in compress.RESULT_SYSTEM_PROMPT
     assert "原文过长" in results.prompts[0]
     assert "c1" in done.results
     assert render_items([signal], 0, 1, done, []) == "【用户修改】\n" + signal.text

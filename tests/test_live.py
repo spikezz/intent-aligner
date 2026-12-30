@@ -9,7 +9,7 @@ from pathlib import Path
 
 from intent_aligner.live import Snapshots
 from intent_aligner.llm import CallLog, CallRecord, CallStarted, producer_identity
-from intent_aligner.replay import journal_calls
+from intent_aligner.replay import journal_calls, parse_run
 
 
 def make_run(directory: Path) -> Path:
@@ -125,19 +125,11 @@ def test_interleaved_workers_and_incomplete_trailing_write(tmp_path: Path) -> No
 
 
 def test_offline_browser_moves_between_retry_and_expanded_evidence(tmp_path: Path) -> None:
-    import shutil
-    import subprocess
-
-    import pytest
-
     from intent_aligner.extract import header_block
     from intent_aligner.intent import Intent
     from intent_aligner.replay import build_page, parse_run, render
     from intent_aligner.window import CallDigest, ThinkingDigest
 
-    browser = shutil.which("google-chrome") or shutil.which("chromium")
-    if not browser:
-        pytest.skip("a Chromium browser is required for the interactive SVG check")
     directory = make_run(tmp_path / "browser")
     log = CallLog(path=directory / "extract" / "calls.jsonl")
     start = start_event("demo", directory)
@@ -276,7 +268,20 @@ def test_offline_browser_moves_between_retry_and_expanded_evidence(tmp_path: Pat
       document.body.dataset.testResult='ok';
     } catch(e) {document.body.dataset.testResult=String(e);}
     </script>"""
-    path = directory / "check.html"
+    check_browser(tmp_path, page, verify)
+
+
+def check_browser(tmp_path: Path, page: str, verify: str) -> None:
+    """Run the assertions inside the same offline page a reader opens."""
+    import shutil
+    import subprocess
+
+    import pytest
+
+    browser = shutil.which("google-chrome") or shutil.which("chromium")
+    if not browser:
+        pytest.skip("a Chromium browser is required for the interactive SVG check")
+    path = tmp_path / "check.html"
     path.write_text(page.replace("</body>", verify + "</body>"))
     result = subprocess.run(
         [
@@ -307,7 +312,7 @@ def test_live_snapshot_with_a_partial_checkpoint_at_startup(tmp_path: Path) -> N
     state.refresh()
     assert json.loads(state.data)["calls"] == []
     with segments.open("ab") as f:
-        f.write(b"]}\n")
+        f.write(b'{"start":0,"end":10,"text":"Run tests.","intents":[],"attempts":1}]}\n')
     state.refresh()
     assert state.revision == 2
 
@@ -388,3 +393,28 @@ def test_complete_journal_event_without_newline_survives_resume(tmp_path: Path) 
     log.path.write_bytes(first.model_dump_json().encode())
     log.write(second)
     assert journal_calls(log.path) == [(first, None), (second, None)]
+
+
+def test_serve_retries_an_incomplete_first_snapshot_before_serving(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from intent_aligner import live
+
+    directory = make_run(tmp_path / "retry")
+    output = directory / "replay.html"
+    run = parse_run(directory)
+    with (
+        patch.object(live, "ThreadingHTTPServer") as server,
+        patch.object(
+            live, "parse_run", side_effect=[ValueError("incomplete"), OSError("busy"), run]
+        ) as read,
+    ):
+
+        def check_page() -> None:
+            assert read.call_count == 3
+            assert output.is_file()
+
+        serving = server.return_value.__enter__.return_value.serve_forever
+        serving.side_effect = check_page
+        live.serve(directory, output, 0)
+        serving.assert_called_once_with()

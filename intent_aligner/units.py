@@ -16,12 +16,14 @@ from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
+from itertools import chain, takewhile
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import attrs
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from intent_aligner.jsonl import DamagedLine, read_jsonl
+from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
 from intent_aligner.merge import missing_record
 from intent_aligner.seeds import BERLIN
 
@@ -478,23 +480,51 @@ def codex_units(merged: Path) -> Iterator[Item]:
     /goal is a user message the first time its objective appears. Status changes are state.
     Raises ValueError on a record shape this cutter does not know.
     """
+    for _, item in codex_rows(merged):
+        yield item
+
+
+def codex_rows(merged: Path) -> Iterator[tuple[int, Item]]:
+    """Keep record identity in session coordinates and return slice-local positions."""
+    from intent_aligner.parts import part_of
+
+    part = part_of(merged)
+    offset = part.first_line - 1 if part else 0
+    entries = read_jsonl(merged)
+    if part and offset:
+        # A question acknowledgement in the slice can belong to a call before
+        # its window. The same prefix supplies the timestamp of a torn first row.
+        prefix = takewhile(lambda row: row.line < offset, read_jsonl(Path(part.source)))
+        rows = (attrs.evolve(row, line=row.line + offset) for row in entries)
+        entries = chain(prefix, rows)
+    for line, item in _codex_items(merged, entries):
+        if line >= offset:
+            yield line - offset, item
+
+
+def _codex_items(
+    merged: Path, entries: Iterator[Record | DamagedLine]
+) -> Iterator[tuple[int, Item]]:
     acted = False
     question_calls: set[str] = set()
     objectives: dict[str, str] = {}
     stamp = datetime.fromtimestamp(0, UTC)
-    for entry in read_jsonl(merged):
+    for entry in entries:
         if isinstance(entry, DamagedLine):
             record = missing_record(entry, merged.stem, merged.name, stamp)
         else:
             record = entry.data
         stamp = datetime.fromisoformat(record["timestamp"])
         if notice := record.get("_merge", {}).get("missing"):
-            yield Observation(
-                source=_codex_source(record, record["uuid"]),
-                origin="system",
-                text=notice,
-                tool_use_id=None,
-                is_error=False,
+            yield (
+                entry.line,
+                Observation(
+                    source=_codex_source(record, record["uuid"]),
+                    origin="system",
+                    text=notice,
+                    tool_use_id=None,
+                    is_error=False,
+                ),
             )
             continue
         kind, payload = record["type"], record.get("payload", {})
@@ -506,22 +536,22 @@ def codex_units(merged: Path) -> Iterator[Item]:
             if event == "task_started":
                 acted = False
             elif event == "item_completed" and payload["item"]["type"] == "UserMessage":
-                yield _codex_user_item(record, payload["item"], acted)
+                yield entry.line, _codex_user_item(record, payload["item"], acted)
             elif event == "item_completed" and payload["item"]["type"] not in _CODEX_SKIPPED_ITEMS:
                 raise ValueError(f"{where} has unknown item type {payload['item']['type']!r}.")
             elif event == "turn_aborted":
-                yield _codex_interrupt(record, payload, where)
+                yield entry.line, _codex_interrupt(record, payload, where)
             elif event == "thread_goal_updated":
                 goal = payload["goal"]
                 if objectives.get(goal["threadId"]) != goal["objective"]:
                     objectives[goal["threadId"]] = goal["objective"]
-                    yield _codex_goal(record, goal["objective"], acted)
+                    yield entry.line, _codex_goal(record, goal["objective"], acted)
             elif event not in _CODEX_STATE_EVENTS:
                 raise ValueError(f"{where} has unknown event type {event!r}; add it to units.py.")
         elif kind == "response_item":
             for item in _codex_response_items(record, payload, question_calls, where):
                 acted = acted or isinstance(item, ToolCall | AIText)
-                yield item
+                yield entry.line, item
         else:
             raise ValueError(f"{where} has unknown record type {kind!r}; add it to units.py.")
 

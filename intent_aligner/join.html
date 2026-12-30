@@ -211,7 +211,9 @@ function drawSeam(entries) {
   $("seam").hidden = !entries.length;
   if (!entries.length) return;
   $("seam").innerHTML = `<h2>接点窗口（${entries.length} 项）</h2>` + entries.map(e => {
-    const topics = e.topics.map(t => `${t} ${PAGE[e.block].topics[t]?.title ?? ""}`).join("；") || "不是这一块的单元";
+    const topics = e.in_block
+      ? e.topics.map(t => `${t} ${PAGE[e.block].topics[t]?.title ?? ""}`).join("；") || "块内上下文"
+      : "不是这一块的单元";
     return `<div class="entry ${e.block}"><div class="tag">${BLOCK_NAMES[e.block]} · ${esc(PAGE[e.block].session)} 第 ${e.item} 项 · ${esc(topics)}</div><div class="text">${esc(e.text)}</div></div>`;
   }).join("");
 }

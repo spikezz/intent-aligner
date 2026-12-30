@@ -45,7 +45,7 @@ class IntentNode(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     type: Literal["intent"] = "intent"
-    actor: Actor = "user"
+    actor: Actor
     label: str = Field(min_length=1)
     done_when_said: Literal[True] | None = None
 
@@ -207,6 +207,64 @@ class Span(BaseModel):
     needs_review: Literal[True] | None = None
 
 
+def _check_node(topic: str | None, node_id: str, node: Node, nodes: Mapping[str, Node]) -> None:
+    if isinstance(node, IntentNode) and node.actor == "system" and node.done_when_said:
+        raise ValueError(f"{topic}: system intent {node_id} cannot have done_when_said.")
+    if isinstance(node, AggregateObservationNode) and not isinstance(
+        nodes.get(node.aggregate), AggregateNode
+    ):
+        raise ValueError(f"{topic}: observation {node_id} needs aggregate {node.aggregate}.")
+
+
+def _check_edge(meta: Meta, edge: Edge) -> None:
+    source, target = (meta.graph.nodes.get(i) for i in (edge.from_, edge.to))
+    where = f"{meta.topic}: {edge.from_} {edge.relation} {edge.to}"
+    if source is None or target is None:
+        raise ValueError(f"{where} has a missing endpoint.")
+    actions = (IntentNode, AggregateNode)
+    if not isinstance(target, actions) or isinstance(source, actions) != (
+        edge.relation in ("serves", "responds")
+    ):
+        raise ValueError(f"{where} cannot link {source.type} to {target.type}.")
+    if (
+        edge.relation in ("satisfies", "blocks")
+        and isinstance(target, IntentNode)
+        and target.actor == "system"
+    ):
+        raise ValueError(f"{where} targets a standing system rule.")
+    if edge.relation == "responds" and {
+        n.actor if isinstance(n, IntentNode) else "ai" for n in (source, target)
+    } != {"user", "ai"}:
+        raise ValueError(f"{where} must connect a user and the AI.")
+    if (
+        edge.relation == "triggers"
+        and isinstance(source, AggregateObservationNode)
+        and source.aggregate == edge.to
+    ):
+        raise ValueError(f"{where} links an aggregate to its own result.")
+
+
+def _check_intents(
+    meta: Meta,
+    intents: Sequence[SpanIntent],
+    actor: Actor | None,
+    aggregates: frozenset[str] | None = None,
+) -> None:
+    for intent in intents:
+        if actor is None:
+            groups = meta.tool_intents.keys() if aggregates is None else aggregates
+            if not any(intent.id in meta.tool_intents.get(group, {}) for group in groups):
+                raise ValueError(
+                    f"{meta.topic}: unknown tool intent {intent.id} in {sorted(groups)}."
+                )
+        else:
+            node = meta.graph.nodes.get(intent.id)
+            if not isinstance(node, IntentNode) or node.actor != actor:
+                raise ValueError(
+                    f"{meta.topic}: expected {actor} intent {intent.id}, found {node!r}."
+                )
+
+
 class TopicStore(BaseModel):
     """One topic file, or the unassigned file."""
 
@@ -214,6 +272,27 @@ class TopicStore(BaseModel):
 
     meta: Meta
     spans: list[Span] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _references(self) -> TopicStore:
+        meta = self.meta
+        for key, node in meta.graph.nodes.items():
+            _check_node(meta.topic, key, node, meta.graph.nodes)
+        for group in meta.tool_intents:
+            if not isinstance(meta.graph.nodes.get(group), AggregateNode):
+                raise ValueError(f"{meta.topic}: tool intents require aggregate {group}.")
+        for edge in meta.graph.edges:
+            _check_edge(meta, edge)
+        actors: dict[str, Actor | None] = {
+            "user_text": "user",
+            "user_signal": "user",
+            "system_text": "system",
+            "ai_text": "ai",
+            "tool_calls": None,
+        }
+        for span in self.spans:
+            _check_intents(meta, span.intents, actors[span.kind])
+        return self
 
 
 def load_store(path: Path) -> TopicStore:
@@ -342,6 +421,18 @@ class Stores:
     _calls: dict[str, _Call] = attrs.field(factory=dict)
     _open_tool_span: _OpenToolSpan | None = None
 
+    def fork(self) -> Stores:
+        """Rollback must validate the discarded suffix without publishing its changes.
+
+        Topic values are frozen, so only the mutable indexes need copying.
+        """
+        return attrs.evolve(
+            self,
+            stores=self.stores.copy(),
+            evidence_ids=self.evidence_ids.copy(),
+            calls=self._calls.copy(),
+        )
+
     def next_intent_id(self, offset: int = 0) -> str:
         """The id the intent registered `offset` places after the next one will take."""
         return f"I{self.intents + offset + 1:03d}"
@@ -398,11 +489,12 @@ class Stores:
         The caller adds the edges of the new text, so an intent the latest text no
         longer satisfies goes back to pending.
         """
-        if node_id not in self.topic_nodes(topic):
-            if node_id != self.next_observation_id():
-                raise AssertionError(
-                    f"Registering {node_id} when the next id is {self.next_observation_id()}."
-                )
+        existing = self.aggregate_observation(topic, aggregate)
+        if node_id != (existing or self.next_observation_id()):
+            raise ValueError(
+                f"{topic}: observation {node_id} for {aggregate}, expected {existing or self.next_observation_id()}."
+            )
+        if existing is None:
             self.observations += 1
         self._add_node(topic, node_id, AggregateObservationNode(aggregate=aggregate, label=label))
         store = self.stores[topic]
@@ -428,8 +520,8 @@ class Stores:
     ) -> None:
         """Add an observation node; `node_id` must be the next global id."""
         if node_id != self.next_observation_id():
-            raise AssertionError(
-                f"Registering {node_id} when the next id is {self.next_observation_id()}."
+            raise ValueError(
+                f"{topic}: registering {node_id} when the next id is {self.next_observation_id()}."
             )
         node = ObservationNode(
             label=label, source=source, origin=origin, needs_review=True if review else None
@@ -450,6 +542,8 @@ class Stores:
         seen; edges quoting the same ranges share the id.
         """
         store = self._store(topic)
+        for edge in edges:
+            _check_edge(store.meta, edge)
         kept = list(store.meta.graph.edges)
         seen = {(e.from_, e.to, e.relation) for e in kept}
         for edge in edges:
@@ -472,13 +566,13 @@ class Stores:
     ) -> None:
         """Add speech or signal intent `node_id` to `topic`'s registry; it must be the next global id."""
         if node_id != self.next_intent_id():
-            raise AssertionError(
-                f"Registering {node_id} when the next id is {self.next_intent_id()}."
+            raise ValueError(
+                f"{topic}: registering {node_id} when the next id is {self.next_intent_id()}."
             )
         node = IntentNode(
             label=label,
             actor=actor,
-            done_when_said=True if done_when_said and actor != "system" else None,
+            done_when_said=True if done_when_said else None,
         )
         self._add_node(topic, node_id, node)
         self.intents += 1
@@ -486,8 +580,8 @@ class Stores:
     def register_aggregate(self, topic: str, node_id: str, label: str) -> None:
         """Add aggregate `node_id` to `topic`'s graph; it must be the next global id."""
         if node_id != self.next_aggregate_id():
-            raise AssertionError(
-                f"Registering {node_id} when the next id is {self.next_aggregate_id()}."
+            raise ValueError(
+                f"{topic}: registering {node_id} when the next id is {self.next_aggregate_id()}."
             )
         self._add_node(topic, node_id, AggregateNode(label=label))
         self.aggregates += 1
@@ -495,10 +589,12 @@ class Stores:
     def register_tool_intent(self, topic: str, aggregate: str, intent_id: str, text: str) -> None:
         """List tool-call intent `intent_id` under `aggregate`; it must be the next global id."""
         if intent_id != self.next_tool_intent_id():
-            raise AssertionError(
-                f"Registering {intent_id} when the next id is {self.next_tool_intent_id()}."
+            raise ValueError(
+                f"{topic}: registering {intent_id} when the next id is {self.next_tool_intent_id()}."
             )
         store = self.stores[topic]
+        if not isinstance(store.meta.graph.nodes.get(aggregate), AggregateNode):
+            raise ValueError(f"{topic}: tool intent {intent_id} needs aggregate {aggregate}.")
         members = store.meta.tool_intents.get(aggregate, {})
         mapping = {**store.meta.tool_intents, aggregate: {**members, intent_id: text}}
         self.stores[topic] = store.model_copy(
@@ -511,6 +607,7 @@ class Stores:
 
     def _add_node(self, topic: str | None, node_id: str, node: Node) -> None:
         store = self._store(topic)
+        _check_node(topic, node_id, node, store.meta.graph.nodes)
         nodes = {**store.meta.graph.nodes, node_id: node}
         graph = store.meta.graph.model_copy(update={"nodes": nodes})
         self.stores[topic] = store.model_copy(
@@ -525,7 +622,8 @@ class Stores:
         intents: list[SpanIntent],
         needs_review: bool,
     ) -> str:
-        """Store one segment, checking full coverage at the end of the item."""
+        """Character coordinates are relative to the source body across all topics."""
+        _check_intents(self._store(topic).meta, intents, message.speaker)
         source = self._source(message.source.session, message.source.timestamp.isoformat())
         source = source.model_copy(update={"uuid": message.source.uuid})
         if isinstance(message, SystemRules):
@@ -540,14 +638,13 @@ class Stores:
         )
         self._append(topic, span)
         self._open_tool_span = None
-        if chars[1] == len(message.body):
-            self.check_coverage(message)
         return span.id
 
     def add_user_signal(
         self, topic: str | None, signal: UserSignal, intents: list[SpanIntent], needs_review: bool
     ) -> str:
         """A user signal always stands alone; returns its span's id."""
+        _check_intents(self._store(topic).meta, intents, "user")
         if signal.signal in ("approval", "correction"):
             call = signal.tool_use_id
             assert call is not None
@@ -591,6 +688,7 @@ class Stores:
         The merge compares `aggregates`, the level of what the user says; a joined call
         adds its id, its text and every one of its tool-call intents.
         """
+        _check_intents(self._store(topic).meta, intents, None, aggregates)
         self._calls[call.tool_use_id] = _Call(text=call.text, topic=topic, aggregates=aggregates)
         last = self._open_tool_span
         if (

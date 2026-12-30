@@ -219,3 +219,17 @@ def _whole_rest(prompt: str) -> str:
     found = re.search(r"<剩余>\n(.*)\n</剩余>", prompt, re.DOTALL)
     assert found, prompt
     return _answer(found.group(1))
+
+
+@pytest.mark.parametrize("anchor", ["", " ", "\t\n"])
+def test_blank_anchor_cannot_stall_even_after_ambiguity(anchor: str) -> None:
+    bad = {"intents": [], "segment_end": anchor}
+    script = _Script(_answer("a"), json.dumps(bad), _answer("aa"))
+    result = next_segment("", "", _message("aa"), 0, script)
+    assert (result.end, result.attempts) == (2, 3)
+    assert "segment_end" in script.prompts[-1]
+    with pytest.raises(AnchorError):
+        locate_end(anchor + "ab", 0, anchor, from_start=True)
+    properties = segment.SCHEMA["properties"]
+    assert isinstance(properties, dict)
+    assert properties["segment_end"] == {"type": "string"}

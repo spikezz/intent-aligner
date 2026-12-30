@@ -248,6 +248,13 @@ const STOPS = [["L1", "第一层压缩"], ["SEG", "切分"], ["T", "T 归 topic"
 const STOP_NAMES = Object.fromEntries(STOPS);
 const VERDICT_NAMES = {accepted: "已接受", rejected: "被驳回", failed: "失败", running: "正在运行", interrupted: "已中断", unavailable: "回答记录缺失"};
 const calls = PAGE.calls, jobs = PAGE.jobs;
+const logByUnit = new Map();
+for (const {position, text} of PAGE.log) {
+  const id = "unit:" + position;
+  if (!logByUnit.has(id)) logByUnit.set(id, []);
+  logByUnit.get(id).push(text);
+}
+const logHtml = job => (logByUnit.get(job.id) ?? []).map(line => `<div class="write">run.log：${esc(line)}</div>`).join("");
 const jobById = Object.fromEntries(jobs.map(j => [j.id, j]));
 const unitJobs = jobs.filter(j => j.stage === "LOOP");
 let current = 0, beat = 3, timer = null, dueAt = 0, speed = 1;
@@ -350,7 +357,7 @@ const frames = [];
   let next = 0;
   const flushBefore = u => { while (next < silentUnits.length && unitOf(silentUnits[next].id) < u) frames.push({skip: silentUnits[next++]}); };
   calls.forEach((c, i) => {
-    if (c.stage === "LOOP") flushBefore(unitOf(c.subject));
+    flushBefore(c.committed_before);
     frames.push({call: c, i});
     const job = jobById[c.subject];
     if (c.stage === "LOOP" && callsOf[c.subject].at(-1) === i && stoppedAt(job)) frames.push({skip: job, unsent: stoppedAt(job)});
@@ -784,7 +791,7 @@ function triesOf(i) {
 }
 /* A window round is named by its opening speech; it jumps to the first unit the main loop took from that round. */
 const roundColumn = {};
-for (const j of jobs) if (j.id.startsWith("message:") && j.speaker !== "系统") roundColumn[j.id.slice(8, j.id.lastIndexOf(":"))] ??= j.column;
+for (const j of jobs) if (j.id.startsWith("message:") && j.actor !== "system") roundColumn[j.id.slice(8, j.id.lastIndexOf(":"))] ??= j.column;
 function roundLink(uuid) {
   const column = roundColumn[uuid];
   if (column === undefined) return esc(uuid.slice(0, 8));
@@ -855,7 +862,7 @@ function unitHtml(c, job) {
   }
   if (job.stage === "SEG" && job.record?.end != null) {
     const [a, b] = [job.record.start, job.record.end];
-    return `<div class="kv">${job.speaker === "系统" ? "系统规则" : esc(job.speaker) + "的发言"}，这一段是字符 ${a}–${b}（蓝框）</div><pre>${esc(byCodePoint(job.text, 0, a))}<mark>${esc(byCodePoint(job.text, a, b))}</mark>${esc(byCodePoint(job.text, b))}</pre>`;
+    return `<div class="kv">${job.actor === "system" ? "系统规则" : esc(job.speaker) + "的发言"}，这一段是字符 ${a}–${b}（蓝框）</div><pre>${esc(byCodePoint(job.text, 0, a))}<mark>${esc(byCodePoint(job.text, a, b))}</mark>${esc(byCodePoint(job.text, b))}</pre>`;
   }
   return `<div class="kv">${esc(job.stage === "L1" ? job.label + " · " + job.id : (job.speaker ? `${job.speaker} · ` : "") + job.label)}</div>`;
 }
@@ -921,7 +928,7 @@ function writesHtml(c, job) {
     html += `<div class="write">${!a ? "尚未看到本单元的写入记录。" : last ? "本单元已写入文件并提交到图谱。" : "本单元后面还有调用，记录要等最后一次调用之后才写入。"}</div>`;
     if (a?.review_reason) html += `<div class="write bad">needs_review：${esc(a.review_reason)}</div>`;
     for (const review of cappedOf(job) ?? []) html += `<div class="write bad">needs_review（用了思考顶满的回答）：${esc(review)}</div>`;
-    for (const line of job.log) html += `<div class="write">run.log：${esc(line)}</div>`;
+    html += logHtml(job);
   }
   if (!record || (c.stage === "SEG" && record.end === null)) return html;
   return html + `<details class="more" open><summary>任务最终写下的记录</summary><pre>${esc(JSON.stringify(record, null, 2))}</pre></details>`;
@@ -937,7 +944,7 @@ function drawSkipChecks(job) {
   const a = job.record?.assignment;
   $("checks").innerHTML = `<h3>写入</h3><div class="write">文件：${esc(PAGE.files.LOOP)}</div>` +
     (a?.review_reason ? `<div class="write bad">needs_review：${esc(a.review_reason)}</div>` : "") +
-    job.log.map(l => `<div class="write">run.log：${esc(l)}</div>`).join("") +
+    logHtml(job) +
     `<details class="more" open><summary>写下的记录</summary><pre>${esc(JSON.stringify(job.record, null, 2))}</pre></details>`;
 }
 
@@ -973,17 +980,6 @@ function animate(isCall) {
 
 /* ---------- the topic graph each unit builds on ---------- */
 const keyOf = e => JSON.stringify([e.from, e.to, e.relation]);
-/* unitsDoneAt[n]: how many units were committed when frame n ran. Units run one at a time, so a frame
-   that belongs to no unit (compression, segmentation) comes after every unit framed before it. */
-const unitsDoneAt = [];
-{
-  let last = -1;
-  for (const f of frames) {
-    const k = unitOf(f.call?.subject ?? f.skip.id);
-    unitsDoneAt.push(k >= 0 ? k : last + 1);
-    last = Math.max(last, k);
-  }
-}
 function graphAfter(units, topic) {
   const s = {nodes: {}, edges: []};
   for (const g of PAGE.graphs.slice(0, units)) {
@@ -1298,7 +1294,8 @@ listen(document,"click", e => {
 function promptLines(prompt, tag) {
   return (prompt?.match(new RegExp(`<${tag}>\\n([\\s\\S]*?)</${tag}>`))?.[1] ?? "").split("\n").filter(Boolean);
 }
-function frameGraph(record, header, reply, ask, prompt, verdict) {
+function frameGraph(record, header, reply, call, job) {
+  const {ask, prompt, verdict, aggregate} = call ?? {};
   const refused = verdict !== "accepted";
   const elements = [], present = new Set(), groups = new Set();
   const titles = new Map((header?.topics ?? []).map(t => [t.id, t.title]));
@@ -1402,7 +1399,7 @@ function frameGraph(record, header, reply, ask, prompt, verdict) {
   if (reply && header && !Array.isArray(reply.need)) {
     if (ask === "topic") answerNode("归入的 topic", reply.topic === "NEW" ? `新建 topic：${reply.title}`
       : `归入已有的 ${reply.topic}：${PAGE.topics[reply.topic] ?? titles.get(reply.topic) ?? ""}`, reply);
-    const said = n => prompt?.includes("<说话的一方>\n系统\n</说话的一方>") ? "（系统常驻规则）" : n.done_when_said === true ? "（说完时已经做成）" : n.done_when_said === false ? "（说完时还没做成，要等之后有人去做）" : "";
+    const said = n => job.actor === "system" ? "（系统常驻规则）" : n.done_when_said === true ? "（说完时已经做成）" : n.done_when_said === false ? "（说完时还没做成，要等之后有人去做）" : "";
     for (const n of reply.intents ?? []) answerNode("新意图" + said(n), n.text, n);
     if (reply.segment_end !== undefined) answerNode("切分位置：这一段到下面这句为止", reply.segment_end, reply);
     /* B, G and L answer per intent either NEW or the id of a node the intent is the same as (G: the aggregate it goes
@@ -1422,8 +1419,10 @@ function frameGraph(record, header, reply, ask, prompt, verdict) {
     for (const e of reply.edges ?? []) edge(e, "answer");
     if (reply.summary || reply.outcomes?.length || reply.cleared?.length) {
       /* On the frame that commits the unit its observation is drawn already, so call D's answer starts at that node. */
-      const observed = [...record.fresh].find(id => record.nodes[id]?.type?.endsWith("observation"));
-      const id = observed && !refused ? observed : answerNode("本次观测", reply.summary || header.aggregate_observation || "", reply);
+      const assignment = job.record.assignment;
+      const observed = aggregate === null ? assignment?.observations[0]?.id
+        : assignment?.aggregate_observations.find(o => o.aggregate === aggregate)?.id;
+      const id = present.has(observed) && !refused ? observed : answerNode("本次观测", reply.summary || header.aggregate_observation || "", reply);
       for (const e of reply.outcomes ?? []) edge({from: id, to: e.target, relation: e.relation}, "answer");
       for (const target of reply.cleared ?? []) edge({from: id, to: target, relation: "撤销"}, "answer");
     }
@@ -1442,7 +1441,7 @@ function drawBench(f, job) {
   if (["accepted", "rejected", "failed"].includes(c?.verdict) && c.reply) {
     try { reply = JSON.parse(c.reply); } catch { /* Non-JSON replies have no graph output. */ }
   }
-  const k = job?.stage === "LOOP" ? unitOf(job.id) : -1, g = k >= 0 ? PAGE.graphs[k] : null, unitsDone = unitsDoneAt[current];
+  const k = job?.stage === "LOOP" ? unitOf(job.id) : -1, g = k >= 0 ? PAGE.graphs[k] : null, unitsDone = c ? c.committed_before : k;
   /* The unit's record is drawn only on the frame that commits it: before that its topic and ids are what the calls on
      screen are still deciding. Until then a frame shows the topic the header names, else the one the last committed
      unit went to. */
@@ -1460,7 +1459,7 @@ function drawBench(f, job) {
     const gone = new Set(changes.removed_edges.map(keyOf));
     edges = edges.filter(e => !gone.has(keyOf(e))).concat(changes.edges);
   }
-  const {elements, answered} = frameGraph({topic, nodes, edges, fresh, freshEdges}, header, reply, c?.ask, c?.prompt, c?.verdict);
+  const {elements, answered} = frameGraph({topic, nodes, edges, fresh, freshEdges}, header, reply, c, job);
   const expanded = expandedEdges(header).length;
   const state = changes ? "本单元的改动已提交"
     : k >= 0 && !g ? "这个单元还没有落盘，显示它开始前的图谱"
