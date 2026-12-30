@@ -111,9 +111,16 @@ class Observation(BaseModel):
     is_error: bool
 
     @property
+    def is_system_message(self) -> bool:
+        return self.tool_use_id is None
+
+    @property
     def digest_key(self) -> str:
         """The tool call id for a result, or the item key for a push."""
-        return self.tool_use_id if self.tool_use_id is not None else self.source.uuid
+        if self.is_system_message:
+            return self.source.uuid
+        assert self.tool_use_id is not None
+        return self.tool_use_id
 
 
 class AIThinking(BaseModel):
@@ -210,7 +217,7 @@ def _answers_same_message(
     items: Sequence[Item], index: int, result: Observation, action: ToolCall
 ) -> bool:
     """A result carries the tool use ID but omits the assistant message ID."""
-    if result.origin != "tool_result" or result.tool_use_id is None or action.message_id is None:
+    if result.is_system_message or action.message_id is None:
         return False
     for pos in range(index - 1, -1, -1):
         item = items[pos]

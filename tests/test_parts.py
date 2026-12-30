@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+import yaml
 
 from intent_aligner.corpus import TOOL_ROOT
 from intent_aligner.extract import (
@@ -235,9 +236,10 @@ def test_cut_in_first_seg_continues_in_the_next_part(
     from intent_aligner import extract
     from intent_aligner.parts import next_part_dir
     from intent_aligner.saved_run import block_stop
+    from intent_aligner.window import PushedDigest
     from tests.test_claude_capture import _assistant, _text
     from tests.test_extract import _offline_answers
-    from tests.test_units import _claude_user, _write
+    from tests.test_units import _claude_user, _system, _write
 
     directory = tmp_path / "run"
     directory.mkdir()
@@ -245,12 +247,15 @@ def test_cut_in_first_seg_continues_in_the_next_part(
         "user": _claude_user("u", "Cut."),
         "ai": _assistant(_text("Cut.")),
     }[kind]
-    merged = _write(directory, _claude_user("initial", "First."), target, name="claude-demo.jsonl")
+    notice = _system("scheduled_task_fire", "notice", content="Ready.")
+    merged = _write(
+        directory, _claude_user("initial", "First."), notice, target, name="claude-demo.jsonl"
+    )
     items = list(conversation_units(merged))
     out = directory / "extract"
     segments = directory / "segments.jsonl"
     digests = directory / "digests.jsonl"
-    digests.write_text("")
+    digests.write_text(PushedDigest(uuid="notice", summaries=["Ready."]).model_dump_json() + "\n")
     _offline_answers(monkeypatch)
 
     def count(text: str) -> int:
@@ -279,13 +284,15 @@ def test_cut_in_first_seg_continues_in_the_next_part(
     )
     for _ in range(2):
         extract.main()
-        assert block_stop(out, items) == 1
+        assert block_stop(out, items) == 2
         assert items[-1].source.uuid not in load_segments(segments)
         later = next_part_dir(directory)
         original = load_assignments(out / "assignments.jsonl")
         continued = load_assignments(later / "extract" / "assignments.jsonl")
-        assert [a.unit.uuid for a in original] == ["initial"]
-        assert [a.unit.uuid for a in continued] == [i.source.uuid for i in items[1:]]
+        assert [a.unit.uuid for a in original] == ["initial", "notice"]
+        assert [a.unit.uuid for a in continued] == [i.source.uuid for i in items[2:]]
+        assert list(yaml.safe_load((out / "system_messages.yaml").read_text())["nodes"]) == ["O001"]
+        assert yaml.safe_load((later / "extract/system_messages.yaml").read_text()) == {"nodes": {}}
         assert not any(a.needs_review for a in continued)
 
 

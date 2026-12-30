@@ -10,21 +10,21 @@
   --l1: #3b7dd8; --l2: #7a5cc7; --seg: #d08a1e; --loop: #2f9e6a;
   --ok: #2f9e6a; --bad: #d1453b; --review: #b5179e; --warn: #d08a1e; --pending: #c9c9c3; --active: #111111;
   --feedback: #cfe2ff; --var: #fbe3c0; --var-ink: #8a5300; --code: #f1f1ee; --signal: #0b6e8a;
-  --I: #4656b8; --A: #0f7d6b; --S: #9136a6; --G: #a86a00; --O: #b3322a;
+  --I: #4656b8; --A: #0f7d6b; --S: #9136a6; --G: #a86a00; --O: #b3322a; --M: #1e293b;
   --tk-prompt: #b9b8b2; --tk-think: #7a5cc7; --tk-answer: #c03f8f;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f98; --line: #3a3a36;
     --pending: #4a4a45; --active: #ffffff; --feedback: #1d3f70; --var: #4a3512; --var-ink: #f0c070;
-    --code: #262624; --signal: #4dbcd8; --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75;
+    --code: #262624; --signal: #4dbcd8; --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75; --M: #f1f5f9;
     --tk-prompt: #5f5e59; --tk-think: #a58bea; --tk-answer: #e07bb8;
   }
 }
 :root[data-theme="dark"] {
   --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f98; --line: #3a3a36;
   --pending: #4a4a45; --active: #ffffff; --feedback: #1d3f70; --var: #4a3512; --var-ink: #f0c070;
-  --code: #262624; --signal: #4dbcd8; --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75;
+  --code: #262624; --signal: #4dbcd8; --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75; --M: #f1f5f9;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 system-ui, "Noto Sans CJK SC", sans-serif; }
@@ -78,6 +78,7 @@ a.jump, a.nid, .summary td.pick { color: var(--signal); cursor: pointer; text-de
 .legend .unsentKey:first-child, .legend .sw + .unsentKey { margin-left: 10px; }
 .legend span.sw { display: inline-block; width: 10px; height: 10px; margin: 0 4px 0 10px; vertical-align: -1px; border-radius: 2px; }
 .head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.show { font-size: 12px; white-space: nowrap; }
 .relayout { margin-left: auto; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 4px; padding: 2px 9px; cursor: pointer; font: inherit; font-size: 12px; }
 .badge { display: inline-block; padding: 0 6px; border-radius: 3px; font-size: 12px; color: #fff; }
 .verdict-revised { background:var(--muted); } .verdict-confirmed, .verdict-accepted { background: var(--ok); } .verdict-rejected { background: var(--warn); } .verdict-failed { background: var(--bad); } .verdict-skip { background: var(--muted); }
@@ -189,11 +190,12 @@ html:fullscreen #bench { flex: 1; height: auto !important; resize: none; }
     <div id="dag"></div>
   </details>
   <section class="box" id="gbox">
-    <div class="head"><span class="ftitle" id="gtitle"></span><button id="relayout" class="relayout">重新自动排版</button><button id="fullscreen" class="relayout"></button></div>
-    <div class="legend"><span>实线框和实线边：已经写入存储</span> · <span>已采纳的 S 回答立即显示连接</span> · <span>粗框：这次调用 header 里的候选</span> · <span>虚线大框：一个 topic，框内左边是一条边都没有的节点</span> · <span>“当前单元的意图”框：header 里还没有登记进图谱的内容</span> · <span style="color:#168254">绿色虚线：这次调用的回答</span> · <span style="color:var(--warn)">橙色边：这次调用展开了依据</span> · <span style="color:var(--I)">I 用户的意图</span> · <span style="color:var(--A)">I AI 的意图</span> · <span style="color:var(--S)">R 系统意图（常驻）</span> · <span style="color:var(--G)">G 工具调用的聚合</span> · <span style="color:var(--O)">O 观测</span> · <span style="color:var(--O)">红色点线 validates：聚合的观测检验这个聚合的意图所带的预期</span></div>
+    <div class="head"><span class="ftitle" id="gtitle"></span><label class="show"><input type="checkbox" id="show-standing" checked>显示常驻规则</label><label class="show"><input type="checkbox" id="show-messages" checked>显示系统消息</label><button id="relayout" class="relayout">重新自动排版</button><button id="fullscreen" class="relayout"></button></div>
+    <div class="legend"><span>实线框和实线边：已经写入存储</span> · <span>已采纳的 S 回答立即显示连接</span> · <span>粗框：这次调用 header 里的候选</span> · <span>虚线大框：一个 topic，框内左边是一条边都没有的节点</span> · <span>“当前单元的意图”框：header 里还没有登记进图谱的内容</span> · <span style="color:#168254">绿色虚线：这次调用的回答</span> · <span style="color:var(--warn)">橙色边：这次调用展开了依据</span> · <span style="color:var(--I)">I 用户的意图</span> · <span style="color:var(--A)">I AI 的意图</span> · <span style="color:var(--S)">R 系统意图（常驻）</span> · <span style="color:var(--G)">G 工具调用的聚合</span> · <span style="color:var(--O)">O 环境观测（工具结果）</span> · <span style="color:var(--M)">O 系统消息</span> · <span style="color:var(--O)">红色点线 validates：聚合的观测检验这个聚合的意图所带的预期</span></div>
     <div id="benchwrap"><div id="bench"></div><canvas id="minimap" hidden></canvas><div id="cammode" hidden>自由镜头 · 按 F 跟随</div></div>
     <p id="gnote"></p>
     <details><summary>全部常驻规则</summary><ul id="standing"></ul></details>
+    <details><summary>全部系统消息</summary><ul id="messages"></ul></details>
   </section>
   <section class="box" id="callbox">
     <div class="head"><span class="badge" id="badge"></span><span class="ftitle" id="ftitle"></span><span id="verdict"></span></div>
@@ -869,6 +871,7 @@ function drawHead(f, job) {
     $("fmeta").textContent = "这个单元没有调用模型，记录直接由代码写出。";
     $("freason").innerHTML = `<div class="reason skip">${esc(a?.review_reason ? "代码把它标成 needs_review：" + a.review_reason
       : a?.placeholder ? (a.unit.kind === "system_segment" ? "整节规则没有意图，已保留占位记录。" : "整次发言没有意图，已保留占位记录。")
+      : job.is_system_message ? SYSTEM_MESSAGE
       : a?.unit.kind === "system_segment" ? "这一段写入常驻规则库。"
       : a?.topic ? `它的 topic ${a.topic} 由代码直接确定，没有需要模型判断的内容。` : "它不属于任何 topic，代码直接写下空记录。")}</div>`;
   }
@@ -878,11 +881,14 @@ function drawHead(f, job) {
     : "");
 }
 
+const SYSTEM_MESSAGE = "系统消息，不属于任何 topic";
 function unitHtml(c, job) {
   if (!job) return "";
   if (job.stage === "LOOP") {
-    const topic = job.record?.assignment?.topic;
-    return `<div class="kv">当前单元 ${esc(job.id)} · ${job.record?.assignment?.unit.kind === "system_segment" ? "常驻规则" : "topic " + (topic ? esc(topic + "：" + (PAGE.topics[topic] ?? "")) : "无")}</div><pre>${esc(job.text)}</pre>`;
+    const a = job.record?.assignment;
+    const place = job.is_system_message ? SYSTEM_MESSAGE : a?.unit.kind === "system_segment" ? "常驻规则"
+      : a?.topic ? `topic ${a.topic}：${PAGE.topics[a.topic] ?? ""}` : a ? "未归属" : "尚未写入";
+    return `<div class="kv">当前单元 ${esc(job.id)} · ${esc(place)}</div><pre>${esc(job.text)}</pre>`;
   }
   if (job.stage === "SEG" && job.record?.end != null) {
     const [a, b] = [job.record.start, job.record.end];
@@ -1016,7 +1022,10 @@ function graphsAfter(units) {
   return graphs;
 }
 function lastTopic(units) {
-  for (let k = Math.min(units, PAGE.graphs.length) - 1; k >= 0; k--) if (PAGE.graphs[k]?.topic) return PAGE.graphs[k].topic;
+  for (let k = Math.min(units, PAGE.graphs.length) - 1; k >= 0; k--) {
+    const topic = PAGE.graphs[k]?.topic;
+    if (topic && topic in PAGE.topics) return topic;
+  }
   return null;
 }
 /* Graph drawing: Cytoscape with the dagre layered layout, or rings around a node the viewer double-clicked.
@@ -1268,6 +1277,8 @@ function ensureGraph() {
   /* The box changes size, so the camera takes its shot again. */
   listen(document, "fullscreenchange", () => {
     fullscreenLabel(); syncFullscreenBoxes(); cameraKey = ""; followCamera(); });
+  /* A focused checkbox would swallow the keys that step through the frames. */
+  for (const id of ["show-standing", "show-messages"]) $(id).onchange = e => { e.target.blur(); draw(); };
   $("relayout").onclick = () => {
     record();
     delete dragged[shownTopic];
@@ -1294,7 +1305,7 @@ function noteOf(el) {
     : el.isEdge() ? `${d.source} → ${d.target} · ${d.label}：${d.evidence || "没有证据文字"}` : `${d.id}：${d.full}`;
   const node = el.isEdge() ? el.source() : el;
   const topic = node.data("parent")?.startsWith("topic:") ? node.data("parent").slice(6) : null;
-  const history = topic === null || el.isParent() ? [] : el.isEdge() && !el.hasClass("owner") ? edgeHistory(topic, d.id) : nodeHistory(topic, node.id());
+  const history = topic === null || el.isParent() ? [] : el.isEdge() && !el.hasClass("owner") ? edgeHistory(d.id) : nodeHistory(topic, node.id());
   $("gnote").innerHTML = esc(text) + (history.length ? `<br>改动过它的单元（点击跳到这个单元提交记录的那一帧）：${history.join(" ")}` : "");
 }
 function unitLink(u, what) { const k = lastFrameOf["unit:" + u]; return k === undefined ? esc(`unit:${u} ${what}`) : frameLink(k, `unit:${u} ${what}`); }
@@ -1307,10 +1318,9 @@ function nodeHistory(topic, id) {
   });
   return out;
 }
-function edgeHistory(topic, key) {
+function edgeHistory(key) {
   const out = [];
   PAGE.graphs.forEach((g, u) => {
-    if (g?.topic !== topic) return;
     if (g.removed_edges.some(e => keyOf(e) === key)) out.push(unitLink(u, "删除"));
     if (g.edges.some(e => keyOf(e) === key)) out.push(unitLink(u, "新建"));
   });
@@ -1373,13 +1383,21 @@ function frameGraph(record, header, reply, call, job) {
   const sent = new Map(), supplied = {...header?.graphs, ...header?.other_graphs};
   if (header?.graph) supplied[header.current_topic] = header.graph;
   for (const g of Object.values(supplied)) for (const e of g.edges ?? []) sent.set(keyOf(e), e);
-  const {standing, ...graphs} = record.graphs;
+  const {standing, system, ...graphs} = record.graphs;
   /* During a live call the header can already name a graph missing from the checkpoint. */
   for (const [topic, g] of Object.entries(supplied)) graphs[topic] ??= g;
-  const links = Object.values(graphs).flatMap(g => g.edges).concat(record.links);
+  const messages = {...system?.nodes};
+  for (const [id, message] of Object.entries(header?.system_messages ?? {}))
+    messages[id] ??= {type: "observation", ...message};
+  const links = Object.values(graphs).concat(system ?? []).flatMap(g => g.edges).concat(record.links);
+  /* The answer's own edges count too, or an edge the call has just named would have no start to be drawn from. */
+  const starts = new Set([...links, ...(Array.isArray(reply?.edges) ? reply.edges : [])].map(e => e?.from));
+  const linked = Object.entries(messages).filter(([id]) => starts.has(id));
+  graphs.system = {nodes: $("show-messages").checked ? Object.fromEntries(linked) : {}, edges: system?.edges ?? []};
   const reached = connectedRules(standing, links);
-  const hidden = showStanding(standing, reached);
-  graphs.standing = {nodes: Object.fromEntries(Object.entries(standing.nodes).filter(([id]) => reached.has(id))),
+  const hidden = [listConnected("standing", standing.nodes, reached),
+    listConnected("messages", messages, new Set(linked.map(([id]) => id)))];
+  graphs.standing = {nodes: Object.fromEntries(Object.entries(standing.nodes).filter(([id]) => $("show-standing").checked && reached.has(id))),
     edges: standing.edges.filter(e => reached.has(e.from))};
   function group(id, label) {
     if (groups.has(id)) return;
@@ -1413,19 +1431,21 @@ function frameGraph(record, header, reply, call, job) {
       classes: [classes, round !== undefined && !classes.includes("answer") ? "expanded" : "",
         classes.includes("answer") || record.freshEdges.has(keyOf(e)) ? "focus" : ""].join(" ")});
   }
-  function graphNodes(topic, nodes, edges) {
-    const done = new Set(edges.filter(e => e.relation === "satisfies").map(e => e.to));
-    const isDone = (id, n) => n.actor !== "system" && (n.status ? n.status === "已完成" : n.done_when_said || done.has(id));
+  const done = new Set(links.filter(e => e.relation === "satisfies").map(e => e.to));
+  const isDone = (id, n) => n.actor !== "system" && (n.status === "已完成" || n.done_when_said || done.has(id));
+  function graphNodes(topic, nodes) {
     const status = (id, n) => n.actor === "system" ? " · 常驻" :
       (n.type === "intent" || n.type === "aggregate") && !isDone(id, n) ? " · 待完成" : "";
     const nameOf = (id, n) => id + " · " + nodeKindName(n) + status(id, n);
     /* An empty compound node collapses to a small box that the layout lays over its neighbours. A topic a call has
        just opened has no nodes until its unit commits, and the topic answer already names it. */
     if (!Object.keys(nodes).length) return;
-    group("topic:" + topic, topic === "standing" ? "常驻规则" : `${topic} ${PAGE.topics[topic] ?? titles.get(topic) ?? ""}`);
-    for (const [id, n] of Object.entries(nodes))
+    group("topic:" + topic, topic === "standing" ? "常驻规则" : topic === "system" ? "系统消息" : `${topic} ${PAGE.topics[topic] ?? titles.get(topic) ?? ""}`);
+    for (const [id, n] of Object.entries(nodes)) {
+      const kind = topic === "system" ? "M" : kindOf(n);
       node(id, nameOf(id, n), n.label, nodeDetails(n), "topic:" + topic,
-        [candidates.has(id) ? "hot" : "", isDone(id, n) ? "done" : ""].join(" "), cssVar("--" + kindOf(n)), kindOf(n));
+        [candidates.has(id) ? "hot" : "", isDone(id, n) ? "done" : ""].join(" "), cssVar("--" + kind), kind);
+    }
   }
   /* An aggregate's observation names its aggregate in a field, not through an edge; the page draws that tie
      as the observation validating the expectation the aggregate's intent carries. */
@@ -1434,7 +1454,7 @@ function frameGraph(record, header, reply, call, job) {
       elements.push({group: "edges", data: {id: "owner:" + id, source: id, target: n.aggregate, label: "validates", evidence: ""}, classes: "owner"});
   }
 
-  for (const [topic, g] of Object.entries(graphs)) graphNodes(topic, g.nodes, g.edges);
+  for (const [topic, g] of Object.entries(graphs)) graphNodes(topic, g.nodes);
   for (const [i, n] of (header?.unit_intents ?? []).entries()) if (!present.has(n.id)) {
     group("group:unit", movedToNextPart(job) ? "当前单元的意图（移到下一块重新处理）" : "当前单元的意图（还没有登记进图谱）");
     node(n.id ?? "unit-intent:" + i, n.id ?? `意图 ${i + 1}`, n.text, JSON.stringify(n, null, 2), "group:unit", "pending", cssVar("--signal"));
@@ -1527,7 +1547,7 @@ function drawBench(f, job) {
   /* Before commit, a new unit can still change its topic and its ids. */
   const committed = !c || callsOf[c.subject].at(-1) === f.i;
   const committedTopic = committed && g ? g.topic ?? "未归属" : null;
-  const own = committedTopic ?? header?.current_topic;
+  const own = committedTopic ?? (job?.is_system_message ? "system" : header?.current_topic);
   const topic = own ?? lastTopic(unitsDone);
   const changes = committedTopic && (Object.keys(g.nodes).length || g.edges.length || g.removed.length || g.removed_edges.length) ? g : null;
   const graphs = graphsAfter(committedTopic ? k + 1 : Math.max(0, unitsDone));
@@ -1541,7 +1561,7 @@ function drawBench(f, job) {
     : k >= 0 && !g ? "这个单元还没有落盘，显示它开始前的图谱"
     : k >= 0 && !committed ? "本单元的改动在提交的那一帧画出，现在显示它开始前的图谱"
     : own ? "本单元不改动图谱" : "到这一帧为止的图谱";
-  $("gtitle").textContent = `图谱${graphCounts(elements, hidden)} · ${state}` +
+  $("gtitle").textContent = `图谱${graphCounts(elements, ...hidden)} · ${state}` +
     `${expanded ? `，橙色的 ${expanded} 条边是这次调用展开了依据的` : ""}${!answered ? "" : valid(c) ? "，绿色虚线是这次调用的回答" : `，红色虚线是这次调用${VERDICT_NAMES[c.verdict]}的回答`}`;
   /* A node opening or closing changes its height, which needs a new layout, so the open state is part of the shape. */
   const shape = JSON.stringify(elements.map(x => x.data.id + "@" + (x.data.parent ?? "") + (/\bopen\b/.test(x.classes ?? "") ? "@open" : "")).sort());
@@ -1826,7 +1846,7 @@ function graphSize(v) {
 const tokRows = calls.flatMap((c, i) => {
   if (c.tokens === null) return [];
   const h = headerOf(c), graph = h !== null && ("graph" in h || "graphs" in h || "standing" in h), t = c.tokens;
-  return [{c, i, graph, size: graph ? graphSize([h.graph, h.graphs, h.other_graphs, h.standing]) : 0, ...t, context: t.prompt + t.thinking + t.answer}];
+  return [{c, i, graph, size: graph ? graphSize([h.graph, h.graphs, h.other_graphs, h.standing]) + Object.keys(h.system_messages ?? {}).length : 0, ...t, context: t.prompt + t.thinking + t.answer}];
 });
 /* A run whose calls were sent under different caps draws only the highest; each call is still judged against its own. */
 const sentBudgets = tokRows.map(r => r.c.thinking_budget).filter(b => b !== null);

@@ -255,7 +255,7 @@ def _record_items(record: dict[str, Any], where: str, state: _ClaudeState) -> It
     """Suffixes keep multiple items of one kind independently addressable."""
     pushes = speeches = thoughts = 0
     for item in _record_items_as_written(record, where, state):
-        if isinstance(item, Observation) and item.origin != "tool_result":
+        if isinstance(item, Observation) and item.is_system_message:
             pushes += 1
             source = item.source
             if pushes > 1:

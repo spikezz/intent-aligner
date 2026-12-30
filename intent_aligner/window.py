@@ -131,9 +131,9 @@ class Digests:
 
     def result(self, item: Observation) -> ResultDigest | PushedDigest:
         """Look up the representation used by the window, evidence and call D."""
-        if item.tool_use_id is None:
+        if item.is_system_message:
             return self.pushed[item.source.uuid]
-        return self.results[item.tool_use_id]
+        return self.results[item.digest_key]
 
     def add(self, digest: Digest) -> None:
         """File `digest` under its kind."""
@@ -364,7 +364,7 @@ def is_tool_record(item: Item) -> bool:
 
 
 def _is_tool_result(item: Item) -> bool:
-    return isinstance(item, Observation) and item.tool_use_id is not None
+    return isinstance(item, Observation) and not item.is_system_message
 
 
 def window_start(items: Sequence[Item], low: int, rounds: int) -> int:

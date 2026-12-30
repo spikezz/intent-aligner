@@ -128,6 +128,10 @@ class UnitRef(BaseModel):
     tool_use_id: str | None = None
     chars: tuple[int, int] | None = None
 
+    @property
+    def is_system_message(self) -> bool:
+        return self.kind == "observation" and self.tool_use_id is None
+
 
 class UnitIntent(BaseModel):
     """One intent of a unit under its registry id, with how it shows up in the unit.
@@ -172,14 +176,15 @@ class NewAggregateObservation(BaseModel):
 
 
 class Assignment(BaseModel):
-    """One line of assignments.jsonl. Rules and unassigned units have no topic.
+    """One line of assignments.jsonl. Rules, system messages and failed assignments have no topic.
 
     `new_title` is set on the unit that opened its topic. `review_reason` says why a
     unit failed. `capped_reviews` records reasons to check a retained answer, including
     thinking caps, round limits and unsuccessful checks or expansion rounds.
     `attempts` counts call T's calls and is 0 when none was made.
     `edges` are the edges this unit set up, their spans filled in when the stores are
-    folded. `observations` holds the standalone node for a push or failed result.
+    folded. A system message can reach several topics with its edges.
+    `observations` holds one node for a system message or a failed tool result.
     `aggregate_observations` update the nodes of a tool result's aggregates,
     and `tool_result` is the text paired with its call. `placeholder` marks a whole
     speech or rule section without intents.
@@ -187,7 +192,7 @@ class Assignment(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    format: Literal["standing-v1"] = "standing-v1"
+    format: Literal["system-messages-v1"] = "system-messages-v1"
     unit: UnitRef
     topic: str | None
     new_title: str | None = None
@@ -207,7 +212,7 @@ def load_assignments(path: Path, *, snapshot: bool = False) -> list[Assignment]:
     """A run without a checkpoint has no committed units."""
     records = list(_records(path, Assignment, snapshot))
     if any("format" not in record.model_fields_set for record in records):
-        raise SavedRunMismatch(str(path), "old run without the standing store format")
+        raise SavedRunMismatch(str(path), "old run without assignment format system-messages-v1")
     return records
 
 
@@ -274,7 +279,7 @@ def walk_so_far(
         if isinstance(item, AIThinking) and item.source.uuid not in digests.thinking:
             break
         if isinstance(item, Observation):
-            available = digests.pushed if item.tool_use_id is None else digests.results
+            available = digests.pushed if item.is_system_message else digests.results
             if item.digest_key not in available:
                 break
         stop += 1
@@ -303,7 +308,6 @@ def unit_ref(unit: Unit) -> UnitRef:
 
 
 def _check_observation(record: Assignment, calls: dict[str, Assignment]) -> None:
-    call_id = record.unit.tool_use_id
     failed = record.review_reason is not None
     if record.needs_review != bool(failed or record.capped_reviews):
         raise ValueError(
@@ -311,10 +315,15 @@ def _check_observation(record: Assignment, calls: dict[str, Assignment]) -> None
         )
     if record.intents or (failed and record.edges):
         raise ValueError("observation has intents or an invalid failure record")
-    if record.topic is None and not failed:
-        raise ValueError("an unassigned observation requires a review reason")
     groups: list[str] = []
-    if call_id is not None:
+    if record.unit.is_system_message:
+        if record.topic is not None or record.new_title is not None or record.attempts:
+            raise ValueError("system messages cannot have a topic, title or T attempts")
+    else:
+        if record.topic is None and not failed:
+            raise ValueError("an unassigned observation requires a review reason")
+        call_id = record.unit.tool_use_id
+        assert call_id is not None
         call = calls.get(call_id)
         if call is None or call.topic != record.topic:
             raise ValueError(f"result topic {record.topic} has no matching call {call_id}")
@@ -325,7 +334,7 @@ def _check_observation(record: Assignment, calls: dict[str, Assignment]) -> None
         raise ValueError(
             f"tool_result present={record.tool_result is not None} for groups {groups}"
         )
-    count = int(call_id is None or failed)
+    count = int(record.unit.is_system_message or failed)
     expected = [] if failed else groups
     actual = [obs.aggregate for obs in record.aggregate_observations]
     if len(record.observations) != count or actual != expected:
@@ -363,7 +372,7 @@ def paired(
                 or record.edges
             ):
                 raise ValueError("standing rules cannot have a topic, T attempts or call edges")
-            if record.topic is None and not rule and record.edges:
+            if record.topic is None and not ref.is_system_message and record.edges:
                 raise ValueError("unassigned unit cannot have edges")
             sources = {i.aggregate or i.id for i in record.intents}
             for edge in record.edges:

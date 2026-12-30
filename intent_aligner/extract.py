@@ -1,8 +1,8 @@
 """The main loop of trajectory extraction: the pointer, call T, the intents and the stores.
 
 The pointer visits user and AI speech and standing system rules one segment at
-a time. Call T picks a topic for acting units and pushes. Tool results inherit
-their call's topic. Rules enter the standing registry without a topic.
+a time. Call T picks a topic for acting units. Tool results inherit their call's
+topic. Rules and system messages each have a separate store outside the topics.
 
 A unit on the intent path then gets its intents: a text segment's from segmentation,
 a tool call's from level-1 compression, an interruption, rejection or correction's
@@ -11,7 +11,7 @@ intents against the registry entries of the same actor; call G files each tool-c
 an aggregate, the only form tool calls take in the graph, and call L matches it
 against that aggregate's tool-call intents, so a repeated one keeps its id. The code gives new nodes
 global ids. Rule spans go into the standing store, all other spans into topic stores.
-Call C links the acting unit's intents to the topic's nodes. Call S links them to
+Call C links the acting unit's intents to topic nodes and system messages. Call S links them to
 standing rules. Rules skip both. An observation goes to call D. A tool result is paired with its call outside the graph and updates the observation
 node of the call's aggregate, one node per aggregate. Every pushed observation gets a node, with or without edges.
 Call D judges outcomes only for non-standing intents and aggregates.
@@ -28,12 +28,13 @@ A run writes these files under --out:
                            with their ids; a rerun resumes after the last line
     tool_compressions.jsonl  one line per passage that replaced tool records of the window
     standing.yaml          all registered rules, their spans and links to each other
+    system_messages.yaml   system messages in arrival order
     topics.yaml            the topic list (format in docs/public/storage.md)
     topics/<id>.yaml       one store per topic; topics/unassigned.yaml for failed assignments
     run.log                new topics, intentless speeches or rule sections and needs_review units
 
 topics.yaml and the stores are rebuilt from assignments.jsonl and the standing
-registry at the start of the part.
+registry at the start of the part. System messages stay in their own part.
 
 Usage: python -m intent_aligner.extract MERGED.jsonl --digests DIGESTS.jsonl
            --segments SEGMENTS.jsonl --backend codex --model gpt-6.1-sol
@@ -151,7 +152,6 @@ from intent_aligner.store import (
     Graph,
     IntentNode,
     ObservationNode,
-    ObservationSource,
     SpanIntent,
     Stores,
     completed,
@@ -237,7 +237,7 @@ T_SCHEMA = {
     "additionalProperties": False,
 }
 
-_GRAPH_NODES = "nodes 是已有节点（intent 是用户或 AI 的意图，actor 说明是谁，aggregate 是工具操作的意图聚合，observation 是环境推送的观测，aggregate_observation 是一个聚合到目前为止的观测）"
+_GRAPH_NODES = "nodes 是已有节点（intent 是用户或 AI 的意图，actor 说明是谁，aggregate 是工具操作的意图聚合，observation 是处理失败的工具结果，aggregate_observation 是一个聚合到目前为止的观测）"
 
 _A_TASK = "判断用户的一个信号表达了什么意图"
 
@@ -395,12 +395,12 @@ B_SCHEMA = {
     "additionalProperties": False,
 }
 
-_C_TASK = "判断对话里一个单元的意图和这个 topic 的其他节点之间有什么关系"
+_C_TASK = "判断对话里一个单元的意图和同一 topic 的其他节点或系统消息之间有什么关系"
 
 _C_INTRO = ""
 
 _C_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个单元所属的 topic；unit 是这个单元的类型、发出者和时间；graph 是这个 topic 的意图图谱，{_GRAPH_NODES}，edges 是已有的边；unit_intents 是这个单元的意图或聚合（编号和文本）；candidates 是可以连接的图谱节点编号；relations 是可以使用的关系，from 和 to 说明两端的节点种类，intent 指用户或 AI 的意图或聚合。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个单元所属的 topic；unit 是这个单元的类型、发出者和时间；graph 是这个 topic 的意图图谱，{_GRAPH_NODES}，edges 是已有的边；unit_intents 是这个单元的意图或聚合（编号和文本）；candidates 是可以连接的节点编号；relations 是可以使用的关系，from 和 to 说明两端的节点种类，intent 指用户或 AI 的意图或聚合，observation 包括系统消息和图谱中的两种观测。{EVIDENCE_NOTE}
 
 <此前的对话> 是这个单元之前的对话。<当前单元> 是这个单元：发言段落给出整次发言，用 <当前段落> 和 </当前段落> 标出这一段；工具调用给出它的意图和操作对象的概括。"""
 
@@ -496,7 +496,7 @@ _D_TASK = "判断环境返回的一个观测对已有的意图有什么影响"
 _D_INTRO = ""
 
 _D_CONTEXT = f"""\
-<header> 是结构化的信息：topics 是已经登记的 topic 列表；current_topic 是这个观测所属的 topic；unit 是这个观测的类型和时间；graph 是这个 topic 的意图图谱；candidates 是可以回答的意图或聚合编号；relations 是可以使用的关系。{EVIDENCE_NOTE}
+<header> 是结构化的信息：topics 是已经登记的 topic 列表；unit 是这个观测的类型和时间；candidates 是可以回答的意图或聚合编号；relations 是可以使用的关系。工具结果沿用工具调用的 current_topic，graph 是这个 topic 的意图图谱。观测是系统消息时，graphs 按编号列出所有 topic 的意图图谱。{EVIDENCE_NOTE}
 
 <此前的对话> 是这个观测之前的对话。<当前单元> 是这个观测。"""
 
@@ -767,7 +767,7 @@ def extract_units(
             if isinstance(step.unit, TextSegment):
                 window.capped_reviews.extend(step.unit.segment.capped_reviews)
             CALL_SUBJECT.set(f"unit:{position}")
-            if ref.kind == "system_segment":
+            if ref.kind == "system_segment" or ref.is_system_message:
                 record = Assignment(unit=ref, topic=None, attempts=0)
             else:
                 record = _assign(step, ref, context, window, call_topics, asks.topic)
@@ -819,7 +819,7 @@ def extract_units(
 
 
 def _prompt_graphs(stores: Stores) -> Iterator[tuple[str, Graph]]:
-    """Topic stores keep links to rules whose nodes live outside the topic."""
+    """Hide rule targets while retaining edges from system messages."""
     for topic, store in stores.stores.items():
         if topic is None:
             continue
@@ -828,11 +828,26 @@ def _prompt_graphs(stores: Stores) -> Iterator[tuple[str, Graph]]:
         yield topic, graph.model_copy(update={"edges": edges})
 
 
-def _graphs(stores: Stores, expanded: Mapping[str, int]) -> dict[str, object]:
-    return {
+def _graph_fields(
+    stores: Stores, expanded: Mapping[str, int], current: str | None = None
+) -> dict[str, object]:
+    graphs = {
         topic: graph_with_status(graph, stores.evidence_ids, expanded, stores.resolve)
         for topic, graph in _prompt_graphs(stores)
     }
+    fields: dict[str, object] = {}
+    if current is None:
+        fields["graphs"] = graphs
+    else:
+        fields.update(current_topic=current, graph=graphs.pop(current))
+        if graphs:
+            fields["other_graphs"] = graphs
+    if stores.system_messages:
+        fields["system_messages"] = {
+            key: {"origin": node.origin, "label": node.label}
+            for key, node in stores.system_messages.items()
+        }
+    return fields
 
 
 def _visible_evidence(stores: Stores) -> set[str]:
@@ -902,7 +917,7 @@ class _ToolRecords:
                 # A verbatim push in both the window and an expansion has one address.
                 verbatim = (
                     isinstance(item, Observation)
-                    and item.tool_use_id is None
+                    and item.is_system_message
                     and self.digests.result(item).summaries == [text]
                 )
                 sources.append(SourceText(index, "d" if verbatim else "r", cut, begin))
@@ -920,10 +935,11 @@ def _tool_records(index: int, context: _Context) -> _ToolRecords:
             by_tool.setdefault(item.tool_use_id, []).append(position)
         elif isinstance(item, Observation):
             by_source.setdefault((item.source.uuid, item.tool_use_id), position)
-            if item.tool_use_id is not None:
-                by_tool.setdefault(item.tool_use_id, []).append(position)
+            if not item.is_system_message:
+                by_tool.setdefault(item.digest_key, []).append(position)
     listed: dict[str, tuple[int, ...]] = {}
     raw: dict[str, tuple[int, int]] = {}
+    standalone = context.stores.system_messages.copy()
     for topic, store in context.stores.stores.items():
         if topic is None:
             continue
@@ -935,9 +951,11 @@ def _tool_records(index: int, context: _Context) -> _ToolRecords:
                     listed[node_id] = tuple(records)
                     raw.update({f"X{p}": (p, 1) for p in records})
             elif isinstance(node, ObservationNode):
-                found = by_source.get((node.source.uuid, node.source.tool_use_id))
-                if found is not None:
-                    raw[node_id] = (found, 1)
+                standalone[node_id] = node
+    for node_id, observation in standalone.items():
+        found = by_source.get((observation.source.uuid, observation.source.tool_use_id))
+        if found is not None:
+            raw[node_id] = (found, 1)
     for record, _ in list(raw.values()):
         pages = _pages(raw_text(context.items[record]))
         raw.update({f"X{record}.{n}": (record, n) for n in range(2, pages + 1)})
@@ -959,7 +977,9 @@ def header_block(header: dict[str, object]) -> str:
 
 
 # The header fields whose members each take a line; each topic map holds one graph per member.
-_SPREAD_KEYS = frozenset({"topics", "graphs", "other_graphs", "graph", "nodes", "edges"})
+_SPREAD_KEYS = frozenset(
+    {"topics", "graphs", "other_graphs", "graph", "nodes", "edges", "system_messages"}
+)
 
 
 def _spread(value: object, key: str) -> str:
@@ -1025,7 +1045,7 @@ def _make_segment(
         header = ""
         if records is not None:
             header = _with_records(
-                header_block({"graphs": _graphs(context.stores, expanded)}),
+                header_block(_graph_fields(context.stores, expanded)),
                 records.shown(expanded)[0],
             )
 
@@ -1255,7 +1275,8 @@ def _assign(
     ask: Reviewable,
 ) -> Assignment:
     unit = step.unit
-    if isinstance(unit, Observation) and unit.tool_use_id is not None:
+    if isinstance(unit, Observation):
+        assert unit.tool_use_id is not None
         return Assignment(unit=ref, topic=call_topics[unit.tool_use_id], attempts=0)
 
     def head(expanded: Mapping[str, int]) -> str:
@@ -1263,7 +1284,7 @@ def _assign(
             unit,
             context.topics,
             {
-                "graphs": _graphs(context.stores, expanded),
+                **_graph_fields(context.stores, expanded),
                 "unit_intents": (
                     [intent.model_dump() for intent in unit.segment.intents]
                     if isinstance(unit, TextSegment)
@@ -1777,7 +1798,7 @@ def _relate(
     asks: Asks,
     stores: Stores,
 ) -> Assignment:
-    """Call C: connect this unit to the other nodes in its topic.
+    """Call C: connect this unit to other nodes in its topic and to system messages.
 
     A tool call filed under an aggregate that already has a node is asked only for what
     this step adds (C_STEP_SYSTEM_PROMPT).
@@ -1790,7 +1811,7 @@ def _relate(
     topic = record.topic
     assert topic is not None
     unit_nodes = _unit_nodes(record, topic, stores)
-    known = stores.topic_nodes(topic)
+    known = {**stores.topic_nodes(topic), **stores.system_messages}
     if isinstance(step.unit, ToolCall) and set(unit_nodes) <= set(known):
         system, ask = C_STEP_SYSTEM_PROMPT, asks.step_relation
     else:
@@ -2031,7 +2052,7 @@ def _observe(
     shown = displayed_source(step.index, unit, context.digests)[1]
     known_text = shown.text
     evidence = (Address(step.index, shown.source, 0, len(known_text)),)
-    aggregates = stores.aggregates_of(unit.tool_use_id) if unit.tool_use_id is not None else []
+    aggregates = [] if unit.is_system_message else stores.aggregates_of(unit.digest_key)
     if record.topic is not None and aggregates:
         record = record.model_copy(update={"tool_result": known_text})
 
@@ -2046,15 +2067,15 @@ def _observe(
     if review is not None:
         window.capped_reviews.append(f"level-1 compression: {review}")
     topic = record.topic
-    if topic is None:
-        return failed(record.review_reason or "The tool call that produced this has no topic.")
-    if record.new_title is not None:
-        stores.open_topic(topic)
+    if topic is None and not unit.is_system_message:
+        return failed("The tool call that produced this has no topic.")
     if not known_text.strip():
         return failed("The observation has no text to cite.")
     candidates = [
         i
-        for i, n in stores.topic_nodes(topic).items()
+        for key, store in stores.stores.items()
+        if key is not None and (topic is None or key == topic)
+        for i, n in store.meta.graph.nodes.items()
         if isinstance(n, AggregateNode) or (isinstance(n, IntentNode) and n.actor != "system")
     ]
 
@@ -2086,7 +2107,7 @@ def _observe(
             return f"call D gave no valid answer in {CALL_ATTEMPTS} attempts: {result.failure}"
         return result.answer
 
-    if unit.tool_use_id is None:
+    if unit.is_system_message:
         judged = judge(D_SUMMARY_SYSTEM_PROMPT, asks.outcome_summary, True, {})
         if isinstance(judged, str):
             return failed(judged)
@@ -2096,6 +2117,7 @@ def _observe(
         edges = _outcome_edges(node_id, judged, evidence, {})
         return record.model_copy(update={"edges": edges, "observations": [built]})
 
+    assert topic is not None
     if not aggregates:
         return failed("The tool call that produced this has no aggregate to file it under.")
     updated: list[NewAggregateObservation] = []
@@ -2157,11 +2179,14 @@ def into_stores(stores: Stores, step: _Step, record: Assignment) -> None:
         stores.open_topic(topic)
     if isinstance(unit, Observation):
         for observation in record.observations:
-            source = ObservationSource(uuid=unit.source.uuid, tool_use_id=unit.tool_use_id)
-            origin = "system" if unit.origin == "tool_result" else unit.origin
-            stores.add_observation(
-                topic, observation.id, observation.label, source, origin, review=review
-            )
+            stores.add_observation(topic, observation.id, observation.label, unit, review=review)
+        if unit.is_system_message:
+            by_topic: dict[str, list[Edge]] = {}
+            for edge in record.edges:
+                by_topic.setdefault(stores.topic_of(edge.to), []).append(edge)
+            for target_topic, edges in by_topic.items():
+                stores.add_edges(target_topic, edges)
+            return
         if record.tool_result is not None:
             assert topic is not None and unit.tool_use_id is not None
             stores.add_tool_pair(topic, unit.tool_use_id, record.tool_result)
@@ -2236,17 +2261,13 @@ def _via(edge: Edge, record: Assignment, stepped: set[str]) -> list[str] | None:
 def _graph_header(
     step: _Step,
     context: _Context,
-    topic: str,
+    topic: str | None,
     stores: Stores,
     expanded: Mapping[str, int],
     candidates: Sequence[str] | None = None,
     more: dict[str, object] | None = None,
 ) -> str:
-    """The current graph and candidates, with other topics visible for context."""
-    graphs = _graphs(stores, expanded)
-    extra: dict[str, object] = {"current_topic": topic, "graph": graphs.pop(topic)}
-    if graphs:
-        extra["other_graphs"] = graphs
+    extra = _graph_fields(stores, expanded, topic)
     if candidates is not None:
         extra["candidates"] = candidates
     extra.update(more or {})
@@ -2344,6 +2365,14 @@ def write_topic_files(out: Path, topics: Sequence[TopicEntry], stores: Stores) -
     write_evidence(out / EVIDENCE_FILE, stores)
 
 
+def _place(assignment: Assignment) -> str:
+    if assignment.unit.is_system_message:
+        return "system messages"
+    if assignment.unit.kind == "system_segment":
+        return "standing"
+    return assignment.topic or "unassigned"
+
+
 def log_lines(assignment: Assignment) -> list[str]:
     """The run.log lines for `assignment`; empty when it is not worth a human's look."""
     unit = assignment.unit
@@ -2356,7 +2385,7 @@ def log_lines(assignment: Assignment) -> list[str]:
     if assignment.placeholder:
         source = "rule section" if unit.kind == "system_segment" else "speech"
         lines.append(f"whole {source} has no intent, placeholder span: {where}")
-    place = "standing" if unit.kind == "system_segment" else assignment.topic or "unassigned"
+    place = _place(assignment)
     if assignment.review_reason is not None:
         lines.append(f"needs_review in {place}: {where}: {assignment.review_reason}")
     for reason in assignment.capped_reviews:
@@ -2524,7 +2553,7 @@ def _run_part(args: argparse.Namespace, merged: Path, out: Path, segments: Path)
                     log.write(line + "\n")
                     log.flush()
                     print(line, file=sys.stderr, flush=True)
-                place = "standing" if assignment.unit.kind == "system_segment" else assignment.topic
+                place = _place(assignment)
                 print(f"{position}: {assignment.unit.kind} -> {place}", flush=True)
                 position += 1
 
@@ -2545,7 +2574,7 @@ def _cut_index(items: Sequence[Item], index: int) -> int:
     results = {
         item.tool_use_id: i
         for i, item in enumerate(items)
-        if isinstance(item, Observation) and item.tool_use_id is not None
+        if isinstance(item, Observation) and not item.is_system_message
     }
     for i in range(cut - 1, -1, -1):
         call = items[i]

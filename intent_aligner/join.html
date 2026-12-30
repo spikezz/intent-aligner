@@ -7,17 +7,17 @@
 <style>
 :root {
   --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #d9d9d4; --signal: #0b6e8a;
-  --I: #4656b8; --A: #0f7d6b; --S: #9136a6; --G: #a86a00; --O: #b3322a; --earlier: #eef2fb; --later: #fbf1e6;
+  --I: #4656b8; --A: #0f7d6b; --S: #9136a6; --G: #a86a00; --O: #b3322a; --M: #1e293b; --earlier: #eef2fb; --later: #fbf1e6;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f98; --line: #3a3a36; --signal: #4dbcd8;
-    --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75; --earlier: #1d2433; --later: #33281b;
+    --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75; --M: #f1f5f9; --earlier: #1d2433; --later: #33281b;
   }
 }
 :root[data-theme="dark"] {
   --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f98; --line: #3a3a36; --signal: #4dbcd8;
-  --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75; --earlier: #1d2433; --later: #33281b;
+  --I: #99a6f2; --A: #5fd0b5; --S: #e3a2f5; --G: #e6ac4b; --O: #ef7f75; --M: #f1f5f9; --earlier: #1d2433; --later: #33281b;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 system-ui, "Noto Sans CJK SC", sans-serif; }
@@ -35,6 +35,7 @@ header h1 { font-size: 17px; margin: 0 0 4px; }
 #fnote { color: var(--muted); font-size: 13px; margin-top: 4px; max-width: 120ch; }
 #bench { height: 75vh; min-height: 320px; margin-top: 6px; border: 1px solid var(--line); border-radius: 4px; resize: vertical; overflow: hidden; }
 #gnote { font-size: 12px; color: var(--muted); margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.show { font-size: 12px; white-space: nowrap; }
 #seam[hidden] { display: none; }
 #seam h2 { font-size: 14px; margin: 0 0 8px; }
 .entry { border: 1px solid var(--line); border-radius: 4px; padding: 6px 10px; margin-top: 6px; }
@@ -56,8 +57,9 @@ header h1 { font-size: 17px; margin: 0 0 4px; }
 </div>
 <div class="wrap">
   <section class="box"><div id="ftitle"></div><div id="fnote"></div></section>
-  <section class="box"><strong id="gtitle"></strong><div id="bench"></div><div id="gnote"></div>
+  <section class="box"><strong id="gtitle"></strong> <label class="show"><input type="checkbox" id="show-standing" checked>显示常驻规则</label><label class="show"><input type="checkbox" id="show-messages" checked>显示系统消息</label><div id="bench"></div><div id="gnote"></div>
     <details><summary>全部常驻规则</summary><ul id="standing"></ul></details>
+    <details><summary>全部系统消息</summary><ul id="messages"></ul></details>
   </section>
   <section class="box" id="seam" hidden></section>
 </div>
@@ -90,8 +92,8 @@ function clip(text) {
   if (lines.length > LINES) { lines.length = LINES; lines[LINES - 1] = lines[LINES - 1].slice(0, -1) + "…"; }
   return lines;
 }
-function leaf(id, parent, title, n, full, key) {
-  const kind = kindOf(n), lines = clip(n.label ?? "");
+function leaf(id, parent, title, n, full, key, kind = kindOf(n)) {
+  const lines = clip(n.label ?? "");
   return {group: "nodes", data: {id, parent, kind, color: cssVar("--" + kind),
     label: `${title} · ${nodeKindName(n)}\n${lines.join("\n")}`, h: 2 * PAD + LINE_PX * (lines.length + 1), full}, classes: "leaf " + key};
 }
@@ -100,8 +102,9 @@ function link(e, source, target, key) {
   return {group: "edges", data: {id: `${source}->${target}:${e.relation}`, source, target, label: e.relation,
     full: `${e.from} ${e.relation} ${e.to}${via}\n依据原文：${e.quote ?? ""}`}, classes: key};
 }
+let unconnected = [];
 function joinedElements() {
-  const elements = [], standing = {nodes: {}, edges: []}, links = [], ruleEdges = new Map();
+  const elements = [], standing = {nodes: {}, edges: []}, links = [], ruleEdges = new Map(), allMessages = {}, linkedMessages = new Set();
   for (const [key, name] of BLOCKS) {
     const block = PAGE[key], at = id => `${key}:${id}`, rules = {};
     for (const [id, n] of Object.entries(block.standing.nodes)) {
@@ -116,8 +119,18 @@ function joinedElements() {
       ruleEdges.set(item.data.id, item);
       standing.edges.push({from: rules[e.from], to: rules[e.to]});
     }
-    if (!Object.keys(block.topics).length) continue;
+    const starts = new Set(Object.values(block.topics).flatMap(g => g.edges).map(e => e.from));
+    const messages = Object.entries(block.system_messages).filter(([id]) => starts.has(id));
+    for (const [id, n] of Object.entries(block.system_messages)) allMessages[at(id)] = {...n, id: `${name}的 ${id}`};
+    for (const [id] of messages) linkedMessages.add(at(id));
+    if (!Object.keys(block.topics).length && !messages.length) continue;
     elements.push({group: "nodes", data: {id: key, label: `${name} · 第 ${block.first_item}–${block.last_item} 项`}, classes: "block " + key});
+    if (messages.length) {
+      const box = at("system");
+      elements.push({group: "nodes", data: {id: box, parent: key, label: "系统消息"}, classes: "topic " + key});
+      for (const [id, n] of messages)
+        elements.push(leaf(at(id), box, id, n, `${name}的 ${id}（${nodeKindName(n)}）\n${nodeDetails(n)}`, key, "M"));
+    }
     for (const [topic, g] of Object.entries(block.topics)) {
       const box = at("topic:" + topic);
       elements.push({group: "nodes", data: {id: box, parent: key, label: `${topic} ${g.title}`, full: `${name}的 ${topic}：${g.title}`}, classes: "topic " + key});
@@ -142,8 +155,16 @@ function joinedElements() {
       elements.push(leaf(id, "standing", n.id, n, [n.id, n.label, n.name, n.heading].join("\n"), "standing"));
     for (const item of ruleEdges.values()) if (reached.has(item.data.source)) elements.push(item);
   }
-  $("gtitle").textContent = "图谱" + graphCounts(elements, showStanding(standing, reached));
+  unconnected = [listConnected("standing", standing.nodes, reached), listConnected("messages", allMessages, linkedMessages)];
   return elements;
+}
+/* Removed elements keep their positions, so the viewer's drags survive the switch. */
+let hiddenBoxes = null;
+function showBoxes() {
+  hiddenBoxes?.restore();
+  hiddenBoxes = cy.nodes().filter(n => n.id() === "standing" ? !$("show-standing").checked
+    : n.isParent() && n.data("label") === "系统消息" && !$("show-messages").checked).remove();
+  $("gtitle").textContent = "图谱" + graphCounts(cy.elements().jsons(), ...unconnected);
 }
 
 function graphStyle() {
@@ -191,6 +212,7 @@ cy.on("dbltap", "node.leaf", e => {
   layoutBlocks();
   cy.animate({center: {eles: n}}, {duration: reduced ? 0 : 400});
 });
+for (const id of ["show-standing", "show-messages"]) $(id).onchange = e => { e.target.blur(); showBoxes(); };
 $("relayout").onclick = () => {
   record();
   focus = {}; saveFocus();
@@ -217,6 +239,8 @@ function layoutBlock(key, left) {
   return cy.getElementById(key).length ? cy.getElementById(key).boundingBox().x2 : left - BLOCK_GAP;
 }
 function layoutBlocks() {
+  /* Hidden boxes keep their room, or they would come back on top of their neighbours. */
+  hiddenBoxes?.restore();
   /* Removing data does not make Cytoscape restyle, so an edge that bowed under the last focus would keep its curve. */
   cy.edges().removeData("bow").updateStyle();
   const right = layoutBlock("later", layoutBlock("earlier", 0) + BLOCK_GAP);
@@ -226,6 +250,7 @@ function layoutBlocks() {
     const b = kids.boundingBox();
     kids.shift({x: (right - b.w) / 2 - b.x1, y: -TOPIC_GAP - b.y2});
   }
+  showBoxes();
 }
 
 let current = 0, timer = null;
@@ -255,9 +280,8 @@ function drawSeam(entries) {
   $("seam").hidden = !entries.length;
   if (!entries.length) return;
   $("seam").innerHTML = `<h2>接点窗口（${entries.length} 项）</h2>` + entries.map(e => {
-    const topics = e.in_block
-      ? e.topics.map(t => `${t} ${PAGE[e.block].topics[t]?.title ?? ""}`).join("；") || "块内上下文"
-      : "不是这一块的单元";
+    const topics = !e.in_block ? "不是这一块的单元" : e.is_system_message ? "系统消息"
+      : e.topics.map(t => t === "unassigned" ? "未归属" : `${t} ${PAGE[e.block].topics[t]?.title ?? ""}`).join("；") || "块内上下文";
     return `<div class="entry ${e.block}"><div class="tag">${BLOCK_NAMES[e.block]} · ${esc(PAGE[e.block].session)} 第 ${e.item} 项 · ${esc(topics)}</div><div class="text">${esc(e.text)}</div></div>`;
   }).join("");
 }

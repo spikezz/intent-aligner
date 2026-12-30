@@ -157,6 +157,7 @@ def test_connected_components_are_derived_for_every_topic_and_on_resume(tmp_path
 def test_only_s_and_rule_b_see_registered_rules_after_a_link(tmp_path: Path) -> None:
     items: list[Item] = [
         rule("r", "PrivateRule SpareRule"),
+        _pushed("push"),
         _user("a", "One"),
         rule("d", "DetailRule"),
         _user("b", "Two"),
@@ -166,7 +167,6 @@ def test_only_s_and_rule_b_see_registered_rules_after_a_link(tmp_path: Path) -> 
         REJECTION,
         tool("c2"),
         _result("c2"),
-        _pushed("push"),
         _user("f", "Four"),
     ]
     digests = attrs.evolve(FULL, pushed={"push": PushedDigest(uuid="push", summaries=["Notice"])})
@@ -182,7 +182,7 @@ def test_only_s_and_rule_b_see_registered_rules_after_a_link(tmp_path: Path) -> 
 
     def expand(prompt: str) -> str:
         # Request the hidden links as well as a local edge and a tool record.
-        return '{"need":["E001","E002","E003","O001"]}'
+        return '{"need":["E001","E002","E003","O002"]}'
 
     def model(name: str, ask: Ask) -> Reviewable:
         return Reviewable(ask=capture(name, ask), review=capture("review_" + name, _confirm))
@@ -237,6 +237,12 @@ def test_only_s_and_rule_b_see_registered_rules_after_a_link(tmp_path: Path) -> 
     for name, calls in prompts.items():
         role = name.removeprefix("review_")
         for prompt in calls:
+            if role in {"S", "rule_registry", "rule_segment", "outcome_summary"}:
+                assert "system_messages" not in prompt
+            else:
+                assert _header(prompt)["system_messages"] == {
+                    "O001": {"origin": "system", "label": "概括"}
+                }
             if role in {"S", "rule_registry"}:
                 assert "R001" in prompt and "PrivateRule" in prompt
             else:
@@ -249,10 +255,10 @@ def test_only_s_and_rule_b_see_registered_rules_after_a_link(tmp_path: Path) -> 
                 if role != "rule_segment":
                     assert "DetailRule" not in prompt
     assert extract._visible_evidence(stores) == {"E003"}
-    assert "X5【AI 的工具调用】" in prompts["C"][-1]
+    assert "X6【AI 的工具调用】" in prompts["C"][-1]
     graph = _header(prompts["C"][-1])["graph"]
     assert isinstance(graph, dict)
-    assert set(graph["nodes"]) == {"I001", "I002", "I003", "G001", "O001", "O002"}
+    assert set(graph["nodes"]) == {"I001", "I002", "I003", "G001", "O002"}
     (edge,) = graph["edges"]
     assert (edge["from"], edge["to"], edge["evidence"], edge["expanded_round"]) == (
         "I002",

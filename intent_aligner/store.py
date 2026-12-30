@@ -1,4 +1,4 @@
-"""Topic and standing store files and the builder that fills them as the pointer walks.
+"""Topic, rule and system message stores built as the pointer walks.
 
 The YAML shape is the one docs/public/storage.md defines; the models below are
 that shape, and the synthetic files in examples/ load through them. The builder
@@ -21,6 +21,7 @@ from intent_aligner.evidence import Address, Pointers
 from intent_aligner.units import (
     Actor,
     Item,
+    Observation,
     PushedOrigin,
     Segmentable,
     Speech,
@@ -33,6 +34,7 @@ from intent_aligner.window import Digests, ToolCompression, resolve_address
 STORE_HEADER = "# 结构和填写规则见 docs/public/storage.md（路径相对于工具根目录）\n"
 UNASSIGNED_FILE = "unassigned.yaml"
 STANDING_FILE = "standing.yaml"
+SYSTEM_MESSAGES_FILE = "system_messages.yaml"
 EVIDENCE_FILE = "evidence.jsonl"
 
 Relation = Literal["serves", "satisfies", "blocks", "triggers", "responds"]
@@ -110,7 +112,7 @@ Node = Annotated[
 
 
 class Edge(BaseModel):
-    """A relation within a topic, to a standing rule, or between two rules.
+    """A topic relation, a link from a system message or a link to a standing rule.
 
     `span` is the span that set it up; satisfies and blocks come from an observation,
     which has no span, so theirs is None. `via` lists the tool-call intents of the one
@@ -224,8 +226,15 @@ def _rule(node: Node) -> bool:
     return isinstance(node, IntentNode) and node.actor == "system"
 
 
-def _check_edge(meta: Meta, edge: Edge, standing: Graph | None = None) -> None:
+def _check_edge(
+    meta: Meta,
+    edge: Edge,
+    standing: Graph | None = None,
+    system_messages: Mapping[str, ObservationNode] | None = None,
+) -> None:
     source, target = (meta.graph.nodes.get(i) for i in (edge.from_, edge.to))
+    if source is None and system_messages is not None:
+        source = system_messages.get(edge.from_)
     if target is None and standing is not None:
         target = standing.nodes.get(edge.to)
     where = f"{meta.topic}: {edge.from_} {edge.relation} {edge.to}"
@@ -525,6 +534,7 @@ class Stores:
     merged_file: str
     items: Sequence[Item]
     standing: StandingStore = attrs.field(factory=lambda: StandingStore(graph=Graph(), spans=[]))
+    system_messages: dict[str, ObservationNode] = attrs.field(factory=dict)
     stores: dict[str | None, TopicStore] = attrs.field(factory=dict)
     intents: int = 0
     aggregates: int = 0
@@ -621,6 +631,7 @@ class Stores:
         return attrs.evolve(
             self,
             stores=self.stores.copy(),
+            system_messages=self.system_messages.copy(),
             evidence_ids=self.evidence_ids.copy(),
             calls=self._calls.copy(),
         )
@@ -632,6 +643,12 @@ class Stores:
     def topic_nodes(self, topic: str) -> dict[str, Node]:
         """The nodes of `topic`'s graph so far."""
         return self.stores[topic].meta.graph.nodes
+
+    def topic_of(self, node_id: str) -> str:
+        for topic, store in self.stores.items():
+            if topic is not None and node_id in store.meta.graph.nodes:
+                return topic
+        raise ValueError(f"No topic contains node {node_id}.")
 
     def open_topic(self, topic: str) -> None:
         """Start the empty store of a newly opened topic."""
@@ -705,20 +722,27 @@ class Stores:
         topic: str | None,
         node_id: str,
         label: str,
-        source: ObservationSource,
-        origin: PushedOrigin,
+        unit: Observation,
         *,
         review: bool,
     ) -> None:
-        """Add an observation node; `node_id` must be the next global id."""
+        """The unit distinguishes a system message from the result of an unassigned call."""
         if node_id != self.next_observation_id():
             raise ValueError(
                 f"{topic}: registering {node_id} when the next id is {self.next_observation_id()}."
             )
         node = ObservationNode(
-            label=label, source=source, origin=origin, needs_review=True if review else None
+            label=label,
+            source=ObservationSource(uuid=unit.source.uuid, tool_use_id=unit.tool_use_id),
+            origin="system" if unit.origin == "tool_result" else unit.origin,
+            needs_review=True if review else None,
         )
-        self._add_node(topic, node_id, node)
+        if unit.is_system_message:
+            if topic is not None:
+                raise ValueError(f"System message {node_id} cannot belong to {topic}.")
+            self.system_messages[node_id] = node
+        else:
+            self._add_node(topic, node_id, node)
         self.observations += 1
 
     def resolve(self, evidence: Pointers) -> str:
@@ -738,7 +762,7 @@ class Stores:
         """
         store = self._store(topic)
         for edge in edges:
-            _check_edge(store.meta, edge, self.standing.graph)
+            _check_edge(store.meta, edge, self.standing.graph, self.system_messages)
         kept = list(store.meta.graph.edges)
         seen = {(e.from_, e.to, e.relation) for e in kept}
         for edge in edges:
@@ -977,15 +1001,26 @@ def write_evidence(path: Path, stores: Stores) -> None:
 
 
 def write_stores(topics_dir: Path, stores: Stores, files: dict[str, Path]) -> None:
-    """Write the registry beside the topic directory and project its connected rules into each file."""
+    """Project external endpoints only on disk so each topic file can stand alone."""
     topics_dir.mkdir(parents=True, exist_ok=True)
     for topic, store in stores.stores.items():
         path = files[topic] if topic is not None else topics_dir / UNASSIGNED_FILE
         graph = result_graph(store.meta.graph, stores.standing.graph)
+        linked = {edge.from_ for edge in graph.edges}
+        messages = {k: n for k, n in stores.system_messages.items() if k in linked}
+        if messages:
+            graph = graph.model_copy(update={"nodes": {**graph.nodes, **messages}})
         meta = store.meta.model_copy(update={"graph": graph})
         path.write_text(dump_store(store.model_copy(update={"meta": meta})), encoding="utf-8")
-    data = stores.standing.model_dump(by_alias=True, exclude_none=True)
-    (topics_dir.parent / STANDING_FILE).write_text(
-        STORE_HEADER + yaml.dump(data, Dumper=_TopicDumper, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-    )
+    nodes = {
+        key: node.model_dump(exclude_none=True) for key, node in stores.system_messages.items()
+    }
+    for name, data in (
+        (STANDING_FILE, stores.standing.model_dump(by_alias=True, exclude_none=True)),
+        (SYSTEM_MESSAGES_FILE, {"nodes": nodes}),
+    ):
+        (topics_dir.parent / name).write_text(
+            STORE_HEADER
+            + yaml.dump(data, Dumper=_TopicDumper, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )

@@ -27,7 +27,7 @@ from intent_aligner.replay import (
     write_atomic,
 )
 from intent_aligner.saved_run import block_stop, require_complete
-from intent_aligner.store import result_graph
+from intent_aligner.store import ObservationNode, result_graph
 from intent_aligner.units import Speech, SystemRules, conversation_units
 from intent_aligner.window import round_entry, round_start
 
@@ -56,6 +56,7 @@ class Block(BaseModel):
     last_item: int
     session_last_item: int
     standing: GraphView
+    system_messages: dict[str, ObservationNode]
     topics: dict[str, TopicGraph]
 
     @computed_field  # type: ignore[prop-decorator]
@@ -86,14 +87,14 @@ class Block(BaseModel):
 class SeamEntry(BaseModel):
     """One item of the seam window, rendered as the extraction window renders it.
 
-    `topics` are the topics the block's units of this item went to; none for an item
-    that is only window context of its block.
+    System messages and items used only as window context have no topics.
     """
 
     model_config = ConfigDict(frozen=True)
 
     block: Literal["earlier", "later"]
     in_block: bool
+    is_system_message: bool
     item: int
     topics: list[str]
     text: str
@@ -175,6 +176,7 @@ def load_block(directory: Path) -> _Loaded:
         last_item=offset + stop - 1,
         session_last_item=session_last_item,
         topics=topics,
+        system_messages=stores.system_messages,
         standing=graph_view(stores, stores.standing.graph, "standing"),
     )
     return _Loaded(block=block, conversation=conversation, offset=offset)
@@ -186,7 +188,11 @@ def _seam_entries(
     """The entries of the block's items[low:high], each tagged with the topics its units went to."""
     conversation = loaded.conversation
     topics: dict[int, list[str]] = {}
+    messages: set[int] = set()
     for step, record in conversation.assigned:
+        if record.unit.is_system_message:
+            messages.add(step.index)
+            continue
         key = record.topic or "unassigned"
         if key not in topics.setdefault(step.index, []):
             topics[step.index].append(key)
@@ -195,6 +201,7 @@ def _seam_entries(
             block=block,
             item=loaded.offset + index,
             in_block=loaded.block.first_item <= loaded.offset + index <= loaded.block.last_item,
+            is_system_message=index in messages,
             topics=topics.get(index, []),
             text=round_entry(conversation.items[index], conversation.digests),
         )
@@ -269,7 +276,10 @@ def _coverage(block: Block) -> str:
 
 
 def _topic_list(block: Block) -> str:
-    return "；".join(f"{topic} {graph.title}" for topic, graph in block.topics.items())
+    if not block.topics:
+        return "没有 topic"
+    titles = "；".join(f"{topic} {graph.title}" for topic, graph in block.topics.items())
+    return f"有 {len(block.topics)} 个 topic：{titles}"
 
 
 def build_join(earlier: Path, later: Path) -> JoinPage:
@@ -290,11 +300,11 @@ def build_join(earlier: Path, later: Path) -> JoinPage:
                 note=(
                     f"拼接每次把一块接到已经拼好的地图上，这一次属于“{kind}”。"
                     f"左边是已经拼好的地图（{_coverage(first)}），"
-                    f"有 {len(first.topics)} 个 topic：{_topic_list(first)}。"
+                    f"{_topic_list(first)}。"
                     f"右边是要接进来的块（{_coverage(second)}），"
-                    f"有 {len(second.topics)} 个 topic：{_topic_list(second)}。每个 topic 一个框。"
+                    f"{_topic_list(second)}。每个 topic 一个框。"
                     "拼接要判断右边的每个 topic 接到左边的哪些 topic 上，可以接到几个，也可以一个都不接。"
-                    "每一块的 topic 和非规则节点都从头编号，"
+                    "系统消息在各自块内单独显示。每一块的 topic 和非规则节点都从头编号，"
                     "两边编号和文本都相同的常驻规则只画一次。点击意图可以查看另一块中同一发出者的匹配候选。"
                 ),
             ),

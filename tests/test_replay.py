@@ -57,7 +57,7 @@ from tests.test_claude_capture import _result as _tool_result
 from tests.test_compress import _explicit
 from tests.test_extract import _assignments, _new_then_first, _rule_answer
 from tests.test_live import check_browser, make_run
-from tests.test_segment import _reviewed, _Script
+from tests.test_segment import _answer, _reviewed, _Script
 from tests.test_units import _attachment, _claude_user, _system, _write
 
 SOL_RUN = Path(
@@ -358,6 +358,19 @@ def test_graph_changes_add_up_to_the_final_graphs() -> None:
     graphs["standing"] = graph_view(stores, stores.standing.graph, "standing").model_dump(
         mode="json"
     )
+    if stores.system_messages:
+        messages = {
+            key: n.model_dump(mode="json", exclude_none=True)
+            for key, n in stores.system_messages.items()
+        }
+        outcomes = []
+        for graph in graphs.values():
+            moved = [
+                e for e in graph["edges"] if e["from"] in messages and e["relation"] != "triggers"
+            ]
+            outcomes.extend(moved)
+            graph["edges"] = [e for e in graph["edges"] if e not in moved]
+        graphs["system"] = {"nodes": messages, "edges": outcomes}
     # Replay appends a replaced edge where the store keeps its place; order is not drawn.
     got = {topic: (nodes[topic], sorted(map(_flat, edges[topic]))) for topic in nodes}
     expected = {topic: (g["nodes"], sorted(map(_flat, g["edges"]))) for topic, g in graphs.items()}
@@ -564,7 +577,8 @@ def test_the_json_check_follows_the_reply_and_its_schema_not_the_verdict() -> No
     assert (rejected[0].verdict, rejected[0].answer_conforms) == ("rejected", True), rejected[0]
 
 
-def test_replay_and_join_keep_rules_in_graphs_and_out_of_rounds(tmp_path: Path) -> None:
+@pytest.fixture
+def system_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     directory = make_run(tmp_path / "demo")
     path = _write(
         directory,
@@ -584,14 +598,20 @@ def test_replay_and_join_keep_rules_in_graphs_and_out_of_rounds(tmp_path: Path) 
     items = list(claude_units(path))
     push = PushedDigest(uuid="push", summaries=["ready"])
     (directory / "digests.jsonl").write_text(push.model_dump_json() + "\n")
+    trigger = '{"edges":[{"from":"O001","to":"I002","relation":"triggers","evidence":"ready"}]}'
+    c = _Script('{"edges":[]}', trigger)
     segments: dict[str, list[Segment]] = {}
     records = _assignments(
         items,
         segments,
         Digests(pushed={"push": push}),
         _new_then_first([]),
-        segment=_Script(*map(_rule_answer, ["Go.", "Done."])),
+        segment=_Script(*map(_answer, ["Go.", "Done."])),
         rule_segment=_Script(*map(_rule_answer, ["Check.", "Run."])),
+        outcome_summary=_Script(
+            '{"outcomes":[{"target":"I001","relation":"satisfies"}],"summary":"Ready."}'
+        ),
+        relation=c,
     )
     (directory / "segments.jsonl").write_text(
         "".join(
@@ -603,7 +623,16 @@ def test_replay_and_join_keep_rules_in_graphs_and_out_of_rounds(tmp_path: Path) 
     (directory / "extract" / "assignments.jsonl").write_text(
         "".join(a.model_dump_json() + "\n" for a in records)
     )
-    page = build_page(parse_run(directory))
+    call = _call("unit:4", c.prompts[-1], 0)
+    logged = attrs.evolve(
+        call, stage="LOOP", ask="relation", exchange=attrs.evolve(call.exchange, reply=trigger)
+    )
+    monkeypatch.setattr("intent_aligner.replay.logged_calls", lambda _: [logged])
+    return directory
+
+
+def test_replay_and_join_keep_rules_in_graphs_and_out_of_rounds(system_run: Path) -> None:
+    page = build_page(parse_run(system_run))
     assert [(j.speaker, j.column) for j in page.jobs if j.stage == "SEG"] == [
         ("系统", 0),
         ("用户", 1),
@@ -611,8 +640,19 @@ def test_replay_and_join_keep_rules_in_graphs_and_out_of_rounds(tmp_path: Path) 
         ("AI", 2),
     ]
     assert [j.id for j in page.jobs if j.stage == "L1"] == ["push:push"]
+    assert page.graphs[3].topic == "system"
     assert page.graphs[3].nodes["O001"]["origin"] == "system"
-    loaded = load_block(directory)
+    assert "done_when_said" not in page.graphs[1].nodes["I001"]
+    assert page.graphs[4].topic == "T001"
+    assert [[(e["relation"], e["to"]) for e in g.edges] for g in page.graphs[3:]] == [
+        [("satisfies", "I001")],
+        [("triggers", "I002")],
+    ]
+    loaded = load_block(system_run)
+    assert list(loaded.block.system_messages) == ["O001"]
+    assert list(loaded.block.topics) == ["T001"]
+    assert "O001" not in loaded.block.topics["T001"].nodes
+    assert [e["from"] for e in loaded.block.topics["T001"].edges] == ["O001", "O001"]
     assert loaded.block.intent_candidates == {
         "user": ["I001"],
         "ai": ["I002"],
@@ -622,6 +662,143 @@ def test_replay_and_join_keep_rules_in_graphs_and_out_of_rounds(tmp_path: Path) 
         "【用户】\nGo.",
         "【系统】\nready",
     ]
+
+
+def test_browser_system_message_closes_an_intent_across_boxes(
+    system_run: Path, tmp_path: Path
+) -> None:
+    check_browser(
+        tmp_path,
+        render(build_page(parse_run(system_run)), None),
+        """<script>
+    try {
+      const byId = id => document.getElementById(id);
+      const show = selector => document.querySelector("#dag "+selector).dispatchEvent(new MouseEvent("click",{bubbles:true}));
+      show('rect.node[data-id="unit:3"]');
+      const cy = byId("bench")._cyreg.cy, get = id => cy.getElementById(id);
+      const cssVar = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      if (!byId("unit").textContent.includes("系统消息，不属于任何 topic")) throw Error("place");
+      function check(count) {
+        const box = get("O001").parent();
+        if (box.data("label") !== "系统消息" || box.parent().length || get("I001").parent().id() !== "topic:T001") throw Error("boxes");
+        if (cy.nodes().filter(n => n.data("kind") === "M").length !== 1 || cy.edges().length !== count) throw Error("duplicate");
+        if (get("O001").data("color") !== cssVar("--M") || cssVar("--M") === cssVar("--O")) throw Error("color");
+        if (!get("I001").hasClass("done") || !get("O001").edgesTo(get("I001")).length) throw Error("outcome");
+      }
+      check(1);
+      show('rect[data-call="0"]');
+      check(2);
+      byId("next").click();
+      check(2);
+      get("O001").edgesTo(get("I002")).emit("tap");
+      if (!byId("gnote").textContent.includes("unit:4")) throw Error("trigger history");
+      document.body.dataset.testResult="ok";
+    } catch(e) { document.body.dataset.testResult=String(e); }
+    </script>""",
+    )
+
+
+def test_browser_join_has_a_separate_system_box_per_block(system_run: Path, tmp_path: Path) -> None:
+    from intent_aligner.join import render as render_join
+
+    page = build_join(system_run, _other_session(system_run, tmp_path))
+    assert page.frames[0].note.count("有 1 个 topic") == 2
+    check_browser(
+        tmp_path,
+        render_join(page),
+        """<script>
+    try {
+      const cy=document.getElementById("bench")._cyreg.cy;
+      for (const key of ["earlier","later"]) {
+        const boxes=cy.getElementById(key).children().filter(n => n.data("label") === "系统消息");
+        const message=cy.getElementById(key+":O001"), intent=cy.getElementById(key+":I001");
+        if (boxes.length!==1 || !boxes.children().same(message) || !message.edgesTo(intent).length) throw Error(key);
+        if (message.data("color") !== cssVar("--M") || cssVar("--M") === cssVar("--O")) throw Error("color");
+      }
+      document.body.dataset.testResult="ok";
+    } catch(e) { document.body.dataset.testResult=String(e); }
+    </script>""",
+    )
+
+
+def test_browser_replay_and_join_draw_only_connected_system_messages(
+    system_run: Path, tmp_path: Path
+) -> None:
+    from intent_aligner.join import render as render_join
+
+    replay = build_page(parse_run(system_run))
+    bare = [g.model_copy(update={"edges": []}) for g in replay.graphs]
+    joined = build_join(system_run, _other_session(system_run, tmp_path))
+    topics = {k: g.model_copy(update={"edges": []}) for k, g in joined.earlier.topics.items()}
+    earlier = joined.earlier.model_copy(update={"topics": topics})
+    check = """<script>
+    try {
+      const byId = id => document.getElementById(id), cy = byId("bench")._cyreg.cy;
+      byId("slider").value = byId("slider").max; byId("slider").dispatchEvent(new Event("input"));
+      const drawn = cy.nodes().filter(n => n.data("kind") === "M").map(n => n.id()).join();
+      const boxes = cy.nodes().filter(n => n.data("label") === "系统消息").length;
+      const listed = [...byId("messages").children].map(x => x.textContent.split(" · ").at(-1)).join();
+      const got = [drawn, boxes, listed, byId("gtitle").textContent.includes("1 条系统消息没有连接")].join("|");
+      document.body.dataset.testResult = got === "EXPECTED" ? "ok" : got;
+    } catch(e) { document.body.dataset.testResult=String(e); }
+    </script>"""
+    check_browser(
+        tmp_path,
+        render(replay.model_copy(update={"graphs": bare}), None),
+        check.replace("EXPECTED", "|0|未连接|true"),
+    )
+    check_browser(
+        tmp_path,
+        render_join(joined.model_copy(update={"earlier": earlier})),
+        check.replace("EXPECTED", "later:O001|1|未连接,已连接|true"),
+    )
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_browser_checkboxes_hide_and_restore_rules_and_messages(
+    system_run: Path, tmp_path: Path, joined: bool
+) -> None:
+    from intent_aligner.join import render as render_join
+
+    page = build_page(parse_run(system_run))
+    link = {"from": "I001", "to": "R001", "relation": "serves", "quote": "Go."}
+    last = page.graphs[-1]
+    linked = last.model_copy(update={"edges": [*last.edges, link]})
+    page = page.model_copy(update={"graphs": [*page.graphs[:-1], linked]})
+    pair = build_join(system_run, _other_session(system_run, tmp_path))
+    topic = pair.earlier.topics["T001"]
+    topics = {"T001": topic.model_copy(update={"edges": [*topic.edges, link]})}
+    pair = pair.model_copy(update={"earlier": pair.earlier.model_copy(update={"topics": topics})})
+    check_browser(
+        tmp_path,
+        render_join(pair) if joined else render(page, None),
+        """<script>
+    try {
+      const byId = id => document.getElementById(id), cy = byId("bench")._cyreg.cy;
+      byId("slider").value = byId("slider").max; byId("slider").dispatchEvent(new Event("input"));
+      const drawn = kind => cy.nodes().filter(n => n.data("kind") === kind).length;
+      const edges = () => cy.edges().length;
+      const all = edges(), messages = drawn("M"), title = byId("gtitle").textContent;
+      const listed = byId("standing").children.length;
+      if (drawn("S") !== 1 || !messages) throw Error("start " + drawn("S") + " " + messages);
+      byId("show-standing").click();
+      if (drawn("S") || drawn("M") !== messages || edges() !== all - 1) throw Error("rules");
+      byId("show-messages").click();
+      if (drawn("M") || edges() >= all - 1 || !drawn("I")) throw Error("messages");
+      if (byId("gtitle").textContent === title || byId("standing").children.length !== listed) throw Error("title");
+      if (document.activeElement.type === "checkbox") throw Error("focus");
+      const place = () => JSON.stringify(cy.nodes().filter(n => n.data("kind")).map(n => [n.id(), n.position()]).sort());
+      byId("relayout").click();
+      byId("show-standing").click(); byId("show-messages").click();
+      const restored = place();
+      byId("relayout").click();
+      if (place() !== restored) throw Error("place");
+      if (drawn("S") !== 1 || drawn("M") !== messages || edges() !== all) throw Error("restore");
+      if (byId("gtitle").textContent !== title) throw Error("title restore");
+      document.body.dataset.testResult = "ok";
+    } catch(e) { document.body.dataset.testResult=String(e); }
+    </script>""",
+    )
 
 
 def test_relay_envelope_is_available_separately_on_segment_and_loop_jobs(tmp_path: Path) -> None:
@@ -754,20 +931,37 @@ def test_thinking_alone_is_visible_even_without_a_model_call(tmp_path: Path) -> 
     assert [t.label for t in page.timeline] == ["AI 的思考"]
 
 
-def test_join_note_names_the_thinking_at_the_seam(cut_directory: Path, tmp_path: Path) -> None:
+def _other_session(cut_directory: Path, tmp_path: Path) -> Path:
     second = tmp_path / "second"
     shutil.copytree(cut_directory, second)
     script = second / "run.sh"
     text = script.read_text().replace(str(cut_directory), str(second))
     script.write_text(text.replace("claude-demo", "claude-next"))
     (second / "claude-demo.jsonl").rename(second / "claude-next.jsonl")
-    frame = build_join(cut_directory, second).frames[-1]
+    return second
+
+
+def test_join_note_names_the_thinking_at_the_seam(cut_directory: Path, tmp_path: Path) -> None:
+    frame = build_join(cut_directory, _other_session(cut_directory, tmp_path)).frames[-1]
     assert "【AI 的思考】\nPlan" in [entry.text for entry in frame.seam]
     assert "AI 的思考" in frame.note
 
 
 @pytest.mark.parametrize(
-    "change", ["shift", "extra", "thinking", "push", "speech", "obsolete", "actor"]
+    "change",
+    [
+        "shift",
+        "extra",
+        "thinking",
+        "push",
+        "topic",
+        "new_title",
+        "attempts",
+        "format",
+        "speech",
+        "obsolete",
+        "actor",
+    ],
 )
 def test_saved_prefix_is_checked_by_all_readers(
     tmp_path: Path, change: str, monkeypatch: pytest.MonkeyPatch
@@ -810,6 +1004,13 @@ def test_saved_prefix_is_checked_by_all_readers(
             print(thought.model_dump_json(), file=out)
     elif change == "push":
         data[-1]["observations"] = []
+    elif change in {"topic", "new_title", "attempts", "format"}:
+        data[-1][change] = {
+            "topic": "T001",
+            "new_title": "bad",
+            "attempts": 1,
+            "format": "standing-v1",
+        }[change]
     elif change == "speech":
         data[2]["observations"] = data[-1]["observations"]
     elif change == "obsolete":
@@ -924,7 +1125,7 @@ def test_join_requires_every_unit_through_the_slice_end(tmp_path: Path, missing:
 
 @pytest.fixture
 def cut_directory(tmp_path: Path) -> Path:
-    """A pushed observation with a failed topic assignment, then thinking and a cut."""
+    """A system message and thinking can form a block without topics."""
 
     from intent_aligner.extract import _roll_back
 
@@ -952,7 +1153,7 @@ def cut_directory(tmp_path: Path) -> Path:
         items,
         segments,
         digests,
-        _Script("{}", "{}", '{"topic":"NEW","title":"Next"}'),
+        _Script('{"topic":"NEW","title":"Next"}'),
         segment=_Script(_rule_answer("Next.")),
     )
     run.segments.write_text(
@@ -965,11 +1166,17 @@ def cut_directory(tmp_path: Path) -> Path:
     return directory
 
 
-def test_seam_stops_at_cut_and_distinguishes_unassigned_from_context(cut_directory: Path) -> None:
+def test_seam_stops_at_cut_and_distinguishes_system_messages_from_context(
+    cut_directory: Path,
+) -> None:
     loaded = load_block(cut_directory)
     assert loaded.block.last_item == 1
     later = [e for e in seam_window(loaded, loaded) if e.block == "later"]
-    assert [(e.item, e.topics) for e in later] == [(0, ["unassigned"]), (1, [])]
+    assert not loaded.block.topics
+    assert [(e.item, e.topics, e.is_system_message) for e in later] == [
+        (0, [], True),
+        (1, [], False),
+    ]
     assert all(e.in_block for e in later)
 
 
@@ -990,7 +1197,7 @@ def test_browser_seam_labels_inside_and_outside_items(cut_directory: Path, tmp_p
         render_join(page),
         """<script>
     const tags=[...document.querySelectorAll('#seam .tag')].map(e=>e.textContent);
-    const ok=tags.length===3 && tags[0].includes("unassigned") && tags[1].includes("块内上下文")
+    const ok=tags.length===3 && tags[0].includes("系统消息") && tags[1].includes("块内上下文")
       && tags[2].includes("不是这一块的单元");
     document.body.dataset.testResult=ok?'ok':JSON.stringify(tags);
     </script>""",
@@ -1021,12 +1228,13 @@ def test_log_lines_belong_to_the_complete_unit_ref(tmp_path: Path) -> None:
         "".join(a.model_dump_json() + "\n" for a in records)
     )
     lines = [line for a in records for line in log_lines(a)]
-    assert len(lines) == 2
+    assert len(lines) == 1 and "system messages" in lines[0]
     (run.extract / "run.log").write_text("\n".join(lines) + "\n")
     page = build_page(run)
     assert [(entry.position, entry.text) for entry in page.log] == [
-        (n, text) for n, entry in enumerate(lines) for text in entry.split("\n")
+        (1, text) for text in lines[0].split("\n")
     ]
+    assert next(j for j in page.jobs if j.id == "unit:1").route == ["D"]
 
 
 @pytest.fixture

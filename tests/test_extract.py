@@ -871,16 +871,47 @@ def test_call_a_gives_a_signal_its_intents() -> None:
     ), span
 
 
-def test_an_observation_can_open_a_topic() -> None:
-    notice = Observation(
-        source=_source("n1"), origin="system", text="API 错误", tool_use_id=None, is_error=False
-    )
-    items: list[Item] = [notice, _user("u1", "第一条")]
+def test_only_the_first_speech_opens_a_topic_after_system_messages(tmp_path: Path) -> None:
+    notices = [
+        _pushed("permission").model_copy(update={"text": "已启用计划模式"}),
+        _pushed("task").model_copy(update={"text": "任务已结束", "origin": "task_notification"}),
+        _pushed("goal").model_copy(update={"text": "目标进行中"}),
+    ]
+    items: list[Item] = [*notices, _user("u1", "第一条")]
     stores = Stores(merged_file="merged.jsonl", items=items)
-    digests = Digests(pushed={"n1": PushedDigest(uuid="n1", summaries=[notice.text])})
-    _assignments(items, {"u1": [_segment(0, 3)]}, digests, _new_then_first([]), stores=stores)
-
-    assert [s.kind for s in stores.stores["T001"].spans] == ["user_text"], stores.stores
+    digests = Digests(
+        pushed={
+            n.source.uuid: PushedDigest(uuid=n.source.uuid, summaries=[n.text]) for n in notices
+        }
+    )
+    t: list[str] = []
+    d = _Script(*(json.dumps({"summary": n.text, "outcomes": []}) for n in notices))
+    seg = _Script(_answer("第一条"))
+    records = _assignments(
+        items, {}, digests, _new_then_first(t), stores=stores, outcome_summary=d, segment=seg
+    )
+    assert len(t) == 1 and _header(t[0])["topics"] == []
+    assert len(d.prompts) == 3 and all(_header(p)["graphs"] == {} for p in d.prompts)
+    assert "system_messages" not in _header(d.prompts[0])
+    assert [r.topic for r in records] == [None, None, None, "T001"]
+    assert all(r.unit.is_system_message and r.attempts == 0 for r in records[:3])
+    assert records[-1].new_title
+    assert list(stores.stores) == ["T001"]
+    assert list(stores.topic_nodes("T001")) == ["I001"]
+    write_topic_files(tmp_path, topics_from(records, tmp_path), stores)
+    data = yaml.safe_load((tmp_path / "system_messages.yaml").read_text())
+    assert list(data) == ["nodes"] and list(data["nodes"]) == ["O001", "O002", "O003"]
+    assert [n["source"] for n in data["nodes"].values()] == [
+        {"uuid": n.source.uuid} for n in notices
+    ]
+    expected = {
+        key: {"origin": n["origin"], "label": n["label"]} for key, n in data["nodes"].items()
+    }
+    assert (
+        _header(t[0])["system_messages"] == _header(seg.prompts[0])["system_messages"] == expected
+    )
+    assert list(load_store(tmp_path / "topics/T001.yaml").meta.graph.nodes) == ["I001"]
+    assert not (tmp_path / "topics" / UNASSIGNED_FILE).exists()
 
 
 def test_a_rerun_rebuilds_the_same_stores() -> None:
@@ -1649,6 +1680,8 @@ def test_a_failed_call_d_leaves_a_needs_review_node() -> None:
 
     node = stores.stores["T001"].meta.graph.nodes["O001"]
     assert node.type == "observation" and node.needs_review is True, node
+    assert node.origin == "system" and node.source.tool_use_id == "c1"
+    assert not stores.system_messages
 
 
 def test_replaying_the_assignments_rebuilds_the_same_stores() -> None:
@@ -2011,9 +2044,8 @@ def test_rules_have_no_topic_even_when_resuming(
         relation=_not_asked,
         stores=stores,
     )
-    assert [a.attempts for a in records] == [3, 0, 0, 0]
-    assert [a.topic for a in records] == ["T001", None, None, None]
-    assert len(topics) == 1 and len(segment.prompts) == 3
+    assert all(a.topic is None and a.attempts == 0 for a in records)
+    assert not topics and len(segment.prompts) == 3
     assert [_header(p)["candidates"] for p in matches] == [["R001"], ["R001", "R002"]]
     for prompt in [*segment.prompts, *matches]:
         assert "<此前的对话>" not in prompt and "window-only" not in prompt
@@ -2060,6 +2092,7 @@ def test_rules_have_no_topic_even_when_resuming(
     )
     assert not calls and resumed.standing == topic
     assert tail == records[2:] and resumed.stores == stores.stores
+    assert resumed.system_messages == stores.system_messages
 
 
 def test_only_user_and_ai_can_respond_and_rules_never_become_outcomes() -> None:
@@ -2130,11 +2163,107 @@ def test_only_user_and_ai_can_respond_and_rules_never_become_outcomes() -> None:
     assert not completed(graph.model_copy(update={"edges": [bad]}))
 
 
-def test_pushes_enter_the_graph_immediately_and_can_trigger_an_intent() -> None:
+def test_system_message_closes_intents_in_two_topics_and_resumes(tmp_path: Path) -> None:
+    from intent_aligner.saved_run import load_assignments
+
+    items: list[Item] = [
+        _user("u1", "第一条"),
+        AIText(source=_source("a"), text="第二条"),
+        _call("c1"),
+        _pushed("p"),
+        _user("u3", "第三条"),
+    ]
+    segments = {
+        key: [_segment(0, 3, body).model_copy(update={"intents": _said(body)})]
+        for key, body in (("u1", "第一条"), ("a", "第二条"), ("u3", "第三条"))
+    }
+    digests = attrs.evolve(FULL, pushed={"p": PushedDigest(uuid="p", summaries=["完成两项"])})
+    stores = Stores(merged_file="demo", items=items)
+    t = _Script(
+        '{"topic":"NEW","title":"一"}',
+        '{"topic":"NEW","title":"二"}',
+        '{"topic":"T002","title":""}',
+        '{"topic":"T001","title":""}',
+    )
+    d = _Script(
+        '{"summary":"两项已完成","outcomes":[{"target":"I002","relation":"satisfies"},{"target":"I001","relation":"satisfies"}]}'
+    )
+    records = _assignments(items, segments, digests, t, stores=stores, outcome_summary=d)
+    header = _header(d.prompts[0])
+    assert not {"graph", "current_topic", "other_graphs"} & header.keys()
+    assert header["candidates"] == ["I001", "I002", "G001"]
+    assert isinstance(header["graphs"], dict) and list(header["graphs"]) == ["T001", "T002"]
+    next_header = _header(t.prompts[-1])
+    assert next_header["system_messages"] == {"O001": {"origin": "system", "label": "两项已完成"}}
+    graphs = next_header["graphs"]
+    assert isinstance(graphs, dict)
+    topics = topics_from(records, tmp_path)
+    write_topic_files(tmp_path, topics, stores)
+    for topic, target in [("T001", "I001"), ("T002", "I002")]:
+        local = stores.stores[topic].meta.graph
+        assert completed(local) == {target} and "O001" not in local.nodes
+        assert graphs[topic]["nodes"][target]["status"] == "已完成"
+        assert graphs[topic]["edges"][0]["from"] == "O001"
+        saved = load_store(tmp_path / "topics" / f"{topic}.yaml").meta.graph
+        assert saved.nodes == {**local.nodes, "O001": stores.system_messages["O001"]}
+        (edge,) = saved.edges
+        assert (edge.from_, edge.to, edge.evidence) == ("O001", target, (Address(3, "d", 0, 4),))
+    path = tmp_path / "assignments.jsonl"
+    path.write_text("".join(r.model_dump_json() + "\n" for r in records))
+    expected = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    resumed = Stores(merged_file="demo", items=items)
+    assert not _assignments(
+        items, segments, digests, _not_asked, done=load_assignments(path), stores=resumed
+    )
+    write_topic_files(tmp_path, topics, resumed)
+    assert expected == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+
+def test_cut_removes_later_system_messages_and_their_edges(tmp_path: Path) -> None:
+    from intent_aligner.extract import _roll_back
+    from intent_aligner.saved_run import load_assignments
+
+    items: list[Item] = [
+        _user("u1", "第一条"),
+        _pushed("first"),
+        _user("u2", "第二条"),
+        _pushed("later"),
+    ]
+    segments = {
+        "u1": [_segment(0, 3).model_copy(update={"intents": _said("第一条")})],
+        "u2": SEGMENTS["u2"],
+    }
+    digests = Digests(
+        pushed={key: PushedDigest(uuid=key, summaries=[key]) for key in ("first", "later")}
+    )
+    stores = Stores(merged_file="demo", items=items)
+    d = _Script(
+        _no_outcomes_summary(""),
+        '{"summary":"完成","outcomes":[{"target":"I001","relation":"satisfies"}]}',
+    )
+    records = _assignments(
+        items, segments, digests, _new_then_first([]), stores=stores, outcome_summary=d
+    )
+    (tmp_path / "assignments.jsonl").write_text(
+        "".join(r.model_dump_json() + "\n" for r in records)
+    )
+    write_topic_files(tmp_path, topics_from(records, tmp_path), stores)
+    topic = tmp_path / "topics/T001.yaml"
+    assert completed(load_store(topic).meta.graph) == {"I001"}
+    _roll_back(tmp_path, items, segments, digests, 0, 2, Path("demo"))
+    assert load_assignments(tmp_path / "after-cut/assignments.jsonl") == records[2:]
+    assert list(yaml.safe_load((tmp_path / "system_messages.yaml").read_text())["nodes"]) == [
+        "O001"
+    ]
+    kept = load_store(topic).meta.graph
+    assert list(kept.nodes) == ["I001"] and not kept.edges
+
+
+def test_system_messages_can_trigger_a_new_ai_intent(tmp_path: Path) -> None:
     items: list[Item] = [
         _pushed("p"),
         _pushed("q").model_copy(update={"origin": "task_notification"}),
-        _user("u", "第一项"),
+        AIText(source=_source("u"), text="第一项"),
     ]
     digests = Digests(
         pushed={key: PushedDigest(uuid=key, summaries=[key + " notice"]) for key in ("p", "q")}
@@ -2154,24 +2283,37 @@ def test_pushes_enter_the_graph_immediately_and_can_trigger_an_intent() -> None:
     assert [a.observations[0].id for a in records[:2] if not a.edges] == ["O001", "O002"]
     assert _header(c.prompts[0])["candidates"] == ["O001", "O002"]
     graph = stores.stores["T001"].meta.graph
-    assert [
-        (n.origin, n.label) for n in graph.nodes.values() if isinstance(n, ObservationNode)
-    ] == [("system", "概括"), ("task_notification", "概括")]
+    assert _header(c.prompts[0])["system_messages"] == {
+        "O001": {"origin": "system", "label": "概括"},
+        "O002": {"origin": "task_notification", "label": "概括"},
+    }
+    assert list(graph.nodes) == ["I001"]
     assert graph.edges[0].evidence == (Address(0, "d", 0, 8),)
+    write_topic_files(tmp_path, topics_from(records, tmp_path), stores)
+    loaded = load_store(tmp_path / "topics/T001.yaml").meta.graph
+    assert loaded.nodes == {**graph.nodes, "O001": stores.system_messages["O001"]}
+    assert loaded.edges == graph.edges
 
 
-def test_failed_push_keeps_only_the_digest_even_when_unassigned() -> None:
-    items: list[Item] = [_pushed("p"), _pushed("q")]
-    digests = Digests(
-        pushed={key: PushedDigest(uuid=key, summaries=["brief"]) for key in ("p", "q")}
+def test_failed_system_message_stays_separate_from_a_failed_topic(tmp_path: Path) -> None:
+    items: list[Item] = [_pushed("p"), _call("c1"), _result("c1")]
+    digests = attrs.evolve(FULL, pushed={"p": PushedDigest(uuid="p", summaries=["brief"])})
+    stores = Stores(merged_file="demo", items=items)
+    records = _assignments(
+        items, {}, digests, _Script("{}", "{}"), outcome_summary=lambda _: "{}", stores=stores
     )
-    stores = Stores(merged_file="merged.jsonl", items=items)
-    t = _Script('{"topic":"NEW","title":"demo"}', *(["{}"] * T_ATTEMPTS))
-    records = _assignments(items, {}, digests, t, outcome_summary=lambda _: "{}", stores=stores)
-    assert [r.topic for r in records] == ["T001", None]
-    for record in records:
-        node = stores.stores[record.topic].meta.graph.nodes[record.observations[0].id]
-        assert isinstance(node, ObservationNode) and node.needs_review and node.label == "brief"
+    assert all(r.topic is None and r.needs_review for r in records)
+    assert "system messages" in log_lines(records[0])[0]
+    assert "unassigned" in log_lines(records[1])[0]
+    write_topic_files(tmp_path, [], stores)
+    messages = yaml.safe_load((tmp_path / "system_messages.yaml").read_text())["nodes"]
+    assert list(messages) == ["O001"]
+    node = ObservationNode.model_validate(messages["O001"])
+    assert node.needs_review and node.label == "brief"
+    unassigned = load_store(tmp_path / "topics" / UNASSIGNED_FILE)
+    assert unassigned.spans[0].source.tool_use_ids == ["c1"]
+    assert list(unassigned.meta.graph.nodes) == ["O002"]
+    assert not records[-1].unit.is_system_message
 
 
 def test_empty_system_push_still_has_a_review_node() -> None:
@@ -2179,8 +2321,8 @@ def test_empty_system_push_still_has_a_review_node() -> None:
     digests = Digests(pushed={"empty": PushedDigest(uuid="empty", summaries=[""])})
     stores = Stores(merged_file="merged.jsonl", items=items)
     _assignments(items, {}, digests, _new_then_first([]), stores=stores, outcome_summary=_not_asked)
-    node = stores.topic_nodes("T001")["O001"]
-    assert isinstance(node, ObservationNode) and node.needs_review and node.label == ""
+    node = stores.system_messages["O001"]
+    assert node.needs_review and node.label == ""
 
 
 def test_expanding_a_short_push_keeps_its_digest_address(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2566,6 +2708,12 @@ def test_prompts_describe_the_actual_signal_and_window_formats() -> None:
         extract.D_UPDATE_SYSTEM_PROMPT,
     ):
         assert not re.search(r"R\d+", prompt)
+        assert (
+            prompt.count(
+                "若有 system_messages，它列出系统推送的消息，不属于任何 topic，图谱里的边可以从它们出发。"
+            )
+            == 1
+        )
     assert "信号" in extract.B_SYSTEM_PROMPT and "<当前单元>" in extract.B_SYSTEM_PROMPT
 
 

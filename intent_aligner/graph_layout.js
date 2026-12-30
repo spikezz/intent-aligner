@@ -1,5 +1,5 @@
 /* Graph layout shared by the run replay and the join replay. Both pages draw a topic's nodes NODE_W wide,
-   with the node's height in data("h") and its kind (I, A, S, G or O) in data("kind"). */
+   with the node's height in data("h") and its kind (I, A, S, G, O, or M for a system message) in data("kind"). */
 const NODE_TEXT_W = 230, NODE_W = NODE_TEXT_W + 16;
 /* A column of a topic holds one kind only. Columns sit left to right, each stacked top to bottom in the order given. An
    edge within a column bows to the right far enough to clear the boxes between its ends, and the gap after a
@@ -7,7 +7,7 @@ const NODE_TEXT_W = 230, NODE_W = NODE_TEXT_W + 16;
    boxes stacked from 0 and the stack's height, and returns how far down to move the stack; `sort` may first
    reorder a column from the positions placed so far. */
 /* The gap between columns holds an edge label of two lines, such as a relation and the evidence a call asks for. */
-const COL_GAP = 170, BOW_CLEAR = 24, ROW_GAP = 18, KINDS = ["I", "A", "S", "G", "O"];
+const COL_GAP = 170, BOW_CLEAR = 24, ROW_GAP = 18, KINDS = ["I", "A", "S", "G", "O", "M"];
 const INTENT_KINDS = {user: "I", ai: "A", system: "S"};
 const KIND_NAMES = {I: "用户意图", A: "AI 意图", S: "系统意图", G: "聚合", O: "观测"};
 const kindOf = n => n.type === "intent" ? INTENT_KINDS[n.actor] : n.type === "aggregate" ? "G" : "O";
@@ -22,20 +22,21 @@ function connectedRules(standing, links) {
   for (const id of reached) for (const next of neighbors.get(id)) reached.add(next);
   return reached;
 }
-function showStanding(standing, reached) {
-  const list = document.getElementById("standing");
+/* The graph draws only the connected rules and system messages. The list under it names all of them. */
+function listConnected(listId, nodes, reached) {
+  const list = document.getElementById(listId);
   list.replaceChildren();
-  for (const [id, n] of Object.entries(standing.nodes)) {
+  for (const [id, n] of Object.entries(nodes)) {
     const row = document.createElement("li");
     row.textContent = [n.id ?? id, n.label, n.name, n.heading, reached.has(id) ? "已连接" : "未连接"].filter(Boolean).join(" · ");
     list.append(row);
   }
   return list.childElementCount - reached.size;
 }
-function graphCounts(elements, hidden) {
+function graphCounts(elements, hiddenRules, hiddenMessages) {
   const nodes = elements.filter(x => x.group === "nodes" && x.data.h !== undefined).length;
   const edges = elements.filter(x => x.group === "edges").length;
-  return `（${nodes} 个节点，${edges} 条边${hidden ? "；另有 " + hidden + " 条常驻规则没有连接，未画出" : "；未连接的常驻规则 0 条"}）`;
+  return `（${nodes} 个节点，${edges} 条边；另有 ${hiddenRules} 条常驻规则和 ${hiddenMessages} 条系统消息没有连接，未画出）`;
 }
 function nodeDetails(n) {
   const calls = n.approved_tool_use_ids;
@@ -46,7 +47,7 @@ function nodeKindName(n) {
     return "聚合 · 已批准 " + n.approved_tool_use_ids.length;
   if (n.type === "aggregate_observation") return n.aggregate + " 的观测";
   if (n.type === "observation") {
-    if (n.source.tool_use_id) return "工具结果";
+    if (n.source?.tool_use_id != null) return "工具结果";
     return n.origin === "system" ? "系统观测" : "任务通知";
   }
   return KIND_NAMES[kindOf(n)];
