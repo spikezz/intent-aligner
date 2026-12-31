@@ -172,7 +172,7 @@ wheels = [
 [[package]]
 name = "intent-aligner"
 version = "0.1.0.dev0"
-source = { git = "https://github.com/spikezz/intent-aligner?rev=ec0d8cd4bdcc1e6f11187936fda2c7ee5c1bd126#ec0d8cd4bdcc1e6f11187936fda2c7ee5c1bd126" }
+source = { git = "https://github.com/spikezz/intent-aligner?rev=81b27956fb3ac49ba70b73f7f91b06a8c41a2375#81b27956fb3ac49ba70b73f7f91b06a8c41a2375" }
 dependencies = [
     { name = "attrs" },
     { name = "jsonschema" },
@@ -184,14 +184,14 @@ dependencies = [
 
 [[package]]
 name = "intent-aligner-claude-code"
-version = "0.1.2"
+version = "0.1.3"
 source = { virtual = "." }
 dependencies = [
     { name = "intent-aligner" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "intent-aligner", git = "https://github.com/spikezz/intent-aligner?rev=ec0d8cd4bdcc1e6f11187936fda2c7ee5c1bd126" }]
+requires-dist = [{ name = "intent-aligner", git = "https://github.com/spikezz/intent-aligner?rev=81b27956fb3ac49ba70b73f7f91b06a8c41a2375" }]
 
 [[package]]
 name = "jsonschema"
