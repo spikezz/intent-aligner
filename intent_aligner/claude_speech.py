@@ -317,12 +317,15 @@ def tool_interrupt(row: Row, text: str) -> bool:
         or (not denial and decision == "cancelled")
     ):
         return True
-    # A permission refusal can end a call before it starts. Keep the denial's own attribution.
-    if row.get("toolCallEnded") == "stopped_before_run" and (
-        denial or decision == "reject" or row.get("toolDenialByPerson") is not None
-    ):
-        return False
-    return "toolCallEnded" in row
+    ended = row.get("toolCallEnded")
+    if ended == "stopped_before_run":
+        # Stopping a batch marks its waiting calls user-rejected, but names no person or decision.
+        return (
+            denial == "user-rejected"
+            and decision != "reject"
+            and row.get("toolDenialByPerson") is None
+        )
+    return ended is not None
 
 
 def has_hook_feedback(row: Row) -> bool:

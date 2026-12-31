@@ -1219,15 +1219,6 @@ def _emit(
         yield _observation(record, "system", details)
     if hook:
         yield _observation(record, "system", hook)
-    if source.joined_notice_run_ids:
-        # Keep readable run labels separate from the sender's words.
-        labels = {
-            f"joinedNoticeRunIds[{index}]": value
-            for index, value in enumerate(source.joined_notice_run_ids)
-            if value and any(c.isspace() or (c.isalpha() and not c.isascii()) for c in value)
-        }
-        if details := _details(labels, [p.body for p in pieces]):
-            yield _observation(record, "system", details)
 
 
 def _answers(answers: dict[str, str], notes: dict[str, str]) -> str:
