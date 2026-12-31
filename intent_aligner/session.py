@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from collections.abc import Iterator
@@ -45,7 +46,7 @@ def _error_text(error: Exception) -> str:
 class _Record(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
-    format: Literal[1] = 1
+    format: Literal[2] = 2
     updated: AwareDatetime
     error: str | None = None
 
@@ -57,7 +58,7 @@ class _Record(BaseModel):
         except FileNotFoundError:
             return None
         record = json.loads(data)
-        if isinstance(record, dict) and record.get("format") != 1:
+        if isinstance(record, dict) and record.get("format") != 2:
             return None
         return cls.model_validate_json(data)
 
@@ -71,6 +72,7 @@ class _Record(BaseModel):
 class _CutStatus(_Record):
     session_id: str = Field(pattern=f"^{SESSION_ID.pattern}$")
     ok: bool
+    output: str | None = Field(default=None, pattern=r"^[a-z0-9_]+$")
     cli_version: str | None = None
     fingerprint: _Fingerprint | None = None
     cutter: str | None = None
@@ -80,7 +82,9 @@ class _CutStatus(_Record):
 
     @model_validator(mode="after")
     def _check_result(self) -> Self:
-        if self.ok and (self.error or not self.cutter or self.fingerprint is None):
+        if self.ok and (
+            self.error or not self.output or not self.cutter or self.fingerprint is None
+        ):
             raise ValueError("Incomplete cut result")
         return self
 
@@ -111,6 +115,7 @@ class CommandStatus(BaseModel):
     error: str | None = None
     updated: datetime | None = None
     file: Path
+    output: Path | None = None
     cli_version: str | None = None
     units: dict[str, int] | None = None
     damaged: int | None = None
@@ -191,15 +196,19 @@ def _command_status(
             )
         if saved is None:
             return None
+        output = None
+        if isinstance(saved, _CutStatus) and saved.output:
+            output = path.parent.absolute() / "cuts" / saved.output
+        error = saved.error
         if saved.state == "running":
             error = f"The run that started at {saved.updated.isoformat()} was interrupted."
             if isinstance(saved, _BuildStatus) and saved.directory:
                 error += f" See {saved.directory / 'run.log'}."
-            return CommandStatus(state="interrupted", error=error, file=path, updated=saved.updated)
         return CommandStatus(
-            state=saved.state,
-            error=saved.error,
+            state="interrupted" if saved.state == "running" else saved.state,
+            error=error,
             file=path,
+            output=output,
             updated=saved.updated,
             **saved.model_dump(include={"cli_version", "units", "damaged", "salvaged"}),
         )
@@ -283,33 +292,42 @@ def cut(transcript: Path, session: str, directory: Path) -> str | None:
         return _cut(directory, transcript, session)
 
 
+def _remove_cut(output: Path) -> None:
+    with suppress(OSError):
+        if not output.is_dir(follow_symlinks=False):
+            return
+        for path in output.iterdir():
+            if path.name == "units.jsonl" or path.match("claude-*.jsonl"):
+                with suppress(OSError):
+                    if path.is_file(follow_symlinks=False):
+                        path.unlink()
+        output.rmdir()
+
+
+def _prune(committed: Path) -> None:
+    with suppress(OSError):
+        if not committed.is_dir(follow_symlinks=False):
+            return
+        for output in committed.parent.iterdir():
+            if output != committed:
+                _remove_cut(output)
+
+
 def _cut(directory: Path, transcript: Path, session: str) -> str | None:
     path = directory / "status.json"
     try:
+        # A read error leaves open which pair is committed, so it must end the cut here.
         previous = _CutStatus.read(path)
-    except (OSError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         previous = None
-    merged = directory / f"claude-{session}.jsonl"
-    units = directory / "units.jsonl"
-    merged_partial = merged.with_suffix(".jsonl.partial")
-    units_partial = units.with_suffix(".jsonl.partial")
-    backups = [(output, output.with_suffix(".jsonl.previous")) for output in (merged, units)]
-
-    def recover(*, committed: bool) -> None:
-        """The successful status commits both files even if backup cleanup was interrupted."""
-        for output, backup in backups:
-            if committed:
-                backup.unlink(missing_ok=True)
-            elif backup.exists():
-                backup.replace(output)
-
+    cuts = directory / "cuts"
+    last = previous.output if previous else None
+    cached = cuts / last if last else None
+    filename = f"claude-{session}.jsonl"
+    output = None
     try:
-        recover(committed=previous is not None and previous.ok)
-    except OSError as error:
-        return _error_text(error)
-    try:
-        merged_partial.unlink(missing_ok=True)
-        units_partial.unlink(missing_ok=True)
+        if cuts.is_symlink():
+            raise ValueError("The cuts directory cannot be a symbolic link.")
         cutter = cutter_digest()
         current = _fingerprint(transcript)
         if (
@@ -318,12 +336,22 @@ def _cut(directory: Path, transcript: Path, session: str) -> str | None:
             and previous.session_id == session
             and previous.cutter == cutter
             and previous.fingerprint == current
-            and merged.exists()
-            and units.exists()
+            and cached is not None
+            and cached.is_dir(follow_symlinks=False)
+            and (cached / filename).is_file(follow_symlinks=False)
+            and (cached / "units.jsonl").is_file(follow_symlinks=False)
         ):
+            _prune(cached)
             return None
 
-        _CutStatus(session_id=session, ok=False, updated=_now()).write(path)
+        _CutStatus(session_id=session, ok=False, updated=_now(), output=last).write(path)
+        if cached:
+            # Killed cuts would otherwise pile up until one succeeds.
+            _prune(cached)
+        cuts.mkdir(exist_ok=True)
+        # mkdtemp shortens ".." in its result as text, which is wrong after a symlink.
+        output = cuts / Path(tempfile.mkdtemp(dir=cuts)).name
+        merged = output / filename
         fingerprint = _wait_for_tail(transcript, current)
         # Cached cuts and status queries avoid loading the Claude schema.
         from intent_aligner import claude
@@ -338,64 +366,64 @@ def _cut(directory: Path, transcript: Path, session: str) -> str | None:
             label=transcript.name,
             reader=partial(read_jsonl, byte_limit=fingerprint[0]),
         )
-        result = merge([source], merged_partial, claude.copy_key, conversation_payload)
+        result = merge([source], merged, claude.copy_key, conversation_payload)
         counts: Counter[str] = Counter()
-        with units_partial.open("w", encoding="utf-8") as out:
-            for item in conversation_units(merged_partial):
+        with (output / "units.jsonl").open("w", encoding="utf-8") as out:
+            for item in conversation_units(merged):
                 counts[item.kind] += 1
                 out.write(item.model_dump_json() + "\n")
-        status = _CutStatus(
+        # After a power failure, the status must not name files whose data was lost.
+        for written in (merged, output / "units.jsonl"):
+            with written.open("rb+") as stream:
+                os.fsync(stream.fileno())
+        _CutStatus(
             session_id=session,
             updated=_now(),
             ok=True,
+            output=output.name,
             fingerprint=fingerprint,
             cutter=cutter,
             units=dict(counts),
             damaged=len(result.damage),
             salvaged=result.salvaged,
-        )
-        if merged.exists() and units.exists():
-            for output, backup in backups:
-                output.replace(backup)
-        else:
-            merged.unlink(missing_ok=True)
-            units.unlink(missing_ok=True)
-        merged_partial.replace(merged)
-        units_partial.replace(units)
-        status.write(path)
+        ).write(path)
     except Exception as error:
-        with suppress(OSError):
-            recover(committed=False)
         # On a full disk, the status fits only after these files are gone.
-        for unfinished in (merged_partial, units_partial):
-            with suppress(OSError):
-                unfinished.unlink(missing_ok=True)
-        status = _CutStatus(
+        if output is not None:
+            _remove_cut(output)
+        failure = _CutStatus(
             session_id=session,
             updated=_now(),
             ok=False,
+            output=last,
             error=_error_text(error),
             cli_version=_cli_version(transcript),
         )
-        status.write(path)
-    else:
-        with suppress(OSError):
-            recover(committed=True)
-    return status.error
+        failure.write(path)
+        return failure.error
+    _prune(output)
+    return None
 
 
 def _snapshot(directory: Path, backend: str, model: str) -> Path:
-    """Validate, hash and copy under the same lock before another cut can replace the source."""
+    """Keep the lock until the copy is safe from pruning by the next cut."""
     try:
         latest = _CutStatus.read(directory / "status.json")
     except (ValueError, RecursionError) as error:
         raise ValueError("The cut record is invalid. Run cut again.") from error
-    if latest is None or not latest.ok:
+    if latest is None or not latest.ok or not latest.output:
         raise ValueError("A successful cut is required. Run cut first.")
     cutter = cutter_digest()
     if latest.cutter != cutter:
         raise ValueError("The installed cutter has changed. Run cut again.")
-    merged = directory / f"claude-{latest.session_id}.jsonl"
+    output = directory / "cuts" / latest.output
+    merged = output / f"claude-{latest.session_id}.jsonl"
+    if (
+        output.parent.is_symlink()
+        or not output.is_dir(follow_symlinks=False)
+        or not merged.is_file(follow_symlinks=False)
+    ):
+        raise ValueError("The merged transcript is missing. Run cut again.")
     prefix = f"{backend}\0{model}\0".encode()
     with merged.open("rb") as stream:
         digest = hashlib.file_digest(stream, lambda: hashlib.sha256(prefix)).hexdigest()[:12]

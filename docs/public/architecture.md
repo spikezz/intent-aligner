@@ -111,6 +111,8 @@ Codex 从 `response_item` 的 `reasoning` 中读取 `summary_text`，同一条�
 
 Claude Code 插件在 `Stop` 和 `SessionEnd` 启动后台进程。后台进程按相对路径排序，使用已安装的 `intent_aligner` 包内所有 Python 和 YAML 文件的相对路径与内容计算 SHA-256 摘要。只有 `status.json` 记录了同一会话的成功切分，两个输出文件都在，且原始会话文件的字节数、纳秒修改时间、纳秒变更时间、inode 和 `cutter` 摘要都相同，才复用切分结果。缺少摘要时重新切分。
 
+每次重新切分时，`cut` 在 `cuts/` 下新建目录，写完 `claude-<ID>.jsonl` 和 `units.jsonl` 后，原子替换 `status.json`，一次发布两个文件。调用方通过 `intent-aligner status DIR` 返回的 `cut.output` 找到最近一次成功切分的目录。复用结果时目录不变。下次切分成功后会删除旧目录，需要长期保留这两个文件的调用方应提前复制。
+
 启用自动构图后，`SessionEnd` 根据后端、原始模型名、合并记录的字节和切分器摘要选择 `runs/` 下的快照目录，因此只会续用同一切分器的压缩摘要、分段和抽取结果。通过 `run.sh` 手动续跑时，压缩和抽取命令也会在读取已有结果前核对目录名中的摘要，不符时停止。
 
 ## 切块和拼接
