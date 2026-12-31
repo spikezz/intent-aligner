@@ -423,6 +423,19 @@ def test_stop_before_execution_needs_evidence_of_the_user(tmp_path: Path) -> Non
         list(claude_units(_write(tmp_path, row | {"toolCallEnded": "unexpected"})))
 
 
+@pytest.mark.parametrize("source", ["hook", "config", "classifier", "user_temporary"])
+def test_accepted_call_can_still_be_stopped_before_it_runs(tmp_path: Path, source: str) -> None:
+    row = _result(
+        "Stopped",
+        is_error=True,
+        toolCallEnded="stopped_before_run",
+        toolDenialKind="user-rejected",
+        permissionDecision={"source": source, "decision": "accept"},
+    )
+    (signal,) = claude_units(_write(tmp_path, row))
+    assert signal.kind == "user_signal" and signal.signal == "interrupt"
+
+
 def test_stop_before_execution_preserves_the_denial_source(tmp_path: Path) -> None:
     row = _result(_REJECT + "Wait here", is_error=True, toolCallEnded="stopped_before_run")
     row["permissionDecision"] = {"source": "user_reject", "decision": "reject"}

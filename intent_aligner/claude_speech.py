@@ -319,7 +319,8 @@ def tool_interrupt(row: Row, text: str) -> bool:
         return True
     ended = row.get("toolCallEnded")
     if ended == "stopped_before_run":
-        # Stopping a batch marks its waiting calls user-rejected, but names no person or decision.
+        # Stopping a batch marks its waiting calls user-rejected. An earlier accept does not
+        # explain that mark, but a rejection or a personal denial is a decision of its own.
         return (
             denial == "user-rejected"
             and decision != "reject"

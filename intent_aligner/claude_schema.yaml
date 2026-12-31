@@ -1440,7 +1440,7 @@ record:user:
     thinkingMetadata.maxThinkingTokens: {since: 2.1.32, owner: none, handling: bookkeeping, values: integer, note: "Checked within the enclosing field."}
     timestamp: *timestamp_2_0_74
     todos: {since: 2.1.32, owner: none, handling: bookkeeping, values: empty, note: "Reserved for task state without any user wording."}
-    toolCallEnded: {since: 2.1.353, owner: user, handling: captured, values: ["stopped_during_run", "stopped_before_run"], note: "Keep the stop phase on the source. A call stopped while running is an interrupt. A call stopped before it ran is one only if it is marked user-rejected without a personal denial or permission decision."}
+    toolCallEnded: {since: 2.1.353, owner: user, handling: captured, values: ["stopped_during_run", "stopped_before_run"], note: "Keep the stop phase on the source. A call stopped while running is an interrupt. A call stopped before it ran is one only if it is marked user-rejected and neither toolDenialByPerson nor a rejecting permission decision is present. An accept does not rule out a later stop."}
     toolDenialAfterRun: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Like toolDenialBeforeRun, this flag records only the phase of a denial. The result carries the wording and toolDenialByPerson identifies a personal decision."}
     toolDenialBeforeRun: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Execution phase of the denial."}
     toolDenialByPerson: {since: 2.1.358, owner: user, handling: captured, values: boolean, note: "Identifies a personal denial before any wording is interpreted."}
