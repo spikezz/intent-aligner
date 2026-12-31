@@ -335,7 +335,12 @@ class Ledger:
                 rival = end if pasted is None else pasted
             return found if found < rival else None
 
-        def finish(entry: _Entry, exit_row: _Entry | None = None, withdrawn: bool = False) -> bool:
+        def finish(
+            entry: _Entry,
+            exit_row: _Entry | None = None,
+            withdrawn: bool = False,
+            copy: int | None = None,
+        ) -> bool:
             """Tell whether the entry has a delivery."""
             removed = exit_row is not None and exit_row.operation == "remove"
             line = exit_row.line if exit_row and removed else entry.line
@@ -347,7 +352,9 @@ class Ledger:
                 delivered[deliveries[i].line] = None
                 self.matched.add(deliveries[i].line)
 
-            if exit_row and not withdrawn and (copy := system_copy(entry, exit_row)) is not None:
+            if copy is None and exit_row and not withdrawn:
+                copy = system_copy(entry, exit_row)
+            if copy is not None:
                 consume(copy)
                 notes = _edges(entry.text)
             else:
@@ -391,6 +398,11 @@ class Ledger:
                     part = Part(kind="reminder", raw=note, body=note)
                     self.fallback.setdefault(line, []).append((part, removed))
             return bool(delivered)
+
+        # Entries that an exit without text took or skipped without a delivery, by their words,
+        # and where their fallback stands.
+        lost: dict[str, deque[tuple[_Entry, Position]]] = defaultdict(deque)
+        explained: set[Position] = set()
 
         leaves_by_name = set(named.values())
         pending: OrderedDict[Position, _Entry] = OrderedDict()
@@ -528,12 +540,50 @@ class Ledger:
                         and stale < position
                         and not arrives(pending[stale], e.line)
                     ):
-                        finish(take(stale), withdrawn=True)
+                        skipped = take(stale)
+                        finish(skipped, withdrawn=True)
+                        lost[skipped.whole].append((skipped, skipped.line))
                 q = take(position)
             else:
                 continue
-            if not finish(q, e, e.operation == "popAll") and e.operation != "popAll":
+            if finish(q, e, e.operation == "popAll"):
+                explained.add(e.line)
+            elif e.operation != "popAll":
                 missing -= 1
+                if not e.text:
+                    lost[q.whole].append((q, e.line if e.operation == "remove" else q.line))
+
+        # The next delivery after an exit without text shows what that exit took. If it is a system
+        # delivery, its words are no speech. After a delivery by the user, or once the queue has
+        # been empty, the system can be repeating typed words instead.
+        unexplained = set(blank_exits) - explained
+        blank = [e for e in self._entries if e.line in unexplained]
+        prompts = [d.line for d in deliveries if not d.wholes]
+        starts = sorted(missing_deliveries)
+        copies: list[tuple[_Entry, _Entry, int]] = []
+        for i, d in enumerate(deliveries):
+            index = bisect_left(blank, d.line, key=lambda e: e.line) - 1
+            if i in used or not d.wholes or index < 0:
+                continue
+            exit_row = blank[index]
+            if any(exit_row.ids) and any(d.ids):
+                continue
+            if bisect_left(prompts, exit_row.line) != bisect_left(prompts, d.line):
+                continue
+            for whole in filter(None, d.wholes):
+                if not (left := lost[whole]):
+                    continue
+                entry, place = left[0]
+                if entry.line < exit_row.line and bisect_right(starts, entry.line) == bisect_right(
+                    starts, exit_row.line
+                ):
+                    left.popleft()
+                    del self.fallback[place]
+                    del blank[index]
+                    copies.append((entry, exit_row, i))
+                    break
+        for entry, exit_row, i in copies:
+            finish(entry, exit_row, copy=i)
         if pending:
             # Enqueue positions can precede the last exit. Rewind the unused deliveries once.
             everything.queues.clear()
