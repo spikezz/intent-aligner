@@ -1742,6 +1742,33 @@ _META = {"isMeta": True}
         ),
         pytest.param(
             [
+                *(_enqueue(words) for words in ("b", "b", "b\n")),
+                _queue("remove", "b"),
+                user("one", "b"),
+                _queue("dequeue"),
+                user("two", "b"),
+                _queue("dequeue"),
+                user("three", "b"),
+            ],
+            [("user_message", "b")] * 3,
+            id="entries-that-differ-in-whitespace-leave-in-order",
+        ),
+        pytest.param(
+            [
+                _enqueue("a"),
+                _enqueue(_NOTE),
+                _queue("remove") | {"commandUuid": "c"},
+                _attachment(
+                    "queued_command", prompt=_NOTE, origin={"kind": "human"}, source_uuid="c"
+                ),
+                _queue("remove"),
+                user("u", "a"),
+            ],
+            [("user_message", _NOTE), ("user_message", "a")],
+            id="an-identifier-finds-a-later-pasted-notification",
+        ),
+        pytest.param(
+            [
                 _enqueue(_NOTE),
                 _enqueue(_NOTE),
                 _queue("dequeue"),
@@ -1761,12 +1788,361 @@ _META = {"isMeta": True}
             [("user_message", "a")],
             id="a-delivery-can-lack-one-identifier",
         ),
+        *(
+            pytest.param(
+                [
+                    _enqueue(_REM + words),
+                    _queue("remove", _REM + words),
+                    _attachment("queued_command", prompt=words, origin={"kind": "human"}),
+                ],
+                [("observation", _REM), ("user_message", words)],
+                id=f"a-reminder-only-in-the-copy-of-a-pasted-{name}-stays",
+            )
+            for name, words in (("notification", _NOTE), ("peer-message", _PEER))
+        ),
     ],
 )
 def test_queue_copy_and_delivery_agree_on_the_author(
     tmp_path: Path, rows: list[Row], expected: list[tuple[str, str]]
 ) -> None:
     assert _texts(list(claude_units(_write(tmp_path, *rows)))) == expected
+
+
+@pytest.mark.parametrize("words", [_NOTE, _PEER])
+@pytest.mark.parametrize(
+    ("exit_ids", "delivery_ids"),
+    [
+        ({"commandUuid": "c"}, {"source_uuid": "c"}),
+        ({"deliveryId": "d"}, {"delivery_id": "d"}),
+        ({"commandUuid": "c", "deliveryId": "d"}, {"source_uuid": "c", "delivery_id": "d"}),
+    ],
+)
+def test_identified_paste_is_only_the_users(
+    tmp_path: Path, words: str, exit_ids: Row, delivery_ids: Row
+) -> None:
+    rows = [
+        _enqueue(words),
+        _queue("remove", words) | exit_ids,
+        _attachment("queued_command", prompt=words, origin={"kind": "human"}, **delivery_ids),
+    ]
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == [("user_message", words)]
+
+
+@pytest.mark.parametrize("first", ["dequeue", "remove"])
+@pytest.mark.parametrize("second", ["dequeue", "remove"])
+def test_exit_without_text_leaves_the_entry_that_a_later_exit_names(
+    tmp_path: Path, first: str, second: str
+) -> None:
+    """The first words have no delivery. The second words arrive once."""
+    rows = [_enqueue("a"), _enqueue("b"), _queue(first), _queue(second, "b"), user("u", "b")]
+    items = claude_units(_write(tmp_path, *rows))
+    assert sorted((i.body, i.delivered) for i in items if i.kind == "user_message") == [
+        ("a", first == "remove"),
+        ("b", True),
+    ]
+
+
+def _sent(prompt: str, **fields: Any) -> Row:
+    """Several deliveries in one file need different record IDs."""
+    return _attachment("queued_command", prompt=prompt, **fields) | {"uuid": f"sent {prompt}"}
+
+
+@pytest.mark.parametrize("operation", ["dequeue", "remove"])
+@pytest.mark.parametrize("paste", [_NOTE, _PEER])
+@pytest.mark.parametrize("order", ["PSU", "SPU", "PUS", "USP"])
+def test_exits_without_text_recognise_a_pasted_notification(
+    tmp_path: Path, operation: str, paste: str, order: str
+) -> None:
+    """P is pasted by the user, S comes from the system and U is typed."""
+    words = {"P": paste, "S": "from the system", "U": "typed"}
+    rows = [_enqueue(words[name]) for name in order]
+    for name in order:
+        author: Row = {"isMeta": True} if name == "S" else {"origin": {"kind": "human"}}
+        rows += [_queue(operation), _sent(words[name], **author)]
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == [
+        ("observation" if name == "S" else "user_message", words[name]) for name in order
+    ]
+
+
+def test_pasted_notification_can_leave_before_an_older_system_entry(tmp_path: Path) -> None:
+    """The last exit names its entry, so the first two can only take the others."""
+    last = "<task-notification>last</task-notification>"
+    rows = [
+        *(_enqueue(words) for words in ("a", _NOTE, last)),
+        _queue("remove"),
+        _sent(_NOTE, origin={"kind": "human"}),
+        _queue("remove"),
+        _sent("a", isMeta=True),
+        _queue("remove", last),
+        _sent(last, origin={"kind": "task-notification"}),
+    ]
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == [
+        ("user_message", _NOTE),
+        ("observation", "a"),
+        ("observation", last),
+    ]
+
+
+def test_dequeue_keeps_an_older_entry_that_arrives_later(tmp_path: Path) -> None:
+    rows = [
+        *(_enqueue(words) for words in ("a", "b", _NOTE)),
+        *(_queue(operation) for operation in ("remove", "dequeue", "remove")),
+        *(_sent(words, origin={"kind": "human"}) for words in ("a", _NOTE, "b")),
+    ]
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == [
+        ("user_message", words) for words in ("a", _NOTE, "b")
+    ]
+
+
+@pytest.mark.parametrize("first", ["dequeue", "remove"])
+def test_missing_delivery_does_not_shift_later_entries(tmp_path: Path, first: str) -> None:
+    """Only the words that never arrived are recovered from the queue."""
+    rows = [
+        *(_enqueue(words) for words in "abcd"),
+        _queue(first),
+        _queue("dequeue", "b"),
+        user("b", "b"),
+        _queue("dequeue"),
+        user("c", "c", isMeta=True),
+        _queue("remove"),
+        user("d", "d"),
+    ]
+    assert sorted(_texts(list(claude_units(_write(tmp_path, *rows))))) == [
+        ("observation", "c"),
+        *(("user_message", words) for words in "abd"),
+    ]
+
+
+def _by_user(words: str, **fields: Any) -> Row:
+    return _sent(words, origin={"kind": "human"}, **fields)
+
+
+_ID = {"commandUuid": "c"}
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        pytest.param(
+            [
+                *(_enqueue(words) for words in "abc"),
+                _queue("remove"),
+                _queue("remove") | _ID,
+                _queue("remove", "b"),
+                _by_user("c"),
+                _sent("a", isMeta=True, source_uuid="c"),
+                _sent("b", isMeta=True),
+            ],
+            [("user_message", "c"), ("observation", "a"), ("observation", "b")],
+            id="a later exit has reserved the oldest entry's delivery",
+        ),
+        pytest.param(
+            [
+                *(_enqueue(words) for words in "ab"),
+                _queue("dequeue"),
+                _by_user("b"),
+                _queue("dequeue") | _ID,
+                _by_user("a", source_uuid="c"),
+            ],
+            [("user_message", "b"), ("user_message", "a")],
+            id="dequeue keeps an entry with a reserved delivery",
+        ),
+        pytest.param(
+            [
+                *(_enqueue(words) for words in "ab"),
+                _queue("dequeue") | {"commandUuid": "other"},
+                _by_user("b"),
+                _queue("dequeue"),
+                _by_user("a", source_uuid="c"),
+            ],
+            [("user_message", "b"), ("user_message", "a")],
+            id="an exit with an unknown ID keeps an entry with an identified delivery",
+        ),
+        pytest.param(
+            [
+                *(_enqueue(words) for words in "dcf"),
+                _queue("remove"),
+                _queue("dequeue", "c"),
+                _queue("popAll"),
+                _queue("remove"),
+                _by_user("f"),
+                _sent("c", isMeta=True),
+            ],
+            [("user_message", "d"), ("user_message", "f"), ("observation", "c")],
+            id="popAll empties the queue before another exit",
+        ),
+        pytest.param(
+            [
+                *(_enqueue(words) for words in "abc"),
+                _queue("dequeue"),
+                _queue("remove", "c"),
+                _queue("dequeue") | {"commandUuid": "other"},
+                _by_user("b", source_uuid="c"),
+                _by_user("c"),
+            ],
+            [("user_message", "a"), ("user_message", "b"), ("user_message", "c")],
+            id="an exit with an unknown ID cannot take an identified delivery",
+        ),
+        pytest.param(
+            [
+                *(_enqueue(words) for words in "baa"),
+                _queue("remove"),
+                _queue("dequeue", "a"),
+                _by_user("a"),
+                _queue("dequeue") | _ID,
+                _by_user("a", source_uuid="c") | {"uuid": "second a"},
+            ],
+            [("user_message", "b"), ("user_message", "a"), ("user_message", "a")],
+            id="a later exit that names the same words can take the delivery",
+        ),
+    ],
+)
+def test_oldest_entry_is_skipped_only_for_a_delivery_of_its_successor(
+    tmp_path: Path, rows: list[Row], expected: list[tuple[str, str]]
+) -> None:
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == expected
+
+
+@pytest.mark.parametrize("op", ["remove", "dequeue"])
+@pytest.mark.parametrize(
+    ("named_id", "first_id", "second_id"),
+    [("y", "x", "y"), ("y", None, "y"), (None, None, None), (None, "x", None), ("y", None, None)],
+)
+def test_named_exit_leaves_only_one_of_two_equal_deliveries(
+    tmp_path: Path, op: str, named_id: str | None, first_id: str | None, second_id: str | None
+) -> None:
+    rows = [
+        *(_enqueue(words) for words in "abb"),
+        _queue(op),
+        _queue("remove", "b") | {"commandUuid": named_id},
+        _by_user("b", source_uuid=first_id) | {"uuid": "first"},
+        _by_user("b", source_uuid=second_id) | {"uuid": "second"},
+        _queue("popAll"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [
+        ("a", False),
+        ("b", True),
+        ("b", True),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("queued", "exits", "delivered"),
+    [
+        ("abbb", ["", "b", ""], ["b", "b", "b"]),
+        ("abcd", ["", "", "d"], ["b", "c", "d"]),
+        ("abb", ["", "b"], ["b", "system b"]),
+        ("abb", ["", "b"], ["system b", "b"]),
+        ("abbc", ["", "", "c"], ["system b", "b", "c"]),
+    ],
+)
+def test_complete_deliveries_leave_only_the_skipped_entry_undelivered(
+    tmp_path: Path, queued: str, exits: list[str], delivered: list[str]
+) -> None:
+    """A system copy of the same words is a delivery too."""
+    rows = [
+        *(_enqueue(words) for words in queued),
+        *(_queue("remove", words) for words in exits),
+        *(
+            (
+                _sent(words.removeprefix("system "), isMeta=True)
+                if words.startswith("system ")
+                else _by_user(words)
+            )
+            | {"uuid": f"delivery-{i}"}
+            for i, words in enumerate(delivered)
+        ),
+        _queue("popAll"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [
+        ("a", False),
+        *((words, True) for words in delivered if not words.startswith("system ")),
+    ]
+
+
+def test_exit_with_other_ids_does_not_explain_a_missing_delivery(tmp_path: Path) -> None:
+    rows = [
+        *(_enqueue(words) for words in "abb"),
+        _queue("remove"),
+        _queue("remove", "b") | _ID,
+        _by_user("b", source_uuid="other"),
+        _queue("popAll"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"].count(
+        ("b", True)
+    ) == 2
+
+
+@pytest.mark.parametrize("later", ["popAll", "reserved"])
+def test_named_exit_that_cannot_take_the_delivery_does_not_keep_it(
+    tmp_path: Path, later: str
+) -> None:
+    named = _queue("popAll", "b") if later == "popAll" else _queue("remove", "b") | _ID
+    rows = [
+        *(_enqueue(words) for words in "abb"),
+        _queue("remove"),
+        named,
+        *([_by_user("b", source_uuid="c") | {"uuid": "reserved"}] if later == "reserved" else []),
+        _by_user("b"),
+        _queue("popAll"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == (
+        [("a", False), ("b", False), ("b", True)]
+        if later == "popAll"
+        else [("a", False), ("b", True), ("b", True)]
+    )
+
+
+def test_delivery_reserved_for_a_named_entry_is_not_its_equals(tmp_path: Path) -> None:
+    rows = [
+        *(_enqueue(words) for words in "aab"),
+        _queue("dequeue"),
+        _queue("remove", "a") | _ID,
+        _by_user("a", source_uuid="c"),
+        _queue("remove"),
+        _by_user("b"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [
+        ("a", False),
+        ("a", True),
+        ("b", True),
+    ]
+
+
+@pytest.mark.parametrize("words", [_NOTE, _PEER])
+@pytest.mark.parametrize("system_first", [False, True])
+@pytest.mark.parametrize("user_has_note", [False, True])
+def test_reminder_is_compared_with_the_users_delivery_of_the_same_ids(
+    tmp_path: Path, words: str, system_first: bool, user_has_note: bool
+) -> None:
+    ids = {"source_uuid": "c", "delivery_id": "d"}
+    arrivals = [
+        _sent(
+            words + (_REM if user_has_note else ""),
+            origin={"kind": "human"},
+            **ids,
+        ),
+        _sent(words + ("" if user_has_note else _REM), isMeta=True, **ids),
+    ]
+    if system_first:
+        arrivals.reverse()
+    alone = _texts(list(claude_units(_write(tmp_path, *arrivals))))
+    copy = [
+        _enqueue(words + _REM),
+        _queue("remove", words + _REM) | {"commandUuid": "c", "deliveryId": "d"},
+    ]
+    missing = [] if user_has_note else [("observation", _REM)]
+    assert _texts(list(claude_units(_write(tmp_path, *copy, *arrivals)))) == missing + alone
+
+
+def test_exit_without_text_cannot_take_only_named_entries(tmp_path: Path) -> None:
+    rows = [_enqueue("a"), _queue("dequeue"), _queue("remove", "a"), user("u", "a")]
+    assert _texts(list(claude_units(_write(tmp_path, *rows)))) == [("user_message", "a")]
 
 
 def test_cached_reminder_is_compared_without_line_breaks(tmp_path: Path) -> None:
@@ -1781,6 +2157,13 @@ def test_short_prompt_with_an_ellipsis_is_not_a_preview(tmp_path: Path, cut: str
     cache = {"type": "last-prompt", "sessionId": "s", "lastPrompt": cut + "…"}
     items = list(claude_units(_write(tmp_path, user("u", "a\n" + _REM), cache)))
     assert ("user_message", cut + "…") in _texts(items)
+
+
+def test_unknown_long_prompt_can_end_with_an_angle_bracket(tmp_path: Path) -> None:
+    prompt = "x" * 193 + "<…"
+    cache = {"type": "last-prompt", "sessionId": "s", "lastPrompt": prompt}
+    items = list(claude_units(_write(tmp_path, user("u", "a\n" + _REM), cache)))
+    assert ("user_message", prompt) in _texts(items)
 
 
 def test_clipped_preview_keeps_its_unknown_complete_reminder(tmp_path: Path) -> None:

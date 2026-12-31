@@ -368,12 +368,18 @@ def _resolve_prompts(
             continue
         opening = max(prompt.rfind("<system-reminder"), prompt.rfind("<", -len("<system-reminder")))
         # The CLI cuts after 200 characters and trims. The preview can end inside a known
-        # reminder, which then has no closing tag.
+        # reminder, which then has no closing tag. A shorter piece of the tag could be the
+        # user's own text unless the words before it are known.
         if (
             opening >= 0
             and prompt.endswith("…")
             and len(prompt.encode("utf-16-le")) > 2 * 190
             and any(note.startswith(_prompt_key(prompt[opening:-1])) for note in reminders)
+            and (
+                prompt.startswith("<system-reminder", opening)
+                or not (before := _prompt_key(split_reminders(prompt[:opening])[1]))
+                or before in words
+            )
         ):
             prompt = prompt[:opening]
         leading, middle, trailing = split_reminders(prompt)
