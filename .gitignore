@@ -6,10 +6,9 @@
 !/README.md
 !/README.en.md
 !/pyproject.toml
-!/uv.lock
 !/.claude-plugin/
 !/.github/
-!/hooks/
+!/plugins/
 !/.githooks/
 !/intent_aligner/
 !/cli_tracking/

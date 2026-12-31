@@ -50,6 +50,37 @@ def test_clean_history_and_untracked_private_data(repo: Path) -> None:
     assert result.returncode == 0, result.stderr
 
 
+def test_plugin_files_and_their_old_paths_pass_the_history_scan(repo: Path) -> None:
+    moved = (".claude-plugin/plugin.json", "hooks/hooks.json", "uv.lock")
+    for path in moved:
+        file = repo / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("Synthetic plugin file.")
+    git(repo, "add", *moved)
+    git(repo, "commit", "-qm", "Original plugin layout")
+
+    plugin = repo / "plugins/claude-code"
+    plugin.mkdir(parents=True)
+    for path in moved:
+        (plugin / path).parent.mkdir(parents=True, exist_ok=True)
+        git(repo, "mv", path, f"plugins/claude-code/{path}")
+    for path in (
+        "LICENSE",
+        "README.md",
+        "README.zh.md",
+        "pyproject.toml",
+        "src/hook.py",
+        "tests/test_hook.py",
+    ):
+        file = plugin / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("Synthetic plugin file.")
+    git(repo, "add", "plugins")
+    git(repo, "commit", "-qm", "Move the plugin")
+    result = scan(repo, "--history", "HEAD")
+    assert result.returncode == 0, result.stderr
+
+
 def test_public_bot_attribution_is_preserved(repo: Path) -> None:
     git(
         repo,
@@ -68,6 +99,8 @@ def test_public_bot_attribution_is_preserved(repo: Path) -> None:
         "corpus/results/README.md",
         "playground/topics.yaml",
         "docs/status.md",
+        "plugins/claude-code/.venv/dependency.py",
+        "plugins/claude-code/worker.log",
         "notes.txt",
     ],
 )

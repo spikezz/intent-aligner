@@ -74,7 +74,7 @@ def _start_worker(directory: Path, request: _Request) -> None:
     probe.unlink(missing_ok=True)
     with (directory / "worker.log").open("ab") as log:
         process = subprocess.Popen(
-            [sys.executable, "-I", "-m", "intent_aligner.hook", "--work"],
+            [sys.executable, "-I", str(Path(__file__).resolve()), "--work"],
             cwd=directory,
             start_new_session=True,
             stdin=subprocess.PIPE,

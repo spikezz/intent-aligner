@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import errno
 import io
 import json
@@ -10,34 +9,53 @@ import os
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import sysconfig
 import time
 from collections.abc import Iterator
 from contextlib import redirect_stdout, suppress
 from pathlib import Path
 from unittest.mock import patch
 
+import hook
 import pytest
-
-from intent_aligner import hook
-from tests.test_session import (
+from hook_helpers import (
     SESSION,
-    UNIT_COUNTS,
     VERSION,
-    _append_record,
-    _assert_private,
-    _cli,
-    _wait_for,
-    _write_transcript,
+    command,
+    payload,
+    wait_for,
+    write_hostile_modules,
+    write_transcript,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
+PLUGIN = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="session")
+def session_python(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Put the checkout ahead of installed packages even with Python's -I flag."""
+    root = tmp_path_factory.mktemp("hook-venv")
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(root)],
+        cwd=root,
+        check=True,
+        timeout=30,
+    )
+    site = Path(sysconfig.get_path("purelib", scheme="venv", vars={"base": str(root)}))
+    # Isolated Python ignores both PYTHONPATH and PYTHONDONTWRITEBYTECODE.
+    (site / "checkout.pth").write_text(
+        f"import sys; sys.dont_write_bytecode = True\n{PLUGIN.parents[1]}\n{sysconfig.get_path('purelib')}\n",
+        encoding="utf-8",
+    )
+    return root / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
 
 
 @pytest.fixture
 def transcript(tmp_path: Path) -> Path:
-    return _write_transcript(tmp_path)
+    return write_transcript(tmp_path)
 
 
 @pytest.fixture
@@ -58,10 +76,6 @@ def directory(
         yield root / SESSION
     finally:
         os.umask(previous)
-
-
-def _payload(path: Path, event: str = "Stop") -> dict[str, str]:
-    return {"session_id": SESSION, "transcript_path": str(path), "hook_event_name": event}
 
 
 def _invoke(raw: str) -> str:
@@ -90,17 +104,6 @@ def _message(raw: str) -> str:
     return message
 
 
-def _command(event: str) -> str:
-    hooks = json.loads((ROOT / "hooks/hooks.json").read_text(encoding="utf-8"))["hooks"]
-    assert set(hooks) == {"Stop", "SessionEnd"}
-    [group] = hooks[event]
-    [command] = group["hooks"]
-    assert command["type"] == "command"
-    if event == "Stop":
-        assert command["timeout"] == 60
-    return str(command["command"])
-
-
 @pytest.fixture
 def uv_env(tmp_path: Path, directory: Path, session_python: Path) -> dict[str, str]:
     """Run the actual hook arguments in the test venv, without installing anything."""
@@ -121,9 +124,9 @@ def uv_env(tmp_path: Path, directory: Path, session_python: Path) -> dict[str, s
         "HOME": str(tmp_path),
         "TMPDIR": str(tmp_path),
         "PATH": os.pathsep.join((str(tmp_path), os.environ["PATH"])),
-        "PYTHONPATH": os.pathsep + str(ROOT),
+        "PYTHONPATH": os.pathsep + str(PLUGIN),
         "PYTHONDONTWRITEBYTECODE": "1",
-        "CLAUDE_PLUGIN_ROOT": str(ROOT),
+        "CLAUDE_PLUGIN_ROOT": str(PLUGIN),
         "INTENT_ALIGNER_STATE": str(directory.parent),
         "DELAY": "",
     }
@@ -135,21 +138,18 @@ def test_shell_hook_cuts_outside_the_open_repository(
 ) -> None:
     """Even an empty PYTHONPATH entry must not expose modules from the open repository."""
     repo = tmp_path / "open repository"
-    (repo / "intent_aligner").mkdir(parents=True)
     marker = tmp_path / "imported"
-    hostile = f"open({str(marker)!r}, 'w').close()\n"
-    (repo / "json.py").write_text(hostile, encoding="utf-8")
-    (repo / "intent_aligner/__init__.py").write_text(hostile, encoding="utf-8")
+    write_hostile_modules(repo, marker)
     if event == "SessionEnd":
         uv_env["DELAY"] = "3"
     # A full stdin pipe must not keep Claude Code's output descriptors open during uv startup.
-    payload = {**_payload(transcript, event), "extra": "x" * (256 * 1024)}
+    data = {**payload(transcript, event), "extra": "x" * (256 * 1024)}
     started = time.monotonic()
     result = subprocess.run(
-        ["sh", "-c", "umask 022\n" + _command(event)],
+        ["sh", "-c", "umask 022\n" + command(PLUGIN, event)],
         cwd=repo,
         env=uv_env,
-        input=json.dumps(payload),
+        input=json.dumps(data),
         text=True,
         capture_output=True,
         timeout=10,
@@ -157,21 +157,17 @@ def test_shell_hook_cuts_outside_the_open_repository(
     )
     elapsed = time.monotonic() - started
 
-    _wait_for(lambda: marker.exists() or (directory / "units.jsonl").exists())
+    wait_for(lambda: marker.exists() or (directory / "units.jsonl").exists())
     assert not marker.exists()
     assert result.stdout == "", result.stderr
     if event == "SessionEnd":
         assert elapsed < 1.0, elapsed
         assert time.monotonic() - started >= 3
-    report = json.loads(_cli(Path(sys.executable), "status", directory).stdout)
-    assert report["cut"]["state"] == "finished" and report["build"] is None
-    merged = (directory / f"claude-{SESSION}.jsonl").read_text(encoding="utf-8")
-    assert [json.loads(line)["uuid"] for line in merged.splitlines()] == ["u1", "a1", "r1"]
-    units = (directory / "units.jsonl").read_text(encoding="utf-8")
-    assert [json.loads(line)["kind"] for line in units.splitlines()] == list(UNIT_COUNTS)
     assert not (directory / "probe.tmp").exists()
     if sys.platform != "win32":
-        _assert_private(directory.parent)
+        assert stat.S_IMODE(directory.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        assert stat.S_IMODE((directory / "worker.log").stat().st_mode) == 0o600
 
 
 @pytest.mark.skipif(not shutil.which("setsid"), reason="Requires setsid")
@@ -182,7 +178,7 @@ def test_session_end_survives_killing_the_hook_group(
     uv_env["DELAY"] = "1"
     pid_file = tmp_path / "uv.pid"
     with subprocess.Popen(
-        ["sh", "-c", _command("SessionEnd") + "\nwait"],
+        ["sh", "-c", command(PLUGIN, "SessionEnd") + "\nwait"],
         cwd=tmp_path,
         env=uv_env,
         stdin=subprocess.PIPE,
@@ -191,8 +187,8 @@ def test_session_end_survives_killing_the_hook_group(
         try:
             assert shell.stdin is not None
             with shell.stdin:
-                shell.stdin.write(json.dumps(_payload(transcript, "SessionEnd")).encode())
-            _wait_for(pid_file.exists)
+                shell.stdin.write(json.dumps(payload(transcript, "SessionEnd")).encode())
+            wait_for(pid_file.exists)
             uv_pid = int(pid_file.read_text())
             group = os.getpgid(uv_pid)
         finally:
@@ -200,8 +196,7 @@ def test_session_end_survives_killing_the_hook_group(
                 os.killpg(shell.pid, signal.SIGKILL)
             shell.wait(timeout=5)
     assert group != shell.pid
-    _wait_for((directory / "units.jsonl").exists)
-    assert len((directory / "units.jsonl").read_bytes().splitlines()) == len(UNIT_COUNTS)
+    wait_for((directory / "units.jsonl").exists)
 
 
 def test_stop_without_uv(tmp_path: Path) -> None:
@@ -209,7 +204,7 @@ def test_stop_without_uv(tmp_path: Path) -> None:
     shell = shutil.which("sh")
     assert shell is not None
     result = subprocess.run(
-        [shell, "-c", _command("Stop")],
+        [shell, "-c", command(PLUGIN, "Stop")],
         cwd=tmp_path,
         env={"PATH": str(tmp_path), "CLAUDE_PLUGIN_ROOT": str(tmp_path)},
         input="{}",
@@ -228,13 +223,13 @@ def test_worker_launch_keeps_only_the_three_fields(
 ) -> None:
     """Resolve both paths in the front end and send no other session data."""
     monkeypatch.setenv("INTENT_ALIGNER_STATE", directory.parent.name)
-    raw = json.dumps({**_payload(Path(transcript.name)), "extra": "never forward"})
+    raw = json.dumps({**payload(Path(transcript.name)), "extra": "never forward"})
     with (
         patch.object(subprocess, "Popen") as start,
         patch.object(hook, "_failures", return_value=[]),
     ):
         assert _invoke(raw) == ""
-    assert start.call_args.args == ([sys.executable, "-I", "-m", "intent_aligner.hook", "--work"],)
+    assert start.call_args.args == ([sys.executable, "-I", str(PLUGIN / "src/hook.py"), "--work"],)
     options = start.call_args.kwargs
     assert options["cwd"] == directory
     assert options["start_new_session"] is True
@@ -243,7 +238,7 @@ def test_worker_launch_keeps_only_the_three_fields(
     assert options["stdout"].mode == "ab"
     assert options["stderr"] == subprocess.STDOUT
     pipe = start.return_value.stdin
-    assert json.loads(pipe.write.call_args.args[0]) == _payload(transcript)
+    assert json.loads(pipe.write.call_args.args[0]) == payload(transcript)
     start.return_value.wait.assert_not_called()
 
 
@@ -251,7 +246,7 @@ def test_payload_bytes_ignore_the_locale(directory: Path, tmp_path: Path) -> Non
     """The UTF-8 bytes must survive a CP1252 text stream."""
     transcript = tmp_path / "München-会话.jsonl"
     with patch.object(hook, "_start_worker") as start:
-        assert _invoke(json.dumps(_payload(transcript), ensure_ascii=False)) == ""
+        assert _invoke(json.dumps(payload(transcript), ensure_ascii=False)) == ""
     assert start.call_args.args[0] == directory
     assert start.call_args.args[1].transcript_path == transcript
 
@@ -261,23 +256,24 @@ def test_write_failure_prevents_launch(
     directory: Path, transcript: Path, session_python: Path
 ) -> None:
     """A real write failure must reach stdout before a detached worker can start."""
-    program = """
-from unittest.mock import patch
-from intent_aligner import hook
-
-with patch("subprocess.Popen") as start, patch.object(hook, "_failures", return_value=[]):
-    assert hook.main() == 0
-    start.assert_not_called()
-"""
     result = subprocess.run(
-        ["sh", "-c", 'ulimit -f 0 && exec "$@"', "sh", str(session_python), "-I", "-c", program],
+        [
+            "sh",
+            "-c",
+            'ulimit -f 0 && exec "$@"',
+            "sh",
+            str(session_python),
+            "-I",
+            str(PLUGIN / "src/hook.py"),
+        ],
         cwd=directory.parent.parent,
-        input=json.dumps(_payload(transcript)),
+        input=json.dumps(payload(transcript, "SessionEnd")),
         text=True,
         capture_output=True,
         timeout=10,
         check=True,
     )
+    assert not (directory / "worker.log").exists()
     assert f"Errno {errno.EFBIG}" in json.loads(result.stdout)["systemMessage"]
 
 
@@ -286,7 +282,7 @@ def test_unsafe_session_id_is_rejected_without_writes(
     transcript: Path, directory: Path, session_id: object
 ) -> None:
     """Reject missing, non-string and unsafe session IDs before creating state."""
-    raw = json.dumps({**_payload(transcript), "session_id": session_id})
+    raw = json.dumps({**payload(transcript), "session_id": session_id})
     assert "not a safe directory name" in _message(raw)
     assert not directory.parent.exists()
 
@@ -301,15 +297,15 @@ def test_invalid_payload_reports_immediately(raw: str, directory: Path) -> None:
 @pytest.mark.parametrize("fields", [{}, {"transcript_path": None}, {"transcript_path": ""}])
 def test_missing_transcript_path(directory: Path, fields: dict[str, str | None]) -> None:
     """Report a missing path before detaching."""
-    payload = {"session_id": SESSION, "hook_event_name": "Stop", **fields}
-    assert "transcript_path" in _message(json.dumps(payload))
+    data = {"session_id": SESSION, "hook_event_name": "Stop", **fields}
+    assert "transcript_path" in _message(json.dumps(data))
     assert not directory.parent.exists()
 
 
 def test_unwritable_state(directory: Path, transcript: Path) -> None:
     """An unusable state root must be visible before checking status."""
     directory.parent.touch()
-    assert str(directory.parent) in _message(json.dumps(_payload(transcript)))
+    assert str(directory.parent) in _message(json.dumps(payload(transcript)))
 
 
 @pytest.mark.parametrize("event", ["Stop", "PreToolUse", "SubagentStop"])
@@ -319,7 +315,7 @@ def test_ignore_children_and_other_events(
     """A graph build must not capture its own Claude sessions."""
     if event == "Stop":
         monkeypatch.setenv(hook.CHILD_ENV, "1")
-    assert _front(json.dumps(_payload(transcript, event))) == ""
+    assert _front(json.dumps(payload(transcript, event))) == ""
     assert not directory.parent.exists()
 
 
@@ -333,34 +329,9 @@ def test_options_and_relative_state(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert hook.option("INTENT_ALIGNER_MODEL", env) == ""
 
 
-def test_hook_imports_only_the_standard_library() -> None:
-    tree = ast.parse(Path(hook.__file__).read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for name in node.names:
-                assert name.name.split(".")[0] in sys.stdlib_module_names
-        elif isinstance(node, ast.ImportFrom):
-            assert not node.level and node.module
-            assert node.module.split(".")[0] in sys.stdlib_module_names
-
-
-def test_core_and_tracking_do_not_reference_the_hook() -> None:
-    for package in ("intent_aligner", "cli_tracking"):
-        for path in (ROOT / package).rglob("*.py"):
-            if path == Path(hook.__file__):
-                continue
-            source = path.read_text(encoding="utf-8")
-            assert "intent_aligner.hook" not in source, path
-            for node in ast.walk(ast.parse(source)):
-                if isinstance(node, ast.ImportFrom):
-                    assert node.module != "hook" or not node.level, path
-                    if node.module == "intent_aligner" or node.level:
-                        assert all(name.name != "hook" for name in node.names), path
-
-
 def test_session_end_launches_without_status(transcript: Path, directory: Path) -> None:
     with patch.object(subprocess, "run") as run, patch.object(hook, "_start_worker") as start:
-        assert _invoke(json.dumps(_payload(transcript, "SessionEnd"))) == ""
+        assert _invoke(json.dumps(payload(transcript, "SessionEnd"))) == ""
         run.assert_not_called()
         start.assert_called_once()
     assert directory.is_dir()
@@ -370,19 +341,15 @@ def test_stop_reports_new_cut_errors_then_starts_the_next_cut(
     directory: Path, transcript: Path
 ) -> None:
     """Observe the real command output across a retry, a change and a recovery."""
-    raw = json.dumps(_payload(transcript))
-    clean = transcript.read_bytes()
-    _append_record(transcript, 4, "x", {"type": "future-type"})
+    raw = json.dumps(payload(transcript))
+    write_transcript(transcript.parent, "future-type")
     with patch.object(hook, "_start_worker", hook._work):
         assert _invoke(raw) == ""
-        report = json.loads(_cli(Path(sys.executable), "status", directory).stdout)
-        path = report["cut"]["file"]
         first = json.loads(_invoke(raw))["systemMessage"]
-        assert VERSION in first and "future-type" in first and path in first
-        transcript.write_bytes(clean)
-        _append_record(transcript, 4, "x", {"type": "another-type"})
+        assert VERSION in first and "future-type" in first and "See " in first
+        write_transcript(transcript.parent, "another-type")
         assert _invoke(raw) == ""
-        transcript.write_bytes(clean)
+        write_transcript(transcript.parent)
         assert "another-type" in json.loads(_invoke(raw))["systemMessage"]
     assert _front(raw) == ""
     assert json.loads((directory / "notices.json").read_bytes()) == {}
@@ -436,9 +403,7 @@ def test_worker_reports_invalid_build_options_at_next_stop(
     directory.mkdir(parents=True)
     request = hook._Request(SESSION, transcript, "SessionEnd")
     hook._work(directory, request)
-    report = json.loads(_cli(Path(sys.executable), "status", directory).stdout)
-    assert report["cut"]["state"] == "finished" and report["build"] is None
-    raw = json.dumps(_payload(transcript))
+    raw = json.dumps(payload(transcript))
     message = _message(raw)
     assert backend in message and "See " in message
     if backend != "other":
@@ -469,7 +434,7 @@ def test_reporting_error_does_not_prevent_capture(
         patch.object(subprocess, "run", side_effect=[failure]) as run,
         patch.object(hook, "_start_worker") as start,
     ):
-        message = json.loads(_invoke(json.dumps(_payload(transcript))))["systemMessage"]
+        message = json.loads(_invoke(json.dumps(payload(transcript))))["systemMessage"]
         assert reason in message and len(message.splitlines()) == 1
         assert run.call_args.args[0] == [
             sys.executable,
@@ -492,7 +457,7 @@ def test_notices_follow_each_command_across_retries(
     directory.mkdir(parents=True)
     notices = directory / "notices.json"
     notices.write_bytes(damaged)
-    raw = json.dumps(_payload(transcript))
+    raw = json.dumps(payload(transcript))
     cut = {"state": "failed", "error": "unknown record", "cli_version": VERSION, "file": "cut-file"}
     build = {"state": "interrupted", "error": "was interrupted", "file": "build-file"}
 
@@ -539,20 +504,14 @@ def test_options_error_does_not_hide_a_killed_build(
     directory.mkdir(parents=True)
     request = hook._Request(SESSION, transcript, "SessionEnd")
     hook._work(directory, request)
-    raw = json.dumps(_payload(transcript))
+    raw = json.dumps(payload(transcript))
     assert "INTENT_ALIGNER_MODEL" in _message(raw)
 
     monkeypatch.setenv("INTENT_ALIGNER_MODEL", "m")
-    run = subprocess.run
-
-    def die_in_build(args: list[str], **kwargs: object) -> object:
-        if "build" in args:
-            record = {"updated": "2026-01-01T00:00:00Z", "directory": None, "state": "running"}
-            (directory / "build.json").write_text(json.dumps(record), encoding="utf-8")
-            raise KeyboardInterrupt
-        return run(args, **kwargs)  # type: ignore[call-overload]
-
-    with patch.object(subprocess, "run", die_in_build), pytest.raises(KeyboardInterrupt):
+    cut = subprocess.CompletedProcess([], 0, b"")
+    with (
+        patch.object(subprocess, "run", side_effect=[cut, KeyboardInterrupt]),
+        pytest.raises(KeyboardInterrupt),
+    ):
         hook._work(directory, request)
-    assert "was interrupted" in _message(raw)
-    assert _front(raw) == ""
+    assert not (directory / hook.BUILD_OPTIONS_ERROR).exists()

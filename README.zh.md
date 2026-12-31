@@ -164,26 +164,9 @@ PY=$PY scripts/llm-chat.sh --home /some/dir pi   # 对话记录写进 /some/dir
 
 ## Claude Code 插件
 
+[Claude Code 插件](plugins/claude-code/README.zh.md)会把每次会话保存在本地，并在后台把会话记录切分成处理单元。你也可以指定模型，让插件在会话结束时构建意图图谱。
+
 这个插件仍处于实验阶段，尚未在真实的 Claude Code 会话中测试。
-
-先安装 [uv](https://docs.astral.sh/uv/)。首次使用时，uv 会根据 `uv.lock` 准备插件环境。
-
-```bash
-claude plugin marketplace add spikezz/intent-aligner
-claude plugin install intent-aligner@intent-aligner
-```
-
-也可以用 `claude --plugin-dir /path/to/intent-aligner` 免安装试用。在 Claude Code 中运行 `/plugin configure intent-aligner@intent-aligner` 即可修改选项。
-
-每轮结束（`Stop`）和会话结束（`SessionEnd`）时，hook 都会启动独立的后台进程，切分主会话记录。两个事件都无需等待切分或构图完成。hook 会清除 `PYTHONPATH`，并使用 Python 隔离模式（`-I`），因此即使 uv 正在安装插件环境，当前打开的仓库也无法提供被导入的模块。在 `SessionEnd` 时，shell 优先使用 `setsid`。改用 `nohup` 时，uv 在后台进程脱离之前仍属于 hook 的进程组。
-
-将 `INTENT_ALIGNER_BACKEND` 留空即可只做离线记录。设置后端后，后台进程会在 `SessionEnd` 切分成功后构图，并将会话内容发送给所选模型。用 `INTENT_ALIGNER_MODEL` 指定模型。非空的插件选项优先于环境变量。后端与模型要求、输出文件、状态查询、回放和续跑方法见[会话命令](docs/public/session-commands.md)。如果插件更新改变了切分器，下次构图可能会重复调用模型。
-
-结果保存在 `~/.claude/state/intent-aligner/<session-id>/`，直到你手动删除。设置 `INTENT_ALIGNER_STATE` 可更改上级目录。插件将后台进程的输出写入 `worker.log`，用 `notices.json` 记录已提示的错误。
-
-切分或构图失败、中断时，Claude Code 会在下一次 `Stop` 提示一次，附上相关文件路径和已知的 Claude Code 版本。命令仍在运行时，提示会顺延。错误内容发生变化时会再次提示，成功后会清除上次提示。查询状态失败时，hook 会发出警告并继续启动后台进程。启动前还会检查磁盘是否已满。
-
-如果 hook 在 `Stop` 时无法启动，请确认已安装 uv，并在插件目录中运行 `uv sync --frozen --no-dev` 查看原因。
 
 ## 测试
 
