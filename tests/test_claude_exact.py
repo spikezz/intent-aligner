@@ -2062,6 +2062,85 @@ def test_complete_deliveries_leave_only_the_skipped_entry_undelivered(
     ]
 
 
+def test_late_system_delivery_shows_what_an_exit_without_text_took(tmp_path: Path) -> None:
+    rows = [
+        *(_enqueue(words) for words in "abcd"),
+        _queue("dequeue"),
+        _queue("remove"),
+        _by_user("b"),
+        _queue("dequeue"),
+        _by_user("c"),
+        _queue("remove"),
+        _sent("d", isMeta=True),
+        _queue("popAll"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [
+        ("a", False),
+        ("b", True),
+        ("c", True),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        pytest.param(
+            [
+                _enqueue("x"),
+                _queue("dequeue"),
+                _enqueue("z"),
+                _queue("dequeue"),
+                _by_user("z"),
+                _sent("x", isMeta=True),
+            ],
+            [("x", False), ("z", True)],
+            id="the user spoke after the exit",
+        ),
+        pytest.param(
+            [
+                _enqueue("x"),
+                _enqueue("z"),
+                _queue("remove", "x"),
+                _by_user("p"),
+                _queue("dequeue"),
+                _sent("x", isMeta=True),
+            ],
+            [("z", False), ("x", True), ("p", True)],
+            id="the exit names the prompt",
+        ),
+        pytest.param(
+            [
+                _enqueue("x"),
+                _queue("dequeue"),
+                _by_user("p"),
+                _enqueue("z"),
+                _queue("dequeue"),
+                _sent("x", isMeta=True),
+            ],
+            [("x", False), ("p", True), ("z", False)],
+            id="the queue was empty in between",
+        ),
+        pytest.param(
+            [
+                _enqueue("x"),
+                _queue("dequeue"),
+                _by_user("p"),
+                _queue("dequeue"),
+                _sent("x", isMeta=True),
+            ],
+            [("x", False), ("p", True)],
+            id="the exit found an empty queue",
+        ),
+    ],
+)
+def test_system_repeat_does_not_replace_an_undelivered_prompt(
+    tmp_path: Path, rows: list[Row], expected: list[tuple[str, bool]]
+) -> None:
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == expected
+
+
 def test_exit_with_other_ids_does_not_explain_a_missing_delivery(tmp_path: Path) -> None:
     rows = [
         *(_enqueue(words) for words in "abb"),
