@@ -436,6 +436,31 @@ def test_accepted_call_can_still_be_stopped_before_it_runs(tmp_path: Path, sourc
     assert signal.kind == "user_signal" and signal.signal == "interrupt"
 
 
+@pytest.mark.parametrize("ended", [None, "stopped_before_run"])
+@pytest.mark.parametrize("source", [None, "hook", "config", "classifier", "user_temporary"])
+def test_flag_against_a_personal_denial_keeps_the_result(
+    tmp_path: Path, source: str | None, ended: str | None
+) -> None:
+    row = _result(
+        _REJECT + "Template tail",
+        is_error=True,
+        toolDenialKind="user-rejected",
+        toolDenialByPerson=False,
+    )
+    if ended:
+        row["toolCallEnded"] = ended
+    if source:
+        row["permissionDecision"] = {"source": source, "decision": "accept"}
+    (result,) = claude_units(_write(tmp_path, row))
+    assert result.kind == "observation" and result.origin == "tool_result"
+    assert result.text == _REJECT + "Template tail"
+
+    row["permissionDecision"] = {"source": "user_reject", "decision": "reject"}
+    signal, words = claude_units(_write(tmp_path, row))
+    assert signal.kind == "user_signal" and signal.signal == "rejection"
+    assert words.kind == "user_message" and words.body == "Template tail"
+
+
 def test_stop_before_execution_preserves_the_denial_source(tmp_path: Path) -> None:
     row = _result(_REJECT + "Wait here", is_error=True, toolCallEnded="stopped_before_run")
     row["permissionDecision"] = {"source": "user_reject", "decision": "reject"}

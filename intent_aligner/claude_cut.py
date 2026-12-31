@@ -1338,17 +1338,23 @@ def _result_items(
         "hook",
         "classifier",
     )
+    personal_rejection = decision.get("decision") == "reject" and decision.get("source") in (
+        "user_abort",
+        "user_reject",
+        "user_temporary",
+    )
     rejected = (
         by_person is True
-        or (denial == "user-rejected" and not automatic_rejection)
+        or (
+            denial == "user-rejected"
+            and not automatic_rejection
+            and (by_person is None or personal_rejection)
+        )
         or (
             not denial
             and by_person is None
             and (
-                (
-                    decision.get("decision") == "reject"
-                    and decision.get("source") in ("user_abort", "user_reject", "user_temporary")
-                )
+                personal_rejection
                 or (not decision and error and text.startswith(REJECTION_PREFIXES))
             )
         )
