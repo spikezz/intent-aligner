@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 import pytest
 
-from intent_aligner import hook
+from intent_aligner import hook, session
 from tests.test_session import (
     SESSION,
     UNIT_COUNTS,
@@ -28,6 +28,7 @@ from tests.test_session import (
     _append_record,
     _assert_private,
     _cli,
+    _output,
     _wait_for,
     _write_transcript,
 )
@@ -101,6 +102,11 @@ def _command(event: str) -> str:
     return str(command["command"])
 
 
+def _cut_finished(directory: Path) -> bool:
+    cut = session.status(directory).cut
+    return cut is not None and cut.state == "finished"
+
+
 @pytest.fixture
 def uv_env(tmp_path: Path, directory: Path, session_python: Path) -> dict[str, str]:
     """Run the actual hook arguments in the test venv, without installing anything."""
@@ -157,7 +163,7 @@ def test_shell_hook_cuts_outside_the_open_repository(
     )
     elapsed = time.monotonic() - started
 
-    _wait_for(lambda: marker.exists() or (directory / "units.jsonl").exists())
+    _wait_for(lambda: marker.exists() or _cut_finished(directory))
     assert not marker.exists()
     assert result.stdout == "", result.stderr
     if event == "SessionEnd":
@@ -165,9 +171,10 @@ def test_shell_hook_cuts_outside_the_open_repository(
         assert time.monotonic() - started >= 3
     report = json.loads(_cli(Path(sys.executable), "status", directory).stdout)
     assert report["cut"]["state"] == "finished" and report["build"] is None
-    merged = (directory / f"claude-{SESSION}.jsonl").read_text(encoding="utf-8")
+    output = Path(report["cut"]["output"])
+    merged = (output / f"claude-{SESSION}.jsonl").read_text(encoding="utf-8")
     assert [json.loads(line)["uuid"] for line in merged.splitlines()] == ["u1", "a1", "r1"]
-    units = (directory / "units.jsonl").read_text(encoding="utf-8")
+    units = (output / "units.jsonl").read_text(encoding="utf-8")
     assert [json.loads(line)["kind"] for line in units.splitlines()] == list(UNIT_COUNTS)
     assert not (directory / "probe.tmp").exists()
     if sys.platform != "win32":
@@ -200,8 +207,8 @@ def test_session_end_survives_killing_the_hook_group(
                 os.killpg(shell.pid, signal.SIGKILL)
             shell.wait(timeout=5)
     assert group != shell.pid
-    _wait_for((directory / "units.jsonl").exists)
-    assert len((directory / "units.jsonl").read_bytes().splitlines()) == len(UNIT_COUNTS)
+    _wait_for(lambda: _cut_finished(directory))
+    assert len((_output(directory) / "units.jsonl").read_bytes().splitlines()) == len(UNIT_COUNTS)
 
 
 def test_stop_without_uv(tmp_path: Path) -> None:
@@ -548,7 +555,7 @@ def test_options_error_does_not_hide_a_killed_build(
     def die_in_build(args: list[str], **kwargs: object) -> object:
         if "build" in args:
             record = {
-                "format": 1,
+                "format": 2,
                 "updated": "2026-01-01T00:00:00Z",
                 "directory": None,
                 "state": "running",

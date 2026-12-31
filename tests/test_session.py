@@ -11,12 +11,14 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -29,7 +31,6 @@ VERSION = "2.1.300"
 UNIT_COUNTS = {"user_message": 1, "ai_text": 1, "tool_call": 1, "observation": 1}
 MERGED = f"claude-{SESSION}.jsonl"
 OUTPUTS = (MERGED, "units.jsonl")
-PUBLISH_SOURCES = (*OUTPUTS, f"{MERGED}.partial", "units.jsonl.partial", "status.tmp")
 
 
 def _append_record(path: Path, second: int, record_id: str, fields: Mapping[str, object]) -> None:
@@ -107,8 +108,37 @@ def _cut(directory: Path, transcript: Path) -> None:
     assert session.cut(transcript, SESSION, directory) is None
 
 
-def _outputs(directory: Path) -> dict[str, bytes]:
-    return {name: (directory / name).read_bytes() for name in OUTPUTS}
+def _output(directory: Path) -> Path:
+    cut = session.status(directory).cut
+    assert cut and cut.output and cut.output.parent == directory / "cuts"
+    return cut.output
+
+
+def _pair(output: Path) -> dict[str, bytes]:
+    return {name: (output / name).read_bytes() for name in OUTPUTS}
+
+
+@pytest.fixture
+def first_cut(tmp_path: Path, directory: Path) -> Path:
+    transcript = tmp_path / "input.jsonl"
+    _append_record(transcript, 1, "u1", _human_message("First"))
+    _cut(directory, transcript)
+    return transcript
+
+
+def _assert_messages(directory: Path, messages: list[str], state: str = "finished") -> Path:
+    cut = session.status(directory).cut
+    assert cut and cut.state == state
+    if state == "finished":
+        assert cut.units == {"user_message": len(messages)}
+    output = _output(directory)
+    merged = (output / MERGED).read_bytes().splitlines()
+    assert [json.loads(line)["message"]["content"] for line in merged] == messages
+    units = [json.loads(line) for line in (output / "units.jsonl").read_bytes().splitlines()]
+    assert [(unit["kind"], unit["body"]) for unit in units] == [
+        ("user_message", message) for message in messages
+    ]
+    return output
 
 
 def _cli(python: Path, *args: str | Path, code: int = 0) -> subprocess.CompletedProcess[str]:
@@ -140,28 +170,21 @@ def _assert_private(root: Path) -> None:
         assert stat.S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600), path
 
 
-def test_cached_cut_reuses_status_and_cleans_partials(directory: Path, transcript: Path) -> None:
-    """An unchanged transcript keeps the original status even after an interrupted write."""
-    directory.mkdir(parents=True)
-    unrelated = {"upload.partial": b"upload", "snapshot.partial": b"snapshot"}
-    for name, data in unrelated.items():
-        (directory / name).write_bytes(data)
+def test_cached_cut_reuses_status_and_output(directory: Path, transcript: Path) -> None:
     _cut(directory, transcript)
     path = directory / "status.json"
     first = path.read_bytes()
-    outputs = _outputs(directory)
-    for name in OUTPUTS:
-        (directory / f"{name}.partial").touch()
-        (directory / f"{name}.previous").write_bytes(b"old")
+    output = _output(directory)
+    assert json.loads(first)["output"] == output.name
+    pair = _pair(output)
     with patch("intent_aligner.merge.merge") as merge:
         _cut(directory, transcript)
         merge.assert_not_called()
     assert path.read_bytes() == first
-    assert {p.name: p.read_bytes() for p in directory.glob("*.partial")} == unrelated
-    assert not list(directory.glob("*.previous"))
-    assert _outputs(directory) == outputs
+    assert _output(directory) == output and _pair(output) == pair
     _append_record(transcript, 4, "u2", _human_message("Check the new name"))
     _cut(directory, transcript)
+    assert _output(directory) != output and not output.exists()
     assert json.loads(path.read_bytes())["units"] == {**UNIT_COUNTS, "user_message": 2}
 
 
@@ -177,15 +200,15 @@ def test_cut_distinguishes_transcripts_with_equal_size_and_mtime(
     assert other.stat().st_size == info.st_size
     assert other.stat().st_mtime_ns == info.st_mtime_ns
     _cut(directory, other)
-    assert b"Remove the config file" in (directory / MERGED).read_bytes()
+    assert b"Remove the config file" in (_output(directory) / MERGED).read_bytes()
 
 
 @pytest.mark.parametrize(
     "name",
     [
-        MERGED,
-        "units.jsonl.partial",
-        "sample.partial",
+        f"cuts/example/{MERGED}",
+        "cuts/example/units.jsonl",
+        "sample.jsonl",
         "runs/x/sample.jsonl",
         "link-in",
         "link-out",
@@ -248,7 +271,7 @@ def test_cut_accepts_relative_path_outside_session(
     directory.mkdir(parents=True)
     monkeypatch.chdir(directory)
     _cut(Path.cwd(), transcript.relative_to(directory, walk_up=True))
-    assert b"Rename the config file" in (directory / MERGED).read_bytes()
+    assert b"Rename the config file" in (_output(directory) / MERGED).read_bytes()
 
 
 @pytest.mark.parametrize("old", [None, "other"])
@@ -347,9 +370,8 @@ def test_failed_cut_preserves_outputs_and_records_last_cli_version(
     transcript: Path, directory: Path, session_python: Path
 ) -> None:
     _cut(directory, transcript)
-    upload = directory / "upload.partial"
-    upload.write_bytes(b"upload")
-    previous = _outputs(directory)
+    output = _output(directory)
+    previous = _pair(output)
     for kind in ("brand-new-type", "another-type"):
         clean = transcript.read_bytes()
         _append_record(transcript, 4, "x1", {"type": kind, "version": "2.1.301"})
@@ -362,9 +384,11 @@ def test_failed_cut_preserves_outputs_and_records_last_cli_version(
         assert error["error"] == failed.stderr.strip() and kind in error["error"]
         assert error["cli_version"] == "2.1.301"
         assert Path(error["file"]) == directory / "status.json"
-        assert list(directory.glob("*.partial")) == [upload]
-        assert upload.read_bytes() == b"upload"
-        assert _outputs(directory) == previous
+        assert Path(error["output"]) == output and _pair(output) == previous
+        assert list(output.parent.iterdir()) == [output]
+        with patch.object(subprocess, "run") as run:
+            assert session.build(directory, "hive", "model")
+            run.assert_not_called()
         transcript.write_bytes(clean)
     _cut(directory, transcript)
     assert (
@@ -372,42 +396,32 @@ def test_failed_cut_preserves_outputs_and_records_last_cli_version(
     )
 
 
-@contextmanager
-def _fail_renames(failures: Mapping[str, BaseException]) -> Iterator[None]:
-    """Allow running and failed status writes so only the commit can fail."""
+@pytest.mark.parametrize("failure", ["write", "replace"])
+def test_full_disk_records_the_failure(directory: Path, first_cut: Path, failure: str) -> None:
+    """Space for the failure record comes from discarding the unpublished cut."""
+    output = _output(directory)
+    previous = _pair(output)
+    _append_record(first_cut, 2, "u2", _human_message("Second"))
+    write_text = Path.write_text
     replace = Path.replace
 
-    def fail(source: Path, target: Path) -> Path:
-        if source.name in failures and (
-            source.name != "status.tmp" or json.loads(source.read_bytes())["ok"]
-        ):
-            raise failures[source.name]
-        return replace(source, target)
-
-    with patch.object(Path, "replace", fail):
-        yield
-
-
-def test_full_disk_records_the_failure(directory: Path, transcript: Path) -> None:
-    """The partial outputs can be what fills the disk."""
-    _cut(directory, transcript)
-    previous = _outputs(directory)
-    _append_record(transcript, 4, "u2", _human_message("Another turn"))
-    write_text = Path.write_text
-
     def write(path: Path, data: str, encoding: str) -> int:
-        if path.name == "status.tmp" and list(directory.glob("*.partial")):
+        if (failure == "write" or not json.loads(data)["ok"]) and any(
+            entry != output for entry in output.parent.iterdir()
+        ):
             raise OSError("No space left on device")
         return write_text(path, data, encoding=encoding)
 
-    with (
-        _fail_renames({"units.jsonl.partial": OSError("No space left on device")}),
-        patch.object(Path, "write_text", write),
-    ):
-        assert session.cut(transcript, SESSION, directory) == "OSError: No space left on device"
+    def publish(source: Path, target: Path) -> Path:
+        if failure == "replace" and json.loads(source.read_bytes())["ok"]:
+            raise OSError("No space left on device")
+        return replace(source, target)
+
+    with patch.object(Path, "write_text", write), patch.object(Path, "replace", publish):
+        assert session.cut(first_cut, SESSION, directory) == "OSError: No space left on device"
     saved = session.status(directory).cut
-    assert saved and saved.state == "failed"
-    assert _outputs(directory) == previous and not list(directory.glob("*.partial"))
+    assert saved and saved.state == "failed" and saved.output == output
+    assert _pair(output) == previous and list(output.parent.iterdir()) == [output]
 
 
 def test_cut_recognizes_another_name_of_the_session(directory: Path, transcript: Path) -> None:
@@ -429,89 +443,258 @@ def test_cut_recognizes_another_name_of_the_session(directory: Path, transcript:
     assert source.read_bytes() == transcript.read_bytes() and not list(other.iterdir())
 
 
-@pytest.mark.parametrize("source", PUBLISH_SOURCES)
-def test_failed_publication_restores_previous_cut(
-    directory: Path, transcript: Path, source: str
-) -> None:
-    """A failure writing the successful status must undo even two completed renames."""
-    _cut(directory, transcript)
-    previous = _outputs(directory)
-    _append_record(transcript, 4, "u2", _human_message("Another turn"))
-    with _fail_renames({source: OSError("publication failed")}):
-        error = session.cut(transcript, SESSION, directory)
-    saved = session.status(directory).cut
-    assert saved and saved.state == "failed"
-    assert saved.error == error == "OSError: publication failed"
-    assert _outputs(directory) == previous
-    assert not list(directory.glob("*.previous"))
-    assert not list(directory.glob("*.partial"))
-
-
-@pytest.mark.parametrize("source", PUBLISH_SOURCES)
-@pytest.mark.parametrize("retry", ["failed", "finished"])
-def test_interrupted_publication_recovers_on_next_cut(
-    directory: Path, transcript: Path, source: str, retry: str
-) -> None:
-    """Even a retry that cannot produce new outputs must recover the previous pair."""
-    _cut(directory, transcript)
-    expected = _outputs(directory)
-    _append_record(transcript, 4, "u2", _human_message("Another turn"))
-    with _fail_renames({source: KeyboardInterrupt()}), pytest.raises(KeyboardInterrupt):
-        session.cut(transcript, SESSION, directory)
-    interrupted = session.status(directory).cut
-    assert interrupted and interrupted.state == "interrupted"
-
-    if retry == "failed":
-        _append_record(transcript, 5, "x", {"type": "future-type"})
-        assert session.cut(transcript, SESSION, directory)
+@pytest.mark.parametrize("valid", [False, True])
+def test_cut_replaces_a_damaged_status(directory: Path, first_cut: Path, valid: bool) -> None:
+    old = _output(directory)
+    previous = _pair(old)
+    (directory / "status.json").write_bytes(b"{")
+    record = _human_message("Second") if valid else {"type": "future-type"}
+    _append_record(first_cut, 2, "u2", record)
+    error = session.cut(first_cut, SESSION, directory)
+    if valid:
+        assert error is None
+        assert _assert_messages(directory, ["First", "Second"]) != old
     else:
-        clean = directory.with_name("clean")
-        _cut(clean, transcript)
-        expected = _outputs(clean)
-        _cut(directory, transcript)
-    saved = session.status(directory).cut
-    assert saved and saved.state == retry
-    assert _outputs(directory) == expected
-    assert not list(directory.glob("*.previous"))
-    assert not list(directory.glob("*.partial"))
+        cut = session.status(directory).cut
+        assert error and cut and cut.state == "failed" and cut.output is None
+        assert _pair(old) == previous
+        assert list(old.parent.iterdir()) == [old]
 
 
-def test_cut_retries_failed_restore(directory: Path, transcript: Path) -> None:
-    """The publication error remains visible when rollback also fails."""
-    _cut(directory, transcript)
-    previous = _outputs(directory)
-    _append_record(transcript, 4, "u2", _human_message("Another turn"))
-    failures = {
-        "status.tmp": OSError("commit failed"),
-        "units.jsonl.previous": OSError("restore failed"),
-    }
-    with _fail_renames(failures):
-        error = session.cut(transcript, SESSION, directory)
-    saved = session.status(directory).cut
-    assert saved and saved.state == "failed" and saved.error == error == "OSError: commit failed"
-    assert (directory / "units.jsonl.previous").read_bytes() == previous["units.jsonl"]
-    _append_record(transcript, 5, "x", {"type": "future-type"})
-    assert session.cut(transcript, SESSION, directory)
-    assert _outputs(directory) == previous
-    assert not list(directory.glob("*.previous"))
+def test_output_directory_behind_a_symlink(tmp_path: Path, transcript: Path) -> None:
+    (tmp_path / "real/inner").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "real/inner")
+    directory = tmp_path / "link/../state"
+    assert session.cut(transcript, SESSION, directory) is None
+    assert _pair(_output(directory))
+    assert (tmp_path / "real/state/status.json").exists()
 
 
-@pytest.mark.parametrize("orphan", OUTPUTS)
-@pytest.mark.parametrize("fail", [False, True])
-def test_first_cut_discards_an_incomplete_pair(
-    directory: Path, transcript: Path, orphan: str, fail: bool
+def test_cuts_directory_as_symlink_is_refused(
+    directory: Path, first_cut: Path, tmp_path: Path
 ) -> None:
-    """A lone file cannot serve as a previous cut if publication fails."""
-    directory.mkdir(parents=True)
-    (directory / orphan).write_bytes(b"orphan")
-    if fail:
-        with _fail_renames({f"{MERGED}.partial": OSError("publish failed")}):
-            assert session.cut(transcript, SESSION, directory) == "OSError: publish failed"
-        assert not list(directory.glob("*.jsonl"))
+    outside = tmp_path / "outside"
+    (directory / "cuts").rename(outside)
+    (directory / "cuts").symlink_to(outside)
+    with pytest.raises(ValueError, match="missing"):
+        session._snapshot(directory, "hive", "model")
+    error = session.cut(first_cut, SESSION, directory)
+    assert error and "symbolic link" in error
+    assert len(list(outside.iterdir())) == 1
+
+
+def test_failed_sync_keeps_the_last_cut(directory: Path, first_cut: Path) -> None:
+    old = _output(directory)
+    _append_record(first_cut, 2, "u2", _human_message("Second"))
+    with patch("os.fsync", side_effect=OSError("sync failed")):
+        assert session.cut(first_cut, SESSION, directory) == "OSError: sync failed"
+    assert _output(directory) == old and list(old.parent.iterdir()) == [old]
+
+
+def test_repeatedly_killed_cuts_do_not_pile_up(directory: Path, first_cut: Path) -> None:
+    old = _output(directory)
+    _append_record(first_cut, 2, "u2", _human_message("Second"))
+    for _ in range(3):
+        with (
+            patch("os.fsync", side_effect=KeyboardInterrupt),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            session.cut(first_cut, SESSION, directory)
+        assert _output(directory) == old and len(list(old.parent.iterdir())) == 2
+
+
+def test_read_error_changes_nothing(directory: Path, first_cut: Path) -> None:
+    old = _output(directory)
+    previous = _pair(old)
+    record = (directory / "status.json").read_bytes()
+    _append_record(first_cut, 2, "u2", _human_message("Second"))
+    with (
+        patch.object(Path, "read_bytes", side_effect=OSError("read failed")),
+        pytest.raises(OSError, match="read failed"),
+    ):
+        session.cut(first_cut, SESSION, directory)
+    assert (directory / "status.json").read_bytes() == record
+    assert _pair(old) == previous and list(old.parent.iterdir()) == [old]
+    assert session.cut(first_cut, SESSION, directory) is None
+    _assert_messages(directory, ["First", "Second"])
+
+
+@contextmanager
+def _interrupt_cut(point: str) -> Iterator[None]:
+    write_record = session._CutStatus.write
+    mkdtemp = tempfile.mkdtemp
+    open_file = Path.open
+    replace = Path.replace
+    unlink = Path.unlink
+
+    def stop(step: str) -> None:
+        if step == point:
+            raise KeyboardInterrupt
+
+    def write(record: session._CutStatus, path: Path) -> None:
+        if not record.ok:
+            stop("before running")
+        write_record(record, path)
+
+    def create(*, dir: Path) -> str:
+        stop("before mkdtemp")
+        name = mkdtemp(dir=dir)
+        stop("after mkdtemp")
+        return name
+
+    @contextmanager
+    def opened(path: Path, mode: str = "r", **options: Any) -> Iterator[object]:
+        writing = mode == "w" and path.name in OUTPUTS
+        if writing:
+            stop(f"before {path.name}")
+        with open_file(path, mode, **options) as stream:
+            if writing and point == f"during {path.name}":
+                write_chunk = stream.write
+
+                def interrupt(data: str) -> None:
+                    write_chunk(data[: len(data) // 2])
+                    raise KeyboardInterrupt
+
+                with patch.object(stream, "write", interrupt):
+                    yield stream
+            else:
+                yield stream
+        if writing:
+            stop(f"after {path.name}")
+
+    def publish(source: Path, target: Path) -> Path:
+        commit = json.loads(source.read_bytes())["ok"]
+        stop("before commit" if commit else "before running rename")
+        result = replace(source, target)
+        stop("after commit" if commit else "after running")
+        return result
+
+    def remove(path: Path) -> None:
+        unlink(path)
+        stop("pruning")
+
+    with (
+        patch.object(session._CutStatus, "write", write),
+        patch.object(tempfile, "mkdtemp", create),
+        patch.object(Path, "open", opened),
+        patch.object(Path, "replace", publish),
+        patch.object(Path, "unlink", remove),
+    ):
+        yield
+
+
+@pytest.mark.parametrize(
+    "point",
+    [
+        "before running",
+        "before running rename",
+        "after running",
+        "before mkdtemp",
+        "after mkdtemp",
+        f"before {MERGED}",
+        f"during {MERGED}",
+        f"after {MERGED}",
+        "before units.jsonl",
+        "during units.jsonl",
+        "after units.jsonl",
+        "before commit",
+        "after commit",
+        "pruning",
+    ],
+)
+def test_interrupted_cut(graph: Path, first_cut: Path, point: str) -> None:
+    old = _output(graph)
+    _append_record(first_cut, 2, "u2", _human_message("Second"))
+    with _interrupt_cut(point), pytest.raises(KeyboardInterrupt):
+        session.cut(first_cut, SESSION, graph)
+
+    committed = point in ("after commit", "pruning")
+    interrupted = not committed and point not in ("before running", "before running rename")
+    messages = ["First", "Second"] if committed else ["First"]
+    output = _assert_messages(graph, messages, "interrupted" if interrupted else "finished")
+    assert (output != old) == committed
+    if interrupted:
+        assert session.build(graph, "hive", "model")
+        assert not (graph / "runs").exists()
     else:
-        _cut(directory, transcript)
-        assert b"orphan" not in _outputs(directory).values()
-    assert not list(directory.glob("*.previous"))
+        assert _snapshot(graph) == (output / MERGED).read_bytes()
+
+    _cut(graph, first_cut)
+    current = _assert_messages(graph, ["First", "Second"])
+    assert _snapshot(graph) == (current / MERGED).read_bytes()
+    assert list((graph / "cuts").iterdir()) == [current]
+
+
+def _snapshot(directory: Path) -> bytes:
+    assert session.build(directory, "hive", "model") is None
+    run = Path(json.loads((directory / "build.json").read_bytes())["directory"])
+    return (run / MERGED).read_bytes()
+
+
+@pytest.mark.parametrize("operation", ["iterdir", "unlink", "rmdir"])
+def test_failed_pruning_retries_on_cache_hit(
+    directory: Path, first_cut: Path, operation: str
+) -> None:
+    outputs = [_output(directory)]
+    messages = ["First"]
+    with patch.object(Path, operation, side_effect=OSError("busy")):
+        for index, text in enumerate(("Second", "Third"), start=2):
+            _append_record(first_cut, index, f"u{index}", _human_message(text))
+            _cut(directory, first_cut)
+            messages.append(text)
+            outputs.append(_assert_messages(directory, messages))
+    assert len(set(outputs)) == 3 and all(output.exists() for output in outputs)
+    _cut(directory, first_cut)
+    assert list((directory / "cuts").iterdir()) == [outputs[-1]]
+
+
+def test_pruning_continues_after_one_unlink_fails(directory: Path, first_cut: Path) -> None:
+    old = _output(directory)
+    stale = old.parent / "stale"
+    stale.mkdir()
+    (stale / "claude-other.jsonl").touch()
+    unlink = Path.unlink
+
+    def busy(path: Path) -> None:
+        if path == old / MERGED:
+            raise OSError("busy")
+        unlink(path)
+
+    _append_record(first_cut, 2, "u2", _human_message("Second"))
+    with patch.object(Path, "unlink", busy):
+        _cut(directory, first_cut)
+    assert list(old.iterdir()) == [old / MERGED]
+    assert not stale.exists()
+    _assert_messages(directory, ["First", "Second"])
+
+
+def test_pruning_preserves_foreign_files_and_symlinks(directory: Path, first_cut: Path) -> None:
+    old = _output(directory)
+    cuts = old.parent
+    outside = directory.parent / "outside"
+    outside.mkdir()
+    link = cuts / "link"
+    link.symlink_to(outside, target_is_directory=True)
+    foreign = cuts / "foreign"
+    foreign.mkdir()
+    nested = old / "nested"
+    nested.mkdir()
+    files = [
+        cuts / "units.jsonl",
+        foreign / "notes",
+        old / "notes",
+        nested / MERGED,
+        outside / MERGED,
+        outside / "units.jsonl",
+    ]
+    for path in files:
+        path.write_bytes(b"keep")
+    _append_record(first_cut, 2, "u2", _human_message("Second"))
+    _cut(directory, first_cut)
+    _cut(directory, first_cut)
+    assert link.is_symlink() and link.samefile(outside)
+    assert all(path.read_bytes() == b"keep" for path in files)
+    assert set(old.iterdir()) == {nested, old / "notes"}
 
 
 @contextmanager
@@ -545,6 +728,7 @@ def test_cut_interrupted_while_holding_lock(
         _wait_for(path.exists)
         running = json.loads(_cli(session_python, "status", directory).stdout)["cut"]
         assert running["state"] == "running" and running["error"] is None
+        assert running["output"] is None
         assert worker.poll() is None
     saved = json.loads(path.read_bytes())
     assert saved["ok"] is False
@@ -552,7 +736,7 @@ def test_cut_interrupted_while_holding_lock(
     assert report["state"] == "interrupted" and "interrupted" in report["error"]
     assert report == json.loads(_cli(session_python, "status", directory).stdout)["cut"]
     _cut(directory, transcript)
-    assert not list(directory.glob("*.partial"))
+    assert list((directory / "cuts").iterdir()) == [_output(directory)]
 
 
 @pytest.fixture
@@ -612,7 +796,7 @@ def test_replay_reads_quoted_commands(graph: Path, transcript: Path) -> None:
     assert parsed.digests == run / "digests.jsonl"
     assert parsed.segments == run / "segments.jsonl"
     assert parsed.extract == run / "extract"
-    assert parsed.merged.read_bytes() == (graph / parsed.merged.name).read_bytes()
+    assert parsed.merged.read_bytes() == (_output(graph) / parsed.merged.name).read_bytes()
     log = (run / "run.log").read_text(encoding="utf-8")
     assert log.count(model + "\n") == 2
     assert log.count("-I\n-m\nintent_aligner.") == 4
@@ -791,9 +975,10 @@ def test_cut_during_build_and_build_in_order(graph: Path, transcript: Path) -> N
             original = (calls[0] / merged).read_bytes()
             _append_record(transcript, 4, "u2", _human_message("Resumed"))
             _cut(graph, transcript)
+            current = _output(graph) / merged
             second = pool.submit(session.build, graph, "hive", "model")
             _wait_for(lambda: len(list((graph / "runs").glob(f"*/{merged}"))) == 2, timeout=5)
-            assert (graph / merged).read_bytes() != original
+            assert current.read_bytes() != original
             assert not second.done() and len(calls) == 1
         finally:
             release.set()
@@ -801,7 +986,7 @@ def test_cut_during_build_and_build_in_order(graph: Path, transcript: Path) -> N
         assert second.result(timeout=5) is None
     assert len(calls) == 2 and calls[0] != calls[1]
     assert (calls[0] / merged).read_bytes() == original
-    assert (calls[1] / merged).read_bytes() == (graph / merged).read_bytes()
+    assert (calls[1] / merged).read_bytes() == current.read_bytes()
     saved = json.loads((graph / "build.json").read_bytes())
     assert saved["state"] == "finished" and saved["directory"] == str(calls[1])
 
@@ -814,7 +999,7 @@ def test_status_is_read_only_even_without_locks(directory: Path, session_python:
     assert json.loads(_cli(session_python, "status", directory).stdout) == empty
     assert not list(directory.iterdir())
 
-    damaged = {"status.json": b'{"ok":', "build.json": b'{"format":1,"state":"unknown"}'}
+    damaged = {"status.json": b'{"ok":', "build.json": b'{"format":2,"state":"unknown"}'}
     for name, contents in damaged.items():
         (directory / name).write_bytes(contents)
     report = json.loads(_cli(session_python, "status", directory).stdout)
@@ -859,12 +1044,38 @@ def test_status_ignores_records_from_the_previous_hook(
     assert "Run cut first" in failed.stderr
     _cli(session_python, "cut", transcript, "--session", SESSION, "--out", directory)
     saved = json.loads(path.read_bytes())
-    assert saved["format"] == 1 and saved["ok"] and saved["units"] == UNIT_COUNTS
+    assert saved["format"] == 2 and saved["ok"] and saved["units"] == UNIT_COUNTS
+
+
+def test_format_one_is_treated_as_never_run(graph: Path, transcript: Path) -> None:
+    _run(graph, transcript)
+    for path in (graph / "status.json", graph / "build.json"):
+        record = json.loads(path.read_bytes())
+        assert record["format"] == 2
+        record["format"] = 1
+        path.write_text(json.dumps(record), encoding="utf-8")
+    report = session.status(graph)
+    assert report.cut is None and report.build is None
+    assert session.build(graph, "hive", "model")
+
+
+@pytest.mark.parametrize("output", ["../x", "/absolute", None])
+def test_successful_cut_requires_a_plain_output_name(
+    graph: Path, first_cut: Path, output: str | None
+) -> None:
+    path = graph / "status.json"
+    record = json.loads(path.read_bytes())
+    record["output"] = output
+    path.write_text(json.dumps(record), encoding="utf-8")
+    cut = session.status(graph).cut
+    assert cut and cut.state == "failed" and cut.output is None
+    assert session.build(graph, "hive", "model")
+    assert not (graph / "runs").exists()
 
 
 def test_status_distinguishes_unknown_format_from_non_object(directory: Path) -> None:
     directory.mkdir(parents=True)
-    (directory / "status.json").write_bytes(b'{"format":2}')
+    (directory / "status.json").write_bytes(b'{"format":3}')
     (directory / "build.json").write_bytes(b"[]")
     report = session.status(directory)
     assert report.cut is None
@@ -931,6 +1142,7 @@ def test_commands_reuse_cut_and_default_to_hive_model(
             "error": None,
             "updated": json.loads(state.read_bytes())["updated"],
             "file": str(state),
+            "output": str(_output(directory)) if command == "cut" else None,
             "cli_version": None,
             "units": UNIT_COUNTS if command == "cut" else None,
             "damaged": 0 if command == "cut" else None,
@@ -1051,13 +1263,17 @@ def test_manual_build_checks_the_installed_cutter_before_loading_results(
         )
 
 
-def test_missing_outputs_are_cut_again(directory: Path, transcript: Path) -> None:
+@pytest.mark.parametrize("name", OUTPUTS)
+def test_missing_outputs_are_cut_again(graph: Path, first_cut: Path, name: str) -> None:
     """The cache record alone does not prove that a user kept the files."""
-    assert session.cut(transcript, SESSION, directory) is None
-    for name in (f"claude-{SESSION}.jsonl", "units.jsonl"):
-        (directory / name).unlink()
-        assert session.cut(transcript, SESSION, directory) is None
-        assert (directory / name).exists()
+    old = _output(graph)
+    (old / name).unlink()
+    if name == MERGED:
+        error = session.build(graph, "hive", "model")
+        assert error and "Run cut again" in error
+    _cut(graph, first_cut)
+    assert _assert_messages(graph, ["First"]) != old
+    assert not old.exists()
 
 
 def test_status_survives_a_narrow_output_encoding(
