@@ -18,18 +18,19 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import BinaryIO, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from intent_aligner.cutter import cutter_digest
 from intent_aligner.jsonl import Record, read_jsonl
 
 SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+type _Fingerprint = tuple[int, int, int, int]
 
 
 def _now() -> datetime:
@@ -44,20 +45,24 @@ def _error_text(error: Exception) -> str:
 class _Record(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
+    format: Literal[1] = 1
     updated: AwareDatetime
     error: str | None = None
 
     @classmethod
     def read(cls, path: Path) -> Self | None:
-        """A missing record is distinct from an unreadable one."""
+        """Only records in the current format describe runs of these commands."""
         try:
-            return cls.model_validate_json(path.read_bytes())
+            data = path.read_bytes()
         except FileNotFoundError:
             return None
+        record = json.loads(data)
+        if isinstance(record, dict) and record.get("format") != 1:
+            return None
+        return cls.model_validate_json(data)
 
     def write(self, path: Path) -> None:
         """Publish atomically even while another command reads the session."""
-        # A concurrent cut removes *.partial, even while a build is publishing its status.
         temporary = path.with_suffix(".tmp")
         temporary.write_text(self.model_dump_json(indent=2) + "\n", encoding="utf-8")
         temporary.replace(path)
@@ -67,7 +72,7 @@ class _CutStatus(_Record):
     session_id: str = Field(pattern=f"^{SESSION_ID.pattern}$")
     ok: bool
     cli_version: str | None = None
-    fingerprint: tuple[int, int] | None = None
+    fingerprint: _Fingerprint | None = None
     cutter: str | None = None
     units: dict[str, int] | None = None
     damaged: int | None = None
@@ -180,7 +185,7 @@ def _command_status(
                 return CommandStatus(state="running", file=path)
         try:
             saved = record.read(path)
-        except (OSError, ValidationError):
+        except (OSError, ValueError, RecursionError):
             return CommandStatus(
                 state="failed", file=path, error=f"Invalid or unreadable {path.name}."
             )
@@ -240,12 +245,12 @@ def _complete_tail(transcript: Path, size: int) -> bool:
     return True
 
 
-def _fingerprint(transcript: Path) -> tuple[int, int]:
+def _fingerprint(transcript: Path) -> _Fingerprint:
     stat = transcript.stat()
-    return stat.st_size, stat.st_mtime_ns
+    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
 
 
-def _wait_for_tail(transcript: Path, current: tuple[int, int]) -> tuple[int, int]:
+def _wait_for_tail(transcript: Path, current: _Fingerprint) -> _Fingerprint:
     """Give a writer two seconds before salvaging a torn last line."""
     deadline = time.monotonic() + 2
     checked = None
@@ -262,7 +267,17 @@ def _wait_for_tail(transcript: Path, current: tuple[int, int]) -> tuple[int, int
 
 
 def cut(transcript: Path, session: str, directory: Path) -> str | None:
-    """Return the recorded error on failure, preserving the previous cut's outputs."""
+    """Refuse inputs in the session directory before creating even the lock file."""
+    location = Path(os.path.normpath(transcript.absolute()))
+    parents = {
+        *(transcript.parent.resolve() / transcript.name).parents,
+        *transcript.resolve().parents,
+    }
+    # Text alone misses other names of the directory, as on a case-insensitive file system.
+    if location.is_relative_to(os.path.normpath(directory.absolute())) or (
+        directory.exists() and any(p.exists() and p.samefile(directory) for p in parents)
+    ):
+        return "The transcript must be outside the session directory."
     directory.mkdir(parents=True, exist_ok=True)
     with _session_lock(directory / ".lock"):
         return _cut(directory, transcript, session)
@@ -272,15 +287,29 @@ def _cut(directory: Path, transcript: Path, session: str) -> str | None:
     path = directory / "status.json"
     try:
         previous = _CutStatus.read(path)
-    except (OSError, ValidationError):
+    except (OSError, ValueError, RecursionError):
         previous = None
     merged = directory / f"claude-{session}.jsonl"
     units = directory / "units.jsonl"
     merged_partial = merged.with_suffix(".jsonl.partial")
     units_partial = units.with_suffix(".jsonl.partial")
+    backups = [(output, output.with_suffix(".jsonl.previous")) for output in (merged, units)]
+
+    def recover(*, committed: bool) -> None:
+        """The successful status commits both files even if backup cleanup was interrupted."""
+        for output, backup in backups:
+            if committed:
+                backup.unlink(missing_ok=True)
+            elif backup.exists():
+                backup.replace(output)
+
     try:
-        for stale in directory.glob("*.partial"):
-            stale.unlink()
+        recover(committed=previous is not None and previous.ok)
+    except OSError as error:
+        return _error_text(error)
+    try:
+        merged_partial.unlink(missing_ok=True)
+        units_partial.unlink(missing_ok=True)
         cutter = cutter_digest()
         current = _fingerprint(transcript)
         if (
@@ -325,9 +354,22 @@ def _cut(directory: Path, transcript: Path, session: str) -> str | None:
             damaged=len(result.damage),
             salvaged=result.salvaged,
         )
+        if merged.exists() and units.exists():
+            for output, backup in backups:
+                output.replace(backup)
+        else:
+            merged.unlink(missing_ok=True)
+            units.unlink(missing_ok=True)
         merged_partial.replace(merged)
         units_partial.replace(units)
+        status.write(path)
     except Exception as error:
+        with suppress(OSError):
+            recover(committed=False)
+        # On a full disk, the status fits only after these files are gone.
+        for unfinished in (merged_partial, units_partial):
+            with suppress(OSError):
+                unfinished.unlink(missing_ok=True)
         status = _CutStatus(
             session_id=session,
             updated=_now(),
@@ -335,9 +377,10 @@ def _cut(directory: Path, transcript: Path, session: str) -> str | None:
             error=_error_text(error),
             cli_version=_cli_version(transcript),
         )
-    status.write(path)
-    merged_partial.unlink(missing_ok=True)
-    units_partial.unlink(missing_ok=True)
+        status.write(path)
+    else:
+        with suppress(OSError):
+            recover(committed=True)
     return status.error
 
 
@@ -345,7 +388,7 @@ def _snapshot(directory: Path, backend: str, model: str) -> Path:
     """Validate, hash and copy under the same lock before another cut can replace the source."""
     try:
         latest = _CutStatus.read(directory / "status.json")
-    except ValidationError as error:
+    except (ValueError, RecursionError) as error:
         raise ValueError("The cut record is invalid. Run cut again.") from error
     if latest is None or not latest.ok:
         raise ValueError("A successful cut is required. Run cut first.")

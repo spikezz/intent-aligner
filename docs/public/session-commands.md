@@ -10,15 +10,17 @@ intent-aligner status DIR
 
 `python -m intent_aligner` is equivalent to `intent-aligner`. Add Python's `-I` option when the working directory is not trusted.
 
-`DIR` is the session directory. Each session needs its own directory, which `cut` creates if necessary. On POSIX, `cut` and `build` give new files mode `0600` and new directories mode `0700`.
+`DIR` is the session directory. Each session needs its own directory, which `cut` creates if necessary. Use it only for these commands, because they replace files that have the names of their own files. On POSIX, `cut` and `build` give new files mode `0600` and new directories mode `0700`.
 
 ## `cut`
 
 `cut` merges the main transcript and cuts it into processing units. It works offline and calls no model. If the last line of the transcript is still being written, `cut` waits up to two seconds before it recovers the available records.
 
-An unchanged transcript is not cut again. A cut is reused only if it succeeded and the transcript's size and modification time and the cutter digest all match and both output files still exist. The cutter digest covers the Python and YAML files of the installed `intent_aligner` package.
+`TRANSCRIPT` must be outside `DIR`. This applies both to the path you give and to the file it points to, even if `DIR` is a symbolic link. Otherwise `cut` prints an error and exits with code 1 without creating or changing `DIR`. It records nothing.
 
-A failed cut leaves the files of the previous successful cut in place.
+`cut` can reuse the last cut if it succeeded for the same session ID and both output files still exist. The transcript's size, modification time, change time and inode must all match, as must the cutter digest. The digest covers the Python and YAML files of the installed `intent_aligner` package.
+
+A failed cut keeps the previous pair of files, `claude-<ID>.jsonl` and `units.jsonl`. If `cut` is killed while replacing them, the next `cut` restores the pair before processing the transcript. It also retries any restore that failed. Unless the cut is `finished`, a file can be missing, and while it is `running` or `interrupted` the two files can belong to different cuts.
 
 ## `build`
 
@@ -40,7 +42,7 @@ Each build has its own run directory, `runs/<backend>-<model>-<hash>-<cutter>/`.
 }
 ```
 
-`cut` and `build` are `null` until the command has run in this directory. An integration must check `schema_version` and ignore fields that it does not know. The version increases when a field is removed or changes its meaning.
+`cut` or `build` is `null` if the command has never run in this directory or if its record has the format of another version. An integration must check `schema_version` and ignore fields that it does not know. The version increases when a field is removed or changes its meaning.
 
 | `state` | Meaning |
 |---|---|
@@ -58,7 +60,7 @@ Each build has its own run directory, `runs/<backend>-<model>-<hash>-<cutter>/`.
 | Code | Meaning |
 |---|---|
 | 0 | Success. For `cut`, this includes a reused cut. For `status`, it means that the state could be read, even if a command failed. |
-| 1 | The command failed. `cut` and `build` record the reason for `status` whenever the directory is writable, and also print it to standard error. |
+| 1 | The command failed. `cut` and `build` print the reason to standard error and record it for `status` when possible. Two failures leave no record: a refusal because the transcript is inside `DIR`, and a failure to restore the files of an earlier cut. |
 | 2 | The arguments are invalid. Nothing was changed. |
 
 ## Files in the session directory

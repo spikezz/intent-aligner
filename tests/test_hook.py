@@ -547,7 +547,12 @@ def test_options_error_does_not_hide_a_killed_build(
 
     def die_in_build(args: list[str], **kwargs: object) -> object:
         if "build" in args:
-            record = {"updated": "2026-01-01T00:00:00Z", "directory": None, "state": "running"}
+            record = {
+                "format": 1,
+                "updated": "2026-01-01T00:00:00Z",
+                "directory": None,
+                "state": "running",
+            }
             (directory / "build.json").write_text(json.dumps(record), encoding="utf-8")
             raise KeyboardInterrupt
         return run(args, **kwargs)  # type: ignore[call-overload]
