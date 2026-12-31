@@ -25,6 +25,7 @@ from hook_helpers import (
     SESSION,
     VERSION,
     command,
+    has_units,
     payload,
     wait_for,
     write_hostile_modules,
@@ -157,7 +158,7 @@ def test_shell_hook_cuts_outside_the_open_repository(
     )
     elapsed = time.monotonic() - started
 
-    wait_for(lambda: marker.exists() or (directory / "units.jsonl").exists())
+    wait_for(lambda: marker.exists() or has_units(directory))
     assert not marker.exists()
     assert result.stdout == "", result.stderr
     if event == "SessionEnd":
@@ -196,7 +197,7 @@ def test_session_end_survives_killing_the_hook_group(
                 os.killpg(shell.pid, signal.SIGKILL)
             shell.wait(timeout=5)
     assert group != shell.pid
-    wait_for((directory / "units.jsonl").exists)
+    wait_for(lambda: has_units(directory))
 
 
 def test_stop_without_uv(tmp_path: Path) -> None:

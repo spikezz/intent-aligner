@@ -14,8 +14,7 @@ Each session has its own directory under `~/.claude/state/intent-aligner/<sessio
 
 | File or directory | Contents |
 |---|---|
-| `claude-<session-id>.jsonl` | Merged transcript |
-| `units.jsonl` | Processing units from the last successful cut |
+| `cuts/<name>/` | Merged transcript and processing units from the last successful cut |
 | `runs/` | Optional graph builds, including transcript snapshots, model requests and replies, and logs |
 | `worker.log` | Output from the background worker |
 | `notices.json` | Errors already shown in Claude Code |

@@ -55,6 +55,10 @@ def command(plugin: Path, event: str) -> str:
     return str(action["command"])
 
 
+def has_units(directory: Path) -> bool:
+    return any(directory.glob("cuts/*/units.jsonl"))
+
+
 def wait_for(complete: Callable[[], bool], timeout: float = 10) -> None:
     deadline = time.monotonic() + timeout
     while not complete():

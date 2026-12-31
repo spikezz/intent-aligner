@@ -12,6 +12,7 @@ import pytest
 from hook_helpers import (
     SESSION,
     command,
+    has_units,
     payload,
     wait_for,
     write_hostile_modules,
@@ -63,10 +64,10 @@ def test_stop(plugin: Path, tmp_path: Path, hostile: bool) -> None:
     if hostile:
         write_hostile_modules(modules, marker)
     assert _run_hook(plugin, transcript, pythonpath=modules if hostile else None) == ""
-    units = tmp_path / "state" / SESSION / "units.jsonl"
-    wait_for(lambda: marker.exists() or units.exists())
+    directory = tmp_path / "state" / SESSION
+    wait_for(lambda: marker.exists() or has_units(directory))
     assert not marker.exists()
-    assert units.exists()
+    assert has_units(directory)
 
 
 def test_stop_reports_an_unknown_record_once(plugin: Path, tmp_path: Path) -> None:
@@ -87,12 +88,12 @@ def test_session_end_returns_before_the_cut_finishes(plugin: Path, tmp_path: Pat
     # The cutter waits up to two seconds for an incomplete final record.
     record = transcript.read_bytes()
     transcript.write_bytes(record[:-2])
-    units = tmp_path / "state" / SESSION / "units.jsonl"
+    directory = tmp_path / "state" / SESSION
     assert _run_hook(plugin, transcript, "SessionEnd") == ""
-    assert not units.exists()
+    assert not has_units(directory)
     with transcript.open("ab") as stream:
         stream.write(record[-2:])
-    wait_for(units.exists, timeout=60)
+    wait_for(lambda: has_units(directory), timeout=60)
 
 
 def test_installed_core_matches_the_pin(plugin: Path, tmp_path: Path) -> None:
