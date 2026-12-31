@@ -9,7 +9,7 @@ dependencies = ["intent-aligner"]
 package = false
 
 [tool.uv.sources]
-intent-aligner = { git = "https://github.com/spikezz/intent-aligner", rev = "ac9cddea6e0e351c4b6da1f50a49562a36c92a36" }
+intent-aligner = { git = "https://github.com/spikezz/intent-aligner", rev = "fa907d4363215e8ca065bbb119c06ac3e93805e0" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
