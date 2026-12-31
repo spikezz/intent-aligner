@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict, defaultdict, deque
 from heapq import heappop, heappush
 from typing import Any
@@ -151,6 +151,53 @@ class _Available:
     ready: list[int] = attrs.Factory(list)
 
 
+def _missing(
+    entries: list[_Entry],
+    deliveries: list[_Delivery],
+    available: _Available,
+    reserved: dict[Position, list[int]],
+) -> dict[Position, int]:
+    """Count exits without a delivery from each point where the queue starts out empty.
+
+    A complete period needs no guess about which delivery is missing.
+    """
+    periods: list[list[_Entry]] = []
+    size = 0
+    for e in entries:
+        if not size:
+            periods.append([])
+        periods[-1].append(e)
+        if e.operation == "enqueue":
+            size += 1
+        elif e.operation == "popAll" and not e.text:
+            size = 0
+        else:
+            size = max(0, size - 1)
+
+    indexes = {key: list(queue) for key, queue in available.queues.items()}
+    counts: dict[Position, int] = {}
+    # Deliveries of a period precede the exits of the next one.
+    end = len(deliveries)
+    for period in reversed(periods):
+        start = bisect_right(deliveries, period[0].line, key=lambda d: d.line)
+        queued = Counter((e.keys, e.whole) for e in period if e.operation == "enqueue")
+        found = 0
+        for (keys, whole), count in queued.items():
+            matches: set[int] = set()
+            words: list[Key | str] = [*keys, whole]
+            for key in words:
+                index = indexes.get(key, [])
+                matches.update(index[bisect_left(index, start) : bisect_left(index, end)])
+            found += min(count, len(matches))
+        exits = [e for e in period if e.operation != "enqueue"]
+        counts[period[0].line] = (
+            sum(e.operation != "popAll" and e.line not in reserved for e in exits) - found
+        )
+        if exits:
+            end = bisect_left(deliveries, exits[0].line, key=lambda d: d.line)
+    return counts
+
+
 @attrs.frozen(kw_only=True)
 class Ledger:
     """Keep fallback locations independent of the order in which exits resolve."""
@@ -246,6 +293,8 @@ class Ledger:
             candidate = front(queue, origin.line) if queue else end
             return candidate if candidate < end else None
 
+        missing_deliveries = _missing(self._entries, deliveries, everything, reserved)
+        missing = 0
         named = _named(self._entries)
         last_claim: dict[Key | str, Position] = {}
         for exit_line, group_ids in sorted(reserved.items()):
@@ -286,7 +335,8 @@ class Ledger:
                 rival = end if pasted is None else pasted
             return found if found < rival else None
 
-        def finish(entry: _Entry, exit_row: _Entry | None = None, withdrawn: bool = False) -> None:
+        def finish(entry: _Entry, exit_row: _Entry | None = None, withdrawn: bool = False) -> bool:
+            """Tell whether the entry has a delivery."""
             removed = exit_row is not None and exit_row.operation == "remove"
             line = exit_row.line if exit_row and removed else entry.line
             matches = reserved.get(exit_row.line) if exit_row else None
@@ -340,6 +390,7 @@ class Ledger:
                 else:
                     part = Part(kind="reminder", raw=note, body=note)
                     self.fallback.setdefault(line, []).append((part, removed))
+            return bool(delivered)
 
         leaves_by_name = set(named.values())
         pending: OrderedDict[Position, _Entry] = OrderedDict()
@@ -354,6 +405,7 @@ class Ledger:
 
         named_exits: list[Position] = []
         naming: dict[Key, list[Position]] = defaultdict(list)
+        naming_without_ids: dict[Key, list[Position]] = defaultdict(list)
         blank_exits: list[Position] = []
         blank_exits_without_ids: list[Position] = []
         withdrawals: list[Position] = []
@@ -362,8 +414,12 @@ class Ledger:
                 continue
             if e.text:
                 named_exits.append(e.line)
+                if e.operation == "popAll" or e.line in reserved:
+                    continue
                 for key in dict.fromkeys(e.keys):
                     naming[key].append(e.line)
+                    if not any(e.ids):
+                        naming_without_ids[key].append(e.line)
             elif e.operation == "popAll":
                 withdrawals.append(e.line)
             elif e.line not in reserved:
@@ -378,11 +434,13 @@ class Ledger:
                 index = bisect_right(exits, line)
                 return exits[index] if index < len(exits) else delivery.line
 
-            if after(named_exits) >= delivery.line:
+            if missing <= 0 or after(named_exits) >= delivery.line:
                 return False
-            if after(naming.get(delivery.key, [])) < delivery.line:
+            same, blanks = naming, blank_exits
+            if any(delivery.ids):
+                same, blanks = naming_without_ids, blank_exits_without_ids
+            if after(same.get(delivery.key, [])) < delivery.line:
                 return True
-            blanks = blank_exits_without_ids if any(delivery.ids) else blank_exits
             return after(blanks) < min(delivery.line, after(withdrawals))
 
         def next_position(exit_row: _Entry, oldest: Position) -> Position:
@@ -435,6 +493,7 @@ class Ledger:
             return item
 
         for e in self._entries:
+            missing = missing_deliveries.get(e.line, missing)
             if e.operation == "enqueue":
                 pending[e.line] = e
                 texts[e.text][e.line] = None
@@ -473,7 +532,8 @@ class Ledger:
                 q = take(position)
             else:
                 continue
-            finish(q, e, e.operation == "popAll")
+            if not finish(q, e, e.operation == "popAll") and e.operation != "popAll":
+                missing -= 1
         if pending:
             # Enqueue positions can precede the last exit. Rewind the unused deliveries once.
             everything.queues.clear()

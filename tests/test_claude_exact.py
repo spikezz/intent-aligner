@@ -2003,6 +2003,100 @@ def test_oldest_entry_is_skipped_only_for_a_delivery_of_its_successor(
     assert _texts(list(claude_units(_write(tmp_path, *rows)))) == expected
 
 
+@pytest.mark.parametrize("op", ["remove", "dequeue"])
+@pytest.mark.parametrize(
+    ("named_id", "first_id", "second_id"),
+    [("y", "x", "y"), ("y", None, "y"), (None, None, None), (None, "x", None), ("y", None, None)],
+)
+def test_named_exit_leaves_only_one_of_two_equal_deliveries(
+    tmp_path: Path, op: str, named_id: str | None, first_id: str | None, second_id: str | None
+) -> None:
+    rows = [
+        *(_enqueue(words) for words in "abb"),
+        _queue(op),
+        _queue("remove", "b") | {"commandUuid": named_id},
+        _by_user("b", source_uuid=first_id) | {"uuid": "first"},
+        _by_user("b", source_uuid=second_id) | {"uuid": "second"},
+        _queue("popAll"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [
+        ("a", False),
+        ("b", True),
+        ("b", True),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("queued", "exits", "delivered"),
+    [
+        ("abbb", ["", "b", ""], ["b", "b", "b"]),
+        ("abcd", ["", "", "d"], ["b", "c", "d"]),
+        ("abb", ["", "b"], ["b", "system b"]),
+        ("abb", ["", "b"], ["system b", "b"]),
+        ("abbc", ["", "", "c"], ["system b", "b", "c"]),
+    ],
+)
+def test_complete_deliveries_leave_only_the_skipped_entry_undelivered(
+    tmp_path: Path, queued: str, exits: list[str], delivered: list[str]
+) -> None:
+    """A system copy of the same words is a delivery too."""
+    rows = [
+        *(_enqueue(words) for words in queued),
+        *(_queue("remove", words) for words in exits),
+        *(
+            (
+                _sent(words.removeprefix("system "), isMeta=True)
+                if words.startswith("system ")
+                else _by_user(words)
+            )
+            | {"uuid": f"delivery-{i}"}
+            for i, words in enumerate(delivered)
+        ),
+        _queue("popAll"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [
+        ("a", False),
+        *((words, True) for words in delivered if not words.startswith("system ")),
+    ]
+
+
+def test_exit_with_other_ids_does_not_explain_a_missing_delivery(tmp_path: Path) -> None:
+    rows = [
+        *(_enqueue(words) for words in "abb"),
+        _queue("remove"),
+        _queue("remove", "b") | _ID,
+        _by_user("b", source_uuid="other"),
+        _queue("popAll"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"].count(
+        ("b", True)
+    ) == 2
+
+
+@pytest.mark.parametrize("later", ["popAll", "reserved"])
+def test_named_exit_that_cannot_take_the_delivery_does_not_keep_it(
+    tmp_path: Path, later: str
+) -> None:
+    named = _queue("popAll", "b") if later == "popAll" else _queue("remove", "b") | _ID
+    rows = [
+        *(_enqueue(words) for words in "abb"),
+        _queue("remove"),
+        named,
+        *([_by_user("b", source_uuid="c") | {"uuid": "reserved"}] if later == "reserved" else []),
+        _by_user("b"),
+        _queue("popAll"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == (
+        [("a", False), ("b", False), ("b", True)]
+        if later == "popAll"
+        else [("a", False), ("b", True), ("b", True)]
+    )
+
+
 def test_delivery_reserved_for_a_named_entry_is_not_its_equals(tmp_path: Path) -> None:
     rows = [
         *(_enqueue(words) for words in "aab"),
