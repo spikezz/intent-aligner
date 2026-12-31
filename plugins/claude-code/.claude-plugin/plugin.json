@@ -1,6 +1,6 @@
 {
   "name": "intent-aligner",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Merge and cut each Claude Code session locally in the background. Optionally build an intent graph when the session ends.",
   "license": "AGPL-3.0-only",
   "author": { "name": "spikezz" },

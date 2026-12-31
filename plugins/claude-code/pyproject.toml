@@ -1,6 +1,6 @@
 [project]
 name = "intent-aligner-claude-code"
-version = "0.1.1"
+version = "0.1.2"
 requires-python = ">=3.13"
 license = "AGPL-3.0-only"
 dependencies = ["intent-aligner"]
@@ -9,7 +9,7 @@ dependencies = ["intent-aligner"]
 package = false
 
 [tool.uv.sources]
-intent-aligner = { git = "https://github.com/spikezz/intent-aligner", rev = "fa907d4363215e8ca065bbb119c06ac3e93805e0" }
+intent-aligner = { git = "https://github.com/spikezz/intent-aligner", rev = "ec0d8cd4bdcc1e6f11187936fda2c7ee5c1bd126" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
