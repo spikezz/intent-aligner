@@ -399,9 +399,15 @@ class Ledger:
                     self.fallback.setdefault(line, []).append((part, removed))
             return bool(delivered)
 
-        # Entries that an exit without text took or skipped without a delivery, by their words,
-        # and where their fallback stands.
-        lost: dict[str, deque[tuple[_Entry, Position]]] = defaultdict(deque)
+        starts = sorted(missing_deliveries)
+
+        def period(line: Position) -> int:
+            """The queue has been empty between two rows with different numbers."""
+            return bisect_right(starts, line)
+
+        # Entries that an exit without text took or skipped without a delivery, by their period and
+        # words, with that exit and where their fallback stands.
+        lost: dict[tuple[int, str], deque[tuple[_Entry, _Entry, Position]]] = defaultdict(deque)
         explained: set[Position] = set()
 
         leaves_by_name = set(named.values())
@@ -542,7 +548,7 @@ class Ledger:
                     ):
                         skipped = take(stale)
                         finish(skipped, withdrawn=True)
-                        lost[skipped.whole].append((skipped, skipped.line))
+                        lost[period(stale), skipped.whole].append((skipped, e, stale))
                 q = take(position)
             else:
                 continue
@@ -551,37 +557,44 @@ class Ledger:
             elif e.operation != "popAll":
                 missing -= 1
                 if not e.text:
-                    lost[q.whole].append((q, e.line if e.operation == "remove" else q.line))
+                    place = e.line if e.operation == "remove" else position
+                    lost[period(position), q.whole].append((q, e, place))
 
         # The next delivery after an exit without text shows what that exit took. If it is a system
         # delivery, its words are no speech. After a delivery by the user, or once the queue has
-        # been empty, the system can be repeating typed words instead.
+        # been empty, the system can be repeating typed words instead. The same holds for an entry
+        # that an earlier exit lost, if another unmatched system delivery followed the later exit.
         unexplained = set(blank_exits) - explained
         blank = [e for e in self._entries if e.line in unexplained]
         prompts = [d.line for d in deliveries if not d.wholes]
-        starts = sorted(missing_deliveries)
+        latest: Position | None = None
         copies: list[tuple[_Entry, _Entry, int]] = []
         for i, d in enumerate(deliveries):
             index = bisect_left(blank, d.line, key=lambda e: e.line) - 1
             if i in used or not d.wholes or index < 0:
                 continue
             exit_row = blank[index]
+            if period(exit_row.line) != period(d.line):
+                continue
+            previous, latest = latest, d.line
             if any(exit_row.ids) and any(d.ids):
                 continue
             if bisect_left(prompts, exit_row.line) != bisect_left(prompts, d.line):
                 continue
             for whole in filter(None, d.wholes):
-                if not (left := lost[whole]):
+                if not (left := lost[period(exit_row.line), whole]):
                     continue
-                entry, place = left[0]
-                if entry.line < exit_row.line and bisect_right(starts, entry.line) == bisect_right(
-                    starts, exit_row.line
-                ):
-                    left.popleft()
-                    del self.fallback[place]
-                    del blank[index]
-                    copies.append((entry, exit_row, i))
-                    break
+                entry, taker, place = left[0]
+                if entry.line >= exit_row.line:
+                    continue
+                if taker.line < exit_row.line and previous and previous > exit_row.line:
+                    continue
+                left.popleft()
+                del self.fallback[place]
+                del blank[index]
+                latest = previous
+                copies.append((entry, exit_row, i))
+                break
         for entry, exit_row, i in copies:
             finish(entry, exit_row, copy=i)
         if pending:
