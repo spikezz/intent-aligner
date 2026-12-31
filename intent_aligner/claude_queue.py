@@ -399,7 +399,7 @@ class Ledger:
                     self.fallback.setdefault(line, []).append((part, removed))
             return bool(delivered)
 
-        starts = sorted(missing_deliveries)
+        starts: list[Position] = []
 
         def period(line: Position) -> int:
             """The queue has been empty between two rows with different numbers."""
@@ -512,6 +512,9 @@ class Ledger:
 
         for e in self._entries:
             missing = missing_deliveries.get(e.line, missing)
+            # A dequeue can also withdraw entries that it skips, which the count above cannot see.
+            if e.line in missing_deliveries or (e.operation == "enqueue" and not pending):
+                starts.append(e.line)
             if e.operation == "enqueue":
                 pending[e.line] = e
                 texts[e.text][e.line] = None
@@ -561,12 +564,19 @@ class Ledger:
                     lost[period(position), q.whole].append((q, e, place))
 
         # The next delivery after an exit without text shows what that exit took. If it is a system
-        # delivery, its words are no speech. After a delivery by the user, or once the queue has
-        # been empty, the system can be repeating typed words instead. The same holds for an entry
-        # that an earlier exit lost, if another unmatched system delivery followed the later exit.
+        # delivery, its words are no speech. After a delivery by the user, or if the queue was empty
+        # between the entry and the exit, the system can be repeating typed words instead. The same
+        # holds for an entry that an earlier exit lost, if another unmatched system delivery
+        # followed the later exit.
         unexplained = set(blank_exits) - explained
         blank = [e for e in self._entries if e.line in unexplained]
         prompts = [d.line for d in deliveries if not d.wholes]
+        exits = [e.line for e in self._entries if e.operation != "enqueue"]
+        again: dict[str, list[Position]] = defaultdict(list)
+        for (_, whole), items in lost.items():
+            again[whole].extend(entry.line for entry, _, _ in items)
+        for lines in again.values():
+            lines.sort()
         latest: Position | None = None
         copies: list[tuple[_Entry, _Entry, int]] = []
         for i, d in enumerate(deliveries):
@@ -574,15 +584,21 @@ class Ledger:
             if i in used or not d.wholes or index < 0:
                 continue
             exit_row = blank[index]
-            if period(exit_row.line) != period(d.line):
-                continue
+            last_exit = exits[bisect_left(exits, d.line) - 1]
+            number = period(exit_row.line)
+            later = starts[number] if number < len(starts) else d.line
             previous, latest = latest, d.line
             if any(exit_row.ids) and any(d.ids):
                 continue
             if bisect_left(prompts, exit_row.line) != bisect_left(prompts, d.line):
                 continue
             for whole in filter(None, d.wholes):
-                if not (left := lost[period(exit_row.line), whole]):
+                if not (left := lost[number, whole]):
+                    continue
+                # An equal entry of a later period that also lacks a delivery can explain this one.
+                repeats = again[whole]
+                repeat = bisect_left(repeats, later)
+                if repeat < len(repeats) and repeats[repeat] < last_exit:
                     continue
                 entry, taker, place = left[0]
                 if entry.line >= exit_row.line:

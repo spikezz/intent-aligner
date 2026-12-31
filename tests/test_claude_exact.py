@@ -2203,6 +2203,71 @@ def test_system_delivery_does_not_explain_an_exit_before_the_queue_was_empty(
     ]
 
 
+@pytest.mark.parametrize("place", [0, 1, 2])
+def test_next_message_does_not_change_a_late_system_delivery(tmp_path: Path, place: int) -> None:
+    following = [_enqueue("next"), _queue("remove", "next")]
+    following.insert(place, _sent("a", isMeta=True))
+    rows = [
+        *(_enqueue(words) for words in "abc"),
+        _queue("remove"),
+        _sent("b", isMeta=True),
+        _queue("remove", "c"),
+        _by_user("c"),
+        _queue("remove"),
+        *following,
+        _by_user("next"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [
+        ("c", True),
+        ("next", True),
+    ]
+
+
+def test_equal_message_with_its_own_delivery_does_not_change_an_earlier_one(tmp_path: Path) -> None:
+    rows = [
+        *(_enqueue(words) for words in "abc"),
+        _queue("remove"),
+        _sent("b", isMeta=True),
+        _queue("remove", "c"),
+        _by_user("c"),
+        _queue("remove"),
+        _enqueue("a"),
+        _queue("remove"),
+        _sent("a", isMeta=True),
+        _sent("a", isMeta=True) | {"uuid": "second a"},
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [("c", True)]
+
+
+def test_queue_emptied_by_a_skipping_dequeue_keeps_the_earlier_prompt(tmp_path: Path) -> None:
+    rows = [
+        _enqueue("please\nhold"),
+        _enqueue("skipped"),
+        _enqueue("sent"),
+        {**_queue("dequeue"), "commandUuid": "first"},
+        _queue("dequeue"),
+        _by_user("sent", source_uuid="second"),
+        _enqueue("a"),
+        _enqueue("please hold"),
+        _enqueue("c"),
+        _queue("remove"),
+        _queue("remove"),
+        _sent("please hold", isMeta=True),
+        _queue("remove"),
+        _by_user("c", source_uuid="third"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [
+        ("please\nhold", False),
+        ("skipped", False),
+        ("sent", True),
+        ("a", True),
+        ("c", True),
+    ]
+
+
 def test_emptied_queue_does_not_change_the_next_one(tmp_path: Path) -> None:
     def prompts(*rows: Row) -> list[tuple[str, bool]]:
         items = claude_units(_write(tmp_path, *rows))
