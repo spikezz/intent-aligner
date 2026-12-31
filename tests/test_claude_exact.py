@@ -1971,12 +1971,53 @@ _ID = {"commandUuid": "c"}
             [("user_message", "d"), ("user_message", "f"), ("observation", "c")],
             id="popAll empties the queue before another exit",
         ),
+        pytest.param(
+            [
+                *(_enqueue(words) for words in "abc"),
+                _queue("dequeue"),
+                _queue("remove", "c"),
+                _queue("dequeue") | {"commandUuid": "other"},
+                _by_user("b", source_uuid="c"),
+                _by_user("c"),
+            ],
+            [("user_message", "a"), ("user_message", "b"), ("user_message", "c")],
+            id="an exit with an unknown ID cannot take an identified delivery",
+        ),
+        pytest.param(
+            [
+                *(_enqueue(words) for words in "baa"),
+                _queue("remove"),
+                _queue("dequeue", "a"),
+                _by_user("a"),
+                _queue("dequeue") | _ID,
+                _by_user("a", source_uuid="c") | {"uuid": "second a"},
+            ],
+            [("user_message", "b"), ("user_message", "a"), ("user_message", "a")],
+            id="a later exit that names the same words can take the delivery",
+        ),
     ],
 )
 def test_oldest_entry_is_skipped_only_for_a_delivery_of_its_successor(
     tmp_path: Path, rows: list[Row], expected: list[tuple[str, str]]
 ) -> None:
     assert _texts(list(claude_units(_write(tmp_path, *rows)))) == expected
+
+
+def test_delivery_reserved_for_a_named_entry_is_not_its_equals(tmp_path: Path) -> None:
+    rows = [
+        *(_enqueue(words) for words in "aab"),
+        _queue("dequeue"),
+        _queue("remove", "a") | _ID,
+        _by_user("a", source_uuid="c"),
+        _queue("remove"),
+        _by_user("b"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [
+        ("a", False),
+        ("a", True),
+        ("b", True),
+    ]
 
 
 @pytest.mark.parametrize("words", [_NOTE, _PEER])

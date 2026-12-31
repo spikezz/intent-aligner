@@ -246,8 +246,12 @@ class Ledger:
             candidate = front(queue, origin.line) if queue else end
             return candidate if candidate < end else None
 
+        named = _named(self._entries)
         last_claim: dict[Key | str, Position] = {}
         for exit_line, group_ids in sorted(reserved.items()):
+            if exit_line in named:
+                # This delivery belongs to the entry that the exit names, not to its equals.
+                continue
             for i in group_ids:
                 last_claim[deliveries[i].key] = exit_line
                 for whole in filter(None, deliveries[i].wholes):
@@ -337,7 +341,6 @@ class Ledger:
                     part = Part(kind="reminder", raw=note, body=note)
                     self.fallback.setdefault(line, []).append((part, removed))
 
-        named = _named(self._entries)
         leaves_by_name = set(named.values())
         pending: OrderedDict[Position, _Entry] = OrderedDict()
         unnamed: list[Position] = []
@@ -350,28 +353,37 @@ class Ledger:
             return heap[0] if heap else None
 
         named_exits: list[Position] = []
+        naming: dict[Key, list[Position]] = defaultdict(list)
         blank_exits: list[Position] = []
+        blank_exits_without_ids: list[Position] = []
         withdrawals: list[Position] = []
         for e in self._entries:
             if e.operation == "enqueue":
                 continue
             if e.text:
                 named_exits.append(e.line)
+                for key in dict.fromkeys(e.keys):
+                    naming[key].append(e.line)
             elif e.operation == "popAll":
                 withdrawals.append(e.line)
             elif e.line not in reserved:
                 blank_exits.append(e.line)
+                if not any(e.ids):
+                    blank_exits_without_ids.append(e.line)
 
-        def another_exit_can_take(line: Position, delivery: Position) -> bool:
+        def another_exit_can_take(line: Position, delivery: _Delivery) -> bool:
             """Past the next exit that names its entry, the delivery can belong to a later exit."""
 
             def after(exits: list[Position]) -> Position:
                 index = bisect_right(exits, line)
-                return exits[index] if index < len(exits) else delivery
+                return exits[index] if index < len(exits) else delivery.line
 
-            return after(named_exits) < delivery and after(blank_exits) < min(
-                delivery, after(withdrawals)
-            )
+            if after(named_exits) >= delivery.line:
+                return False
+            if after(naming.get(delivery.key, [])) < delivery.line:
+                return True
+            blanks = blank_exits_without_ids if any(delivery.ids) else blank_exits
+            return after(blanks) < min(delivery.line, after(withdrawals))
 
         def next_position(exit_row: _Entry, oldest: Position) -> Position:
             if matches := reserved.get(exit_row.line):
@@ -400,7 +412,7 @@ class Ledger:
                     # whose delivery can be missing.
                     if (
                         key[0] != "user"
-                        or not another_exit_can_take(exit_row.line, deliveries[i].line)
+                        or not another_exit_can_take(exit_row.line, deliveries[i])
                         or arrives(pending[oldest], exit_row.line)
                     ):
                         best = i, position
