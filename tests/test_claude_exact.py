@@ -2141,6 +2141,87 @@ def test_system_repeat_does_not_replace_an_undelivered_prompt(
     assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == expected
 
 
+@pytest.mark.parametrize("operation", ["remove", "dequeue"])
+def test_system_repeat_after_another_delivery_keeps_the_prompt(
+    tmp_path: Path, operation: str
+) -> None:
+    rows = [
+        _enqueue("a"),
+        _enqueue("b"),
+        _queue(operation),
+        _by_user("p"),
+        _queue("remove"),
+        _sent("x", isMeta=True),
+        _sent("a", isMeta=True),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [
+        ("a", operation == "remove"),
+        ("p", True),
+        ("b", True),
+    ]
+
+
+def test_matched_system_delivery_does_not_shield_the_next_one(tmp_path: Path) -> None:
+    rows = [
+        *(_enqueue(words) for words in "abcd"),
+        _queue("remove"),
+        _queue("remove"),
+        _by_user("p"),
+        _queue("remove"),
+        _queue("remove"),
+        _sent("a", isMeta=True),
+        _sent("b", isMeta=True),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [
+        ("p", True),
+        ("c", True),
+        ("d", True),
+    ]
+
+
+def test_system_delivery_does_not_explain_an_exit_before_the_queue_was_empty(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        _enqueue("c"),
+        _enqueue("b"),
+        _queue("remove"),
+        _by_user("p"),
+        _queue("remove"),
+        _enqueue("c"),
+        _queue("remove"),
+        _sent("c", isMeta=True),
+        _sent("c", isMeta=True),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [
+        ("c", True),
+        ("p", True),
+        ("b", True),
+    ]
+
+
+def test_emptied_queue_does_not_change_the_next_one(tmp_path: Path) -> None:
+    def prompts(*rows: Row) -> list[tuple[str, bool]]:
+        items = claude_units(_write(tmp_path, *rows))
+        return [(i.body, i.delivered) for i in items if i.kind == "user_message"]
+
+    first = [_enqueue("b"), _queue("remove"), _by_user("p")]
+    second = [
+        *(_enqueue(words) for words in "abc"),
+        _queue("remove"),
+        _queue("remove"),
+        _sent("b", isMeta=True),
+        _queue("remove"),
+        _by_user("c"),
+    ]
+    assert prompts(*first) == [("b", True), ("p", True)]
+    assert prompts(*second) == [("a", True), ("c", True)]
+    assert prompts(*first, *second) == prompts(*first) + prompts(*second)
+
+
 def test_exit_with_other_ids_does_not_explain_a_missing_delivery(tmp_path: Path) -> None:
     rows = [
         *(_enqueue(words) for words in "abb"),
