@@ -225,6 +225,47 @@ def test_note_flag_preserves_relay_authorship(tmp_path: Path, own_note: bool) ->
     assert item.source.own_note is own_note
 
 
+def test_joined_notice_metadata_stays_with_the_notification(tmp_path: Path) -> None:
+    row = _claude_user(
+        "n",
+        "Done",
+        origin={"kind": "task-notification"},
+        joinedNoticeLengths=[4],
+        joinedNoticeOwn=[False],
+        joinedNoticeRunIds=["run-1"],
+    )
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "observation" and item.origin == "task_notification"
+    assert item.text == "Done"
+    assert item.source.joined_notice_lengths == (4,)
+    assert item.source.joined_notice_own == (False,)
+    assert item.source.joined_notice_run_ids == ("run-1",)
+
+
+@pytest.mark.parametrize(
+    ("fields", "problem"),
+    [
+        ({"joinedNoticeLengths": [True]}, "unexpected list or element type"),
+        ({"joinedNoticeLengths": None}, "unexpected list or element type"),
+        ({"joinedNoticeOwn": ["yes"]}, "unexpected list or element type"),
+        ({"joinedNoticeRunIds": "run-1"}, "unexpected list or element type"),
+        ({"joinedNoticeLengths": [-1]}, "negative length"),
+        ({"joinedNoticeOwn": [True, False]}, "lists differ in length"),
+        ({"origin": {"kind": "channel"}}, "message is not a task notification"),
+    ],
+)
+def test_unexpected_joined_notices_are_errors(tmp_path: Path, fields: Row, problem: str) -> None:
+    row = _claude_user(
+        "n",
+        "Done",
+        origin={"kind": "task-notification"},
+        joinedNoticeLengths=[4],
+        joinedNoticeRunIds=["run-1"],
+    )
+    with pytest.raises(ValueError, match=problem):
+        list(claude_units(_write(tmp_path, row | fields)))
+
+
 @pytest.mark.parametrize("field", ["interruptedByCancel", "ownNote"])
 def test_user_flags_require_booleans(tmp_path: Path, field: str) -> None:
     row = _claude_user("u", "text", **{field: 1})
@@ -341,6 +382,73 @@ def test_stopped_call_and_harness_marker_are_one_interrupt(tmp_path: Path) -> No
         and signal.signal == "interrupt"
         and signal.tool_use_id == "tx"
     )
+
+
+def test_one_stop_of_parallel_calls_is_one_interrupt_per_call(tmp_path: Path) -> None:
+    stopped: dict[str, Any] = {"is_error": True, "toolDenialKind": "user-rejected"}
+    rows = [_result(_REJECT, toolCallEnded="stopped_during_run", **stopped)]
+    for number in (1, 2):
+        row = _result(
+            _REJECT, toolCallEnded="stopped_before_run", toolDenialBeforeRun=True, **stopped
+        )
+        row["message"]["content"][0]["tool_use_id"] = f"waiting-{number}"
+        rows.append(row | {"uuid": f"waiting-{number}"})
+    marker = _claude_user("m", [_text("[Request interrupted by user for tool use]")])
+    signals = list(claude_units(_write(tmp_path, *rows, marker)))
+    assert [(s.kind, s.signal, s.tool_use_id) for s in signals if isinstance(s, UserSignal)] == [
+        ("user_signal", "interrupt", "tx"),
+        ("user_signal", "interrupt", "waiting-1"),
+        ("user_signal", "interrupt", "waiting-2"),
+    ]
+    assert len(signals) == 3
+    assert [s.source.tool_call_ended for s in signals] == [
+        "stopped_during_run",
+        "stopped_before_run",
+        "stopped_before_run",
+    ]
+
+
+def test_stop_before_execution_needs_evidence_of_the_user(tmp_path: Path) -> None:
+    row = _result("Sibling error", is_error=True, toolCallEnded="stopped_before_run")
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "observation" and item.origin == "tool_result"
+    assert item.source.tool_call_ended == "stopped_before_run"
+
+    marker = _claude_user("m", "[Request interrupted by user]", interruptedByCancel=True)
+    result, signal = claude_units(_write(tmp_path, row, marker))
+    assert result.kind == "observation"
+    assert signal.kind == "user_signal" and signal.signal == "interrupt"
+
+    with pytest.raises(ValueError, match=r"record:user\.toolCallEnded: outside enumeration"):
+        list(claude_units(_write(tmp_path, row | {"toolCallEnded": "unexpected"})))
+
+
+@pytest.mark.parametrize("source", ["hook", "config", "classifier", "user_temporary"])
+def test_accepted_call_can_still_be_stopped_before_it_runs(tmp_path: Path, source: str) -> None:
+    row = _result(
+        "Stopped",
+        is_error=True,
+        toolCallEnded="stopped_before_run",
+        toolDenialKind="user-rejected",
+        permissionDecision={"source": source, "decision": "accept"},
+    )
+    (signal,) = claude_units(_write(tmp_path, row))
+    assert signal.kind == "user_signal" and signal.signal == "interrupt"
+
+
+def test_stop_before_execution_preserves_the_denial_source(tmp_path: Path) -> None:
+    row = _result(_REJECT + "Wait here", is_error=True, toolCallEnded="stopped_before_run")
+    row["permissionDecision"] = {"source": "user_reject", "decision": "reject"}
+    signal, words = claude_units(_write(tmp_path, row))
+    assert signal.kind == "user_signal" and signal.signal == "rejection"
+    assert signal.source.tool_call_ended == "stopped_before_run"
+    assert words.kind == "user_message" and words.body == "Wait here"
+
+    row["permissionDecision"] = {"source": "hook", "decision": "reject"}
+    (result,) = claude_units(_write(tmp_path, row))
+    assert result.kind == "observation" and result.origin == "tool_result"
+    assert result.source.tool_call_ended == "stopped_before_run"
+    assert result.text == _REJECT + "Wait here"
 
 
 @pytest.mark.parametrize("plan", [False, True])
@@ -486,6 +594,33 @@ def test_coordinator_keeps_user_relays(tmp_path: Path) -> None:
     assert queued.kind == "user_message" and queued.queued and queued.body == "One more step"
     assert queued.relay == Relay(via="coordinator", sender=None, envelope="")
     assert typed.kind == "user_message" and typed.body == "<example>quoted" and not typed.queued
+
+
+def test_queue_delivery_to_agent_keeps_the_user_message(tmp_path: Path) -> None:
+    exit_row = _queue("remove", "Check the draft")
+    row = exit_row | {"reason": "delivered_to_agent"}
+    (item,) = claude_units(_write(tmp_path, row))
+    assert item.kind == "user_message" and item.queued and item.delivered
+    assert item.body == "Check the draft"
+    assert conversation_payload(row) == conversation_payload(exit_row)
+    with pytest.raises(ValueError, match=r"record:queue-operation\.reason: outside enumeration"):
+        list(claude_units(_write(tmp_path, exit_row | {"reason": "unexpected"})))
+
+
+def test_agent_delivery_matches_the_queue_copy_of_a_relay(tmp_path: Path) -> None:
+    envelope = '<channel source="telegram" user="Sam">'
+    text = envelope + "Done\nReady</channel>"
+    delivery = _claude_user(
+        "u",
+        text,
+        origin={"kind": "channel"},
+        promptSource="queued",
+    )
+    rows = [_queue("enqueue", text), _queue("remove") | {"reason": "delivered_to_agent"}, delivery]
+    (item,) = claude_units(_write(tmp_path, *rows))
+    assert item.kind == "user_message" and item.queued and item.delivered
+    assert item.body == "Done\nReady" and item.source.uuid == "u"
+    assert item.relay == Relay(via="telegram", sender="Sam", envelope=envelope)
 
 
 @pytest.mark.parametrize("op", ["remove", "dequeue", "popAll"])

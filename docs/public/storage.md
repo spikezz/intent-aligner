@@ -71,6 +71,10 @@ Claude 同一条记录里第一块思考沿用记录 UUID，后续各块追加 `
 
 Claude Code 的 `interruptedByCancel` 为真时，中断信号带有 `interrupted_by_cancel: true`。工具结果和中断标记记录同一次取消时，只保留带调用编号的信号。用户记录中的 `ownNote` 和 `acceptedSuggestion` 布尔值分别保存在切分条目的 `source.own_note` 和 `source.accepted_suggestion` 中。这两个标记不改变正文、发言者或送达状态。
 
+Claude Code 的 `toolCallEnded` 保存在 `source.tool_call_ended` 中。`stopped_during_run` 表示工具在执行中停止，切分器把它记为用户中断。`stopped_before_run` 表示工具在执行前停止。用户停止一批并行调用时，尚未执行的调用带有 `user-rejected`，但没有个人拒绝标记，也没有拒绝决定，切分器同样把它们记为中断。调用在停止之前可能已获自动批准或用户批准，所以批准决定不影响这项判断。每个被停止的调用各有一个中断信号，随后的中断标记不再重复计数。如果记录里有拒绝决定，切分器按决定来源区分用户拒绝和自动拒绝。其他在执行前停止的调用保留为系统观测。
+
+Claude Code 用户记录中的 `joinedNoticeLengths`、`joinedNoticeOwn` 和 `joinedNoticeRunIds` 分别保存在 `source.joined_notice_lengths`、`source.joined_notice_own` 和 `source.joined_notice_run_ids` 中。每个列表保留原顺序。切分器不根据这些列表拆分正文或判断发言者。这些列表的元素类型不符、长度不一致，或者出现在非任务通知的消息上时，切分器报错。
+
 转发的 `user_message` 仍属于用户。`relay.via` 保留渠道的原始 `source`、`bridge` 或 `coordinator`，`relay.sender` 依次取 `user`、`user_id`、`sender_id`，缺失时为空。`relay.envelope` 原样保存 `channel` 起始标签或整个 `bridge_context` 块，协调器直接转发时为空字符串。普通消息的 `relay` 为空。`image_path` 加入 `images`。分段字符位置以去掉封装后的正文为准，封装不参与证据定位。
 
 来源包含合并文件、会话编号、时间戳，以及消息编号或工具调用编号。

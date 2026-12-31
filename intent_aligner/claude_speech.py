@@ -305,6 +305,30 @@ def _tool_result(block: Row) -> Part:
     return Part(kind="tool_result", body=text, raw=text, block=block)
 
 
+def tool_interrupt(row: Row, text: str) -> bool:
+    """Use the same decision for a tool result and its possible interruption marker."""
+    denial = row.get("toolDenialKind")
+    decision = (row.get("permissionDecision") or {}).get("decision")
+    if (
+        row.get("interruptedByCancel")
+        or row.get("interruptedBySendNow")
+        or denial == "cancelled"
+        or (denial == "interrupted" and text.startswith("Claude in Chrome tool call aborted"))
+        or (not denial and decision == "cancelled")
+    ):
+        return True
+    ended = row.get("toolCallEnded")
+    if ended == "stopped_before_run":
+        # Stopping a batch marks its waiting calls user-rejected. An earlier accept does not
+        # explain that mark, but a rejection or a personal denial is a decision of its own.
+        return (
+            denial == "user-rejected"
+            and decision != "reject"
+            and row.get("toolDenialByPerson") is None
+        )
+    return ended is not None
+
+
 def has_hook_feedback(row: Row) -> bool:
     """Hook kinds alone describe the run without establishing authorship."""
     return bool(

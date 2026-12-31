@@ -241,10 +241,38 @@ def _list_of(value: object, item_type: type) -> bool:
     return isinstance(value, list) and all(isinstance(item, item_type) for item in value)
 
 
+_JOINED_NOTICES: dict[str, tuple[type, ...]] = {
+    "joinedNoticeLengths": (int,),
+    "joinedNoticeOwn": (bool, type(None)),
+    "joinedNoticeRunIds": (str, type(None)),
+}
+
+
+def _joined_notice_errors(obj: dict[str, Any]) -> Iterator[str]:
+    present = {key: obj[key] for key in _JOINED_NOTICES if key in obj}
+    if not present:
+        return
+    malformed = False
+    for key, value in present.items():
+        # bool is a subclass of int, so compare exact types.
+        if not isinstance(value, list) or any(type(v) not in _JOINED_NOTICES[key] for v in value):
+            malformed = True
+            yield f"record:user.{key}: unexpected list or element type"
+        elif key == "joinedNoticeLengths" and any(v < 0 for v in value):
+            yield f"record:user.{key}: negative length"
+    if not malformed and len({len(value) for value in present.values()}) > 1:
+        yield "record:user.joinedNotice*: lists differ in length"
+    origin = obj.get("origin")
+    if not isinstance(origin, dict) or origin.get("kind") != "task-notification":
+        # Notices joined to someone's words would be attributed to that person.
+        yield "record:user.joinedNotice*: message is not a task notification"
+
+
 def _structural_errors(shape: str, obj: dict[str, Any]) -> Iterator[str]:
     if "hookKinds" in obj and not _list_of(obj["hookKinds"], str):
         yield f"{shape}.hookKinds: expected a list of strings"
     if shape == "record:user":
+        yield from _joined_notice_errors(obj)
         if not isinstance(obj.get("hookTextLead", ""), str):
             yield "record:user.hookTextLead: expected string"
         feedback = obj.get("hookFeedback")
