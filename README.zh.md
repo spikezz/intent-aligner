@@ -166,7 +166,7 @@ PY=$PY scripts/llm-chat.sh --home /some/dir pi   # 对话记录写进 /some/dir
 
 [Claude Code 插件](plugins/claude-code/README.zh.md)会把每次会话保存在本地，并在后台把会话记录切分成处理单元。你也可以指定模型，让插件在会话结束时构建意图图谱。
 
-这个插件仍处于实验阶段，尚未在真实的 Claude Code 会话中测试。
+这个插件仍处于实验阶段。记录和切分功能已在 Claude Code 2.1.358 中测试，构图功能尚未在真实会话中测试。
 
 ## 测试
 

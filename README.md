@@ -166,7 +166,7 @@ Enter a line of text and press Return to send it. The reply and the path to the 
 
 The [Claude Code plugin](plugins/claude-code/README.md) saves each session locally and splits the transcript into processing units in the background. You can also configure a model to build an intent graph when the session ends.
 
-The plugin is experimental and has not yet been tested in a real Claude Code session.
+The plugin is experimental. Capture has been tested in Claude Code 2.1.358. Graph builds have not yet been tested in a real session.
 
 ## Tests
 

@@ -2,7 +2,7 @@
 
 [English](README.md) · [中文](README.zh.md)
 
-这个插件仍处于实验阶段，尚未在真实的 Claude Code 会话中测试。
+这个插件仍处于实验阶段。记录和切分功能已在 Claude Code 2.1.358 中测试，构图功能尚未在真实会话中测试。
 
 每轮对话结束时（`Stop`）和整个会话结束时（`SessionEnd`），插件都会启动一个后台进程。它会合并主会话记录，再把记录切分成消息、工具调用、工具结果等处理单元。Claude Code 无需等待后台处理完成。默认情况下，插件只在本地处理会话记录，不调用模型。
 
@@ -20,7 +20,7 @@
 | `worker.log` | 这里记录后台进程的输出。 |
 | `notices.json` | 插件在这里记录已经向你提示过的错误。 |
 
-[会话命令说明](https://github.com/spikezz/intent-aligner/blob/main/docs/public/session-commands.md)介绍了如何查看处理进度、打开回放和继续上次中断的构图任务。
+[会话命令说明](https://github.com/spikezz/intent-aligner/blob/main/docs/public/session-commands.md)介绍了如何查看处理进度、打开回放和继续上次中断的构图任务。请使用插件 `installPath` 目录下的 `.venv/bin/python` 运行这些命令。`claude plugin list --json` 会显示 `installPath`。
 
 ## 运行条件与安装方法
 
@@ -31,7 +31,7 @@ claude plugin marketplace add spikezz/intent-aligner
 claude plugin install intent-aligner@intent-aligner
 ```
 
-Claude Code 只安装插件目录。首次使用时，uv 会根据 `uv.lock` 为插件准备独立的 Python 环境，并安装指定版本的 Intent Aligner。首次下载需要联网。如果你已经下载了源码，也可以在仓库根目录运行 `claude --plugin-dir ./plugins/claude-code` 试用插件。
+Claude Code 只安装插件目录。首次使用时，uv 会根据 `uv.lock` 为插件准备独立的 Python 环境，并安装指定版本的 Intent Aligner。首次下载需要联网。第一次 `Stop` 最多等待下载 60 秒。如果超时，插件会在下一次 `Stop` 时处理这一轮对话。如果你已经下载了源码，也可以在仓库根目录运行 `claude --plugin-dir ./plugins/claude-code` 试用插件。
 
 ## 配置
 
@@ -60,13 +60,15 @@ claude plugin update intent-aligner@intent-aligner
 claude plugin uninstall intent-aligner@intent-aligner
 ```
 
+如果还要移除插件市场的条目，请运行 `claude plugin marketplace remove intent-aligner`。
+
 **卸载后，已有的结果会保留在磁盘上，直到你手动删除。** 如果你改过结果目录，请同时检查新旧两个位置。
 
 ## 错误提示和排查方法
 
 切分或构图失败、中断后，Claude Code 会在同一会话的下一次 `Stop` 时提示一次，说明原因和相关文件的路径。如果能确定 Claude Code 的版本，提示中也会列出版本号。命令仍在运行时，插件会推迟提示。错误内容发生变化时，插件会再次提示。命令成功后，插件会清除上一次的错误提示记录。如果查询状态失败，插件会发出警告，并继续启动后台进程。
 
-- **插件无法启动。** 请确认 Claude Code 能找到 uv。运行 `claude plugin list --json`，找到插件的 `installPath`，进入该目录后运行 `uv sync --frozen --no-dev` 查看安装错误。插件会清除 `PYTHONPATH`，并以隔离模式启动 Python，以免从当前项目中导入模块。
+- **插件无法启动。** 请确认 Claude Code 能找到 uv。运行 `claude plugin list --json`，找到插件的 `installPath`，进入该目录后运行 `uv sync --frozen --no-dev --reinstall`，修复环境或查看安装错误。安装中途被打断也可能导致 `No module named …` 错误，同一条命令可以修复。插件会清除 `PYTHONPATH`、`UV_PROJECT_ENVIRONMENT` 和 `UV_LOCKED`，并以隔离模式启动 Python，以免从当前项目中导入模块。
 - **找不到处理结果。** 请检查磁盘剩余空间和结果目录的写入权限。启动后台进程前，插件会尝试创建文件。你可以在 `worker.log` 中查看切分错误。切分失败时，上一次成功切分的结果会保留。
 - **缺少会话结束时的切分结果。** 在 `SessionEnd` 时，shell 会优先使用 `setsid` 让进程独立运行。如果只能使用 `nohup`，在后台进程独立运行之前终止钩子所在的进程组，可能会让 uv 一起退出。
 - **没有生成图谱。** 请核对后端和模型配置，确认能访问网关或服务商，并查看 `worker.log` 和本次构图的 `runs/<run>/run.log`。
@@ -85,7 +87,7 @@ pytest tests/test_plugin_boundary.py
 
 ### 发布新版本
 
-1. 在 `plugins/claude-code/pyproject.toml` 中，把核心依赖的 `rev` 改为要发布的提交所对应的完整 40 位哈希值。
+1. 在 `plugins/claude-code/pyproject.toml` 中，把核心依赖的 `rev` 改为一个已经在 `main` 上的提交的完整 40 位哈希值。如果 GitHub 上不再有这个提交，用户就无法安装插件。
 2. 同时提高该文件和 `plugins/claude-code/.claude-plugin/plugin.json` 中的 `version`，并保持两处版本号一致。只有版本号发生变化，Claude Code 才会安装更新。
 3. 在 `plugins/claude-code/` 中运行 `uv lock`，将更新后的 `uv.lock` 和两个版本文件一起发布。
 4. 运行上面的检查，再从更新后的插件市场安装插件，验证实际安装的副本。

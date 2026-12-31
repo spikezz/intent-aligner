@@ -2,7 +2,7 @@
 
 [English](README.md) · [中文](README.zh.md)
 
-The plugin is experimental and has not yet been tested in a real Claude Code session.
+The plugin is experimental. Capture has been tested in Claude Code 2.1.358. Graph builds have not yet been tested in a real session.
 
 At the end of each turn (`Stop`) and again when the session ends (`SessionEnd`), the plugin starts a background worker. It merges the main transcript and cuts it into processing units such as messages, tool calls and results. Neither event waits for processing to finish. By default, capture runs locally without calling a model.
 
@@ -20,7 +20,7 @@ Each session has its own directory under `~/.claude/state/intent-aligner/<sessio
 | `worker.log` | Output from the background worker |
 | `notices.json` | Errors already shown in Claude Code |
 
-The [session commands](https://github.com/spikezz/intent-aligner/blob/main/docs/public/session-commands.md) explain how to check progress, open a replay or resume a graph build.
+The [session commands](https://github.com/spikezz/intent-aligner/blob/main/docs/public/session-commands.md) explain how to check progress, open a replay or resume a graph build. Run them with `.venv/bin/python` in the plugin's `installPath`, which `claude plugin list --json` shows.
 
 ## Requirements and installation
 
@@ -31,7 +31,7 @@ claude plugin marketplace add spikezz/intent-aligner
 claude plugin install intent-aligner@intent-aligner
 ```
 
-Claude Code installs only the plugin directory. On first use, uv prepares a private Python environment from `uv.lock`, including the pinned revision of Intent Aligner. Allow network access for the initial downloads. To try the plugin from a checkout, run `claude --plugin-dir ./plugins/claude-code` from the repository root.
+Claude Code installs only the plugin directory. On first use, uv prepares a private Python environment from `uv.lock`, including the pinned revision of Intent Aligner. Allow network access for the initial downloads. The first `Stop` waits for them for up to 60 seconds. If they take longer, that turn is processed at the next `Stop`. To try the plugin from a checkout, run `claude --plugin-dir ./plugins/claude-code` from the repository root.
 
 ## Configuration
 
@@ -60,13 +60,15 @@ To uninstall the plugin, run the following command.
 claude plugin uninstall intent-aligner@intent-aligner
 ```
 
+To remove the marketplace entry as well, run `claude plugin marketplace remove intent-aligner`.
+
 **Results stay on disk until you delete them.** If you changed the results directory, check both the old and new locations.
 
 ## Failure notices and troubleshooting
 
 At `Stop`, Claude Code reports a new failure or interruption from the same session once. The notice includes the reason, the relevant file and the Claude Code version when known. A running command defers its notice. A changed error appears again, and success clears the previous notice. If the status check fails, the plugin warns you and still starts the worker.
 
-- **The hook could not start.** Check that Claude Code can find uv. Find the plugin's `installPath` with `claude plugin list --json`, then run `uv sync --frozen --no-dev` there to see the installation error. The hook clears `PYTHONPATH` and runs Python in isolated mode so the open project cannot supply Python modules.
+- **The hook could not start.** Check that Claude Code can find uv. Find the plugin's `installPath` with `claude plugin list --json`, then run `uv sync --frozen --no-dev --reinstall` there to repair the environment or see the installation error. An installation that was interrupted can also cause `No module named …` errors, and the same command repairs it. The hook clears `PYTHONPATH`, `UV_PROJECT_ENVIRONMENT` and `UV_LOCKED` and runs Python in isolated mode so the open project cannot supply Python modules.
 - **Results are missing.** Check free space and write access to the results directory. The plugin tests whether it can create a file before launching the worker. Check `worker.log` for cut errors. A failed cut preserves the previous successful output.
 - **The last cut is missing.** At `SessionEnd` the shell detaches with `setsid` when available. With the `nohup` fallback, stopping the hook's process group can terminate uv before the worker detaches.
 - **No graph appeared.** Check the backend, model and access to the gateway or provider. Look in `worker.log` and the build's `runs/<run>/run.log`.
@@ -85,7 +87,7 @@ The installed-copy tests skip until you set `INTENT_ALIGNER_PLUGIN_DIR` to the `
 
 ### Release a version
 
-1. In `plugins/claude-code/pyproject.toml`, set the core dependency's `rev` to the full 40-character commit hash you want to ship.
+1. In `plugins/claude-code/pyproject.toml`, set the core dependency's `rev` to the full 40-character hash of a commit that is already on `main`. Users cannot install the plugin if GitHub no longer has that commit.
 2. Raise `version` in both that file and `plugins/claude-code/.claude-plugin/plugin.json`. Claude Code only installs an update when the version changes.
 3. Run `uv lock` in `plugins/claude-code/`. Include the updated `uv.lock` with both version changes.
 4. Run the checks above and verify the installed copy from the updated marketplace.

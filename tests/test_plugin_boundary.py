@@ -63,3 +63,6 @@ def test_marketplace_and_plugin_metadata_agree() -> None:
     assert manifest["version"] == project["project"]["version"]
     rev = project["tool"]["uv"]["sources"]["intent-aligner"]["rev"]
     assert re.fullmatch(r"[0-9a-fA-F]{40}", rev)
+    lock = tomllib.loads((PLUGIN / "uv.lock").read_text(encoding="utf-8"))
+    [core] = [p for p in lock["package"] if p["name"] == "intent-aligner"]
+    assert core["source"]["git"].endswith(f"#{rev}")
