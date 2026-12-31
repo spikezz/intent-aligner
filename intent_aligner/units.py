@@ -40,6 +40,7 @@ class Source(BaseModel):
     timestamp: datetime
     own_note: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     accepted_suggestion: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    tool_call_ended: str | None = Field(default=None, exclude_if=lambda value: value is None)
     joined_notice_lengths: tuple[StrictInt, ...] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

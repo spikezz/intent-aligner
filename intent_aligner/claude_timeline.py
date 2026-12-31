@@ -33,6 +33,7 @@ from intent_aligner.claude_speech import (
     has_hook_feedback,
     hook_denial_lead,
     parts,
+    tool_interrupt,
 )
 from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
 from intent_aligner.merge import duplicate, missing_record
@@ -264,8 +265,8 @@ class Timeline:
         previous = self._stopped
         self._stopped = None
         cancelled = row.get("interruptedByCancel")
-        if (cancelled or row.get("toolCallEnded") == "stopped_during_run") and any(
-            p.kind == "tool_result" for p in pieces
+        if (cancelled or "toolCallEnded" in row) and any(
+            p.kind == "tool_result" and tool_interrupt(row, p.body) for p in pieces
         ):
             self._stopped = line
         stopped = self._stopped or previous

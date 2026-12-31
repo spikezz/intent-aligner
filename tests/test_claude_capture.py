@@ -242,6 +242,36 @@ def test_joined_notice_metadata_stays_with_the_notification(tmp_path: Path) -> N
     assert item.source.joined_notice_run_ids == ("run-1",)
 
 
+@pytest.mark.parametrize("label", ["Draft review", "進捗"])
+def test_joined_notice_run_labels_stay_out_of_relayed_speech(tmp_path: Path, label: str) -> None:
+    envelope = '<channel source="telegram" user="Sam">'
+    row = _claude_user(
+        "u",
+        envelope + "Check the draft</channel>",
+        origin={"kind": "channel"},
+        joinedNoticeRunIds=["run-1", None, label],
+    )
+    message, details = claude_units(_write(tmp_path, row))
+    assert message.kind == "user_message" and message.body == "Check the draft"
+    assert message.relay == Relay(via="telegram", sender="Sam", envelope=envelope)
+    assert message.source.joined_notice_run_ids == ("run-1", None, label)
+    assert details.kind == "observation" and details.origin == "system"
+    assert details.text == f"joinedNoticeRunIds[2]: {label}"
+
+
+def test_joined_notice_does_not_repeat_a_visible_run_label(tmp_path: Path) -> None:
+    row = _claude_user(
+        "n",
+        "Draft review\nFinished",
+        origin={"kind": "task-notification"},
+        joinedNoticeRunIds=["Draft review"],
+    )
+    (notice,) = claude_units(_write(tmp_path, row))
+    assert notice.kind == "observation" and notice.origin == "task_notification"
+    assert notice.text == "Draft review\nFinished"
+    assert notice.source.joined_notice_run_ids == ("Draft review",)
+
+
 @pytest.mark.parametrize("field", ["interruptedByCancel", "ownNote"])
 def test_user_flags_require_booleans(tmp_path: Path, field: str) -> None:
     row = _claude_user("u", "text", **{field: 1})
@@ -358,6 +388,49 @@ def test_stopped_call_and_harness_marker_are_one_interrupt(tmp_path: Path) -> No
         and signal.signal == "interrupt"
         and signal.tool_use_id == "tx"
     )
+
+
+def test_tool_stop_preserves_when_execution_ended(tmp_path: Path) -> None:
+    row = _result("Stopped", toolCallEnded="stopped_before_run")
+    (before,) = claude_units(_write(tmp_path, row))
+    assert before.kind == "user_signal" and before.signal == "interrupt"
+    assert before.tool_use_id == "tx" and before.text == "Stopped"
+    assert before.source.tool_call_ended == "stopped_before_run"
+    assert not before.interrupted_by_cancel
+
+    (during,) = claude_units(_write(tmp_path, row | {"toolCallEnded": "stopped_during_run"}))
+    assert during.kind == "user_signal" and during.signal == "interrupt"
+    assert during.source.tool_call_ended == "stopped_during_run"
+    assert during.text == before.text and during != before
+
+    with pytest.raises(ValueError, match=r"record:user\.toolCallEnded: outside enumeration"):
+        list(claude_units(_write(tmp_path, row | {"toolCallEnded": "unexpected"})))
+
+
+def test_stop_before_execution_and_cancel_marker_share_one_signal(tmp_path: Path) -> None:
+    result = _result("Stopped", toolCallEnded="stopped_before_run")
+    marker = _claude_user("m", "[Request interrupted by user]", interruptedByCancel=True)
+    signal, message = claude_units(_write(tmp_path, result, marker, _claude_user("u", "Try later")))
+    assert signal.kind == "user_signal" and signal.signal == "interrupt"
+    assert signal.tool_use_id == "tx" and signal.interrupted_by_cancel
+    assert signal.source.tool_call_ended == "stopped_before_run"
+    assert message.kind == "user_message" and message.body == "Try later"
+    assert message.source.tool_call_ended is None
+
+
+def test_stop_before_execution_preserves_the_denial_source(tmp_path: Path) -> None:
+    row = _result(_REJECT + "Wait here", is_error=True, toolCallEnded="stopped_before_run")
+    row["permissionDecision"] = {"source": "user_reject", "decision": "reject"}
+    signal, words = claude_units(_write(tmp_path, row))
+    assert signal.kind == "user_signal" and signal.signal == "rejection"
+    assert signal.source.tool_call_ended == "stopped_before_run"
+    assert words.kind == "user_message" and words.body == "Wait here"
+
+    row["permissionDecision"] = {"source": "hook", "decision": "reject"}
+    (result,) = claude_units(_write(tmp_path, row))
+    assert result.kind == "observation" and result.origin == "tool_result"
+    assert result.source.tool_call_ended == "stopped_before_run"
+    assert result.text == _REJECT + "Wait here"
 
 
 @pytest.mark.parametrize("plan", [False, True])

@@ -1370,7 +1370,7 @@ record:user:
     isVisibleInTranscriptOnly: {since: 2.1.91, owner: none, handling: bookkeeping, values: boolean, note: "A visibility flag on compaction recaps."}
     joinedNoticeLengths: {since: 2.1.358, owner: none, handling: captured, note: "Keep notice lengths in source order. The counting unit is unknown, so retain the message intact."}
     joinedNoticeOwn: {since: 2.1.358, owner: none, handling: captured, note: "Keep the ownership flags on the source in notice order. They do not establish who wrote the message."}
-    joinedNoticeRunIds: {since: 2.1.358, owner: none, handling: captured, note: "Keep the run identifiers in order so each notice can be associated with its run without changing the message."}
+    joinedNoticeRunIds: {since: 2.1.358, owner: none, handling: captured, note: "Keep run identifiers in notice order on the source. Preserve free-text labels missing from the message as separate system details."}
     mcpCallNotReadOnly: {since: 2.1.358, owner: none, handling: captured, note: "Retain the MCP call’s read-only classification with the tool details. It does not establish a user decision."}
     mayBeFromLink: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "The user sent the message even if a link prefilled it."}
     mayNotBeTyped: {since: 2.1.352, owner: none, handling: captured, values: boolean, note: "Remote Control may mark typed messages this way. Suppress the textNotTyped inference when true."}
@@ -1440,7 +1440,7 @@ record:user:
     thinkingMetadata.maxThinkingTokens: {since: 2.1.32, owner: none, handling: bookkeeping, values: integer, note: "Checked within the enclosing field."}
     timestamp: *timestamp_2_0_74
     todos: {since: 2.1.32, owner: none, handling: bookkeeping, values: empty, note: "Reserved for task state without any user wording."}
-    toolCallEnded: {since: 2.1.353, owner: user, handling: captured, values: ["stopped_during_run"], note: "Explicit user decisions become signals. Automatic decisions add no user speech."}
+    toolCallEnded: {since: 2.1.353, owner: user, handling: captured, values: ["stopped_during_run", "stopped_before_run"], note: "Keep the stop phase on the source. A stopped tool yields one interrupt unless an explicit denial explains why execution never began."}
     toolDenialAfterRun: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Like toolDenialBeforeRun, this flag records only the phase of a denial. The result carries the wording and toolDenialByPerson identifies a personal decision."}
     toolDenialBeforeRun: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Execution phase of the denial."}
     toolDenialByPerson: {since: 2.1.358, owner: user, handling: captured, values: boolean, note: "Identifies a personal denial before any wording is interpreted."}

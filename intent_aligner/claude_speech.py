@@ -305,6 +305,26 @@ def _tool_result(block: Row) -> Part:
     return Part(kind="tool_result", body=text, raw=text, block=block)
 
 
+def tool_interrupt(row: Row, text: str) -> bool:
+    """Use the same decision for a tool result and its possible interruption marker."""
+    denial = row.get("toolDenialKind")
+    decision = (row.get("permissionDecision") or {}).get("decision")
+    if (
+        row.get("interruptedByCancel")
+        or row.get("interruptedBySendNow")
+        or denial == "cancelled"
+        or (denial == "interrupted" and text.startswith("Claude in Chrome tool call aborted"))
+        or (not denial and decision == "cancelled")
+    ):
+        return True
+    # A permission refusal can end a call before it starts. Keep the denial's own attribution.
+    if row.get("toolCallEnded") == "stopped_before_run" and (
+        denial or decision == "reject" or row.get("toolDenialByPerson") is not None
+    ):
+        return False
+    return "toolCallEnded" in row
+
+
 def has_hook_feedback(row: Row) -> bool:
     """Hook kinds alone describe the run without establishing authorship."""
     return bool(
