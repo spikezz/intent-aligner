@@ -2268,6 +2268,143 @@ def test_queue_emptied_by_a_skipping_dequeue_keeps_the_earlier_prompt(tmp_path: 
     ]
 
 
+@pytest.mark.parametrize("place", [0, 1, 2])
+@pytest.mark.parametrize("first", ["dequeue", "remove"])
+def test_next_message_does_not_hide_an_entry_that_was_still_queued(
+    tmp_path: Path, first: str, place: int
+) -> None:
+    following = [_queue("remove"), _sent("a", isMeta=True)]
+    following.insert(place, _enqueue("next"))
+    rows = [
+        *(_enqueue(words) for words in "ab"),
+        _queue(first),
+        _sent("b", isMeta=True),
+        _enqueue("c"),
+        _queue("dequeue"),
+        _by_user("c"),
+        *following,
+        _queue("remove", "next"),
+        _by_user("next"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [
+        ("c", True),
+        ("next", True),
+    ]
+
+
+@pytest.mark.parametrize("last", [None, "dequeue", "popAll"])
+@pytest.mark.parametrize("first", ["dequeue", "remove"])
+def test_waiting_message_does_not_hide_an_entry_that_was_still_queued(
+    tmp_path: Path, first: str, last: str | None
+) -> None:
+    rows = [
+        *(_enqueue(words) for words in "ab"),
+        _queue(first),
+        _sent("b", isMeta=True),
+        _enqueue("c"),
+        _queue("dequeue"),
+        _by_user("c"),
+        _enqueue("next"),
+        _queue("remove"),
+        _sent("a", isMeta=True),
+        *([_queue(last, "next")] if last else []),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [i.body for i in items if i.kind == "user_message"] == ["c", "next"]
+
+
+def test_entry_stays_queued_past_several_complete_messages(tmp_path: Path) -> None:
+    rows = [
+        *(_enqueue(words) for words in "ab"),
+        _queue("dequeue"),
+        _sent("b", isMeta=True),
+        *(row for words in "cd" for row in (_enqueue(words), _queue("dequeue"), _by_user(words))),
+        _enqueue("next"),
+        _queue("dequeue"),
+        _sent("a", isMeta=True),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [i.body for i in items if i.kind == "user_message"] == ["c", "d", "next"]
+
+
+def test_equal_entry_without_a_later_exit_does_not_explain_the_delivery(tmp_path: Path) -> None:
+    rows = [
+        *(_enqueue(words) for words in "ab"),
+        _queue("dequeue"),
+        _sent("b", isMeta=True),
+        _enqueue("c"),
+        _queue("dequeue"),
+        _by_user("c"),
+        _enqueue("b"),
+        _queue("dequeue"),
+        _sent("a", isMeta=True),
+        _enqueue("next"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [i.body for i in items if i.kind == "user_message"] == ["c", "b", "next"]
+
+
+def test_queue_that_is_empty_by_count_still_ends_a_period(tmp_path: Path) -> None:
+    rows = [
+        _enqueue("removed"),
+        _enqueue("system"),
+        _queue("remove"),
+        _sent("system", isMeta=True),
+        _queue("remove"),
+        _enqueue("sent"),
+        _queue("dequeue"),
+        _by_user("sent"),
+        _enqueue("last"),
+        _queue("remove"),
+        _sent("removed", isMeta=True),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert ("removed", True) in [(i.body, i.delivered) for i in items if i.kind == "user_message"]
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_entry_that_was_still_queued_is_found_without_a_named_exit(
+    tmp_path: Path, early: bool
+) -> None:
+    following = [_queue("dequeue"), _enqueue("d")]
+    rows = [
+        *(_enqueue(words) for words in "ab"),
+        _queue("remove"),
+        _enqueue("c"),
+        _sent("b", isMeta=True),
+        *(reversed(following) if early else following),
+        _queue("remove"),
+        _by_user("c"),
+        _queue("remove"),
+        _sent("a", isMeta=True),
+        _sent("d", isMeta=True),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert [(i.body, i.delivered) for i in items if i.kind == "user_message"] == [("c", True)]
+
+
+def test_entry_that_was_still_queued_does_not_join_earlier_periods(tmp_path: Path) -> None:
+    rows = [
+        _enqueue("prompt"),
+        _enqueue("skipped"),
+        _queue("remove"),
+        _enqueue("sent"),
+        _queue("dequeue"),
+        _by_user("sent"),
+        _enqueue("lost"),
+        _queue("dequeue"),
+        _enqueue("still queued"),
+        _enqueue("last"),
+        _queue("dequeue"),
+        _sent("prompt", isMeta=True),
+        _queue("remove"),
+        _by_user("last"),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    assert ("prompt", True) in [(i.body, i.delivered) for i in items if i.kind == "user_message"]
+
+
 def test_emptied_queue_does_not_change_the_next_one(tmp_path: Path) -> None:
     def prompts(*rows: Row) -> list[tuple[str, bool]]:
         items = claude_units(_write(tmp_path, *rows))

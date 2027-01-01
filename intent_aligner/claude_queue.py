@@ -405,9 +405,9 @@ class Ledger:
             """The queue has been empty between two rows with different numbers."""
             return bisect_right(starts, line)
 
-        # Entries that an exit without text took or skipped without a delivery, by their period and
-        # words, with that exit and where their fallback stands.
-        lost: dict[tuple[int, str], deque[tuple[_Entry, _Entry, Position]]] = defaultdict(deque)
+        # Entries that an exit without text took or skipped without a delivery, by their words, with
+        # that exit and where their fallback stands.
+        lost: dict[str, list[tuple[_Entry, _Entry, Position]]] = defaultdict(list)
         explained: set[Position] = set()
 
         leaves_by_name = set(named.values())
@@ -551,7 +551,7 @@ class Ledger:
                     ):
                         skipped = take(stale)
                         finish(skipped, withdrawn=True)
-                        lost[period(stale), skipped.whole].append((skipped, e, stale))
+                        lost[skipped.whole].append((skipped, e, stale))
                 q = take(position)
             else:
                 continue
@@ -561,7 +561,7 @@ class Ledger:
                 missing -= 1
                 if not e.text:
                     place = e.line if e.operation == "remove" else position
-                    lost[period(position), q.whole].append((q, e, place))
+                    lost[q.whole].append((q, e, place))
 
         # The next delivery after an exit without text shows what that exit took. If it is a system
         # delivery, its words are no speech. After a delivery by the user, or if the queue was empty
@@ -572,11 +572,8 @@ class Ledger:
         blank = [e for e in self._entries if e.line in unexplained]
         prompts = [d.line for d in deliveries if not d.wholes]
         exits = [e.line for e in self._entries if e.operation != "enqueue"]
-        again: dict[str, list[Position]] = defaultdict(list)
-        for (_, whole), items in lost.items():
-            again[whole].extend(entry.line for entry, _, _ in items)
-        for lines in again.values():
-            lines.sort()
+        for left in lost.values():
+            left.sort(key=lambda loss: loss[0].line)
         latest: Position | None = None
         copies: list[tuple[_Entry, _Entry, int]] = []
         for i, d in enumerate(deliveries):
@@ -593,21 +590,27 @@ class Ledger:
             if bisect_left(prompts, exit_row.line) != bisect_left(prompts, d.line):
                 continue
             for whole in filter(None, d.wholes):
-                if not (left := lost[number, whole]):
+                left = lost.get(whole, [])
+                oldest_lost = bisect_left(left, starts[number - 1], key=lambda loss: loss[0].line)
+                repeat = bisect_left(left, later, key=lambda loss: loss[0].line)
+                if oldest_lost == repeat:
                     continue
                 # An equal entry of a later period that also lacks a delivery can explain this one.
-                repeats = again[whole]
-                repeat = bisect_left(repeats, later)
-                if repeat < len(repeats) and repeats[repeat] < last_exit:
+                if repeat < len(left) and left[repeat][0].line < last_exit:
                     continue
-                entry, taker, place = left[0]
+                entry, taker, place = left[oldest_lost]
                 if entry.line >= exit_row.line:
                     continue
                 if taker.line < exit_row.line and previous and previous > exit_row.line:
                     continue
-                left.popleft()
+                del left[oldest_lost]
                 del self.fallback[place]
                 del blank[index]
+                # The entry that the exit seemed to take stayed, so the guessed starts after the exit
+                # are unreliable.
+                wrong = bisect_right(starts, exit_row.line)
+                while wrong < len(starts) and starts[wrong] not in missing_deliveries:
+                    del starts[wrong]
                 latest = previous
                 copies.append((entry, exit_row, i))
                 break
