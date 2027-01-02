@@ -1226,7 +1226,7 @@ record:queue-operation:
     content: {since: 2.1.91, owner: user, handling: captured, note: "Pair exits with one entry and deliveries by ID or sender and normalized utterance. Retain drafts in typing order."}
     deliveryId: {since: 2.1.299, owner: none, handling: captured, note: "Identifies the delivering attachment for this exit."}
     operation: {since: 2.1.91, owner: user, handling: captured, values: ["enqueue", "remove", "dequeue", "popAll"], note: "Pair exits with one entry and deliveries by ID or sender and normalized utterance. Retain drafts in typing order."}
-    reason: {since: 2.1.252, owner: none, handling: bookkeeping, values: ["absorbed_mid_turn"], note: "Queue routing information outside the submitted text."}
+    reason: {since: 2.1.252, owner: none, handling: bookkeeping, values: ["absorbed_mid_turn", "delivered_to_agent"], note: "Records why the entry left the queue. The reason is a routing code without speech. The submitted words are in content or the matching delivery."}
     sessionId: *sessionId_2_1_91
     timestamp: *timestamp_2_1_91
     type: *type_2_1_91
@@ -1368,6 +1368,9 @@ record:user:
     isSidechain: *isSidechain_2_0_74
     isVirtual: {since: 2.1.322, owner: none, handling: captured, values: boolean, note: "A display flag. A virtual notice is marked outside the model context."}
     isVisibleInTranscriptOnly: {since: 2.1.91, owner: none, handling: bookkeeping, values: boolean, note: "A visibility flag on compaction recaps."}
+    joinedNoticeLengths: {since: 2.1.358, owner: none, handling: captured, note: "Lengths in source order. In the records seen so far, each equals the character count of the notice at the end of the message. The message stays intact."}
+    joinedNoticeOwn: {since: 2.1.358, owner: none, handling: captured, note: "Keep the ownership flags on the source in notice order. They do not establish who wrote the message."}
+    joinedNoticeRunIds: {since: 2.1.358, owner: none, handling: captured, note: "Keep run identifiers in notice order on the source."}
     mcpCallNotReadOnly: {since: 2.1.358, owner: none, handling: captured, note: "Retain the MCP call’s read-only classification with the tool details. It does not establish a user decision."}
     mayBeFromLink: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "The user sent the message even if a link prefilled it."}
     mayNotBeTyped: {since: 2.1.352, owner: none, handling: captured, values: boolean, note: "Remote Control may mark typed messages this way. Suppress the textNotTyped inference when true."}
@@ -1437,10 +1440,10 @@ record:user:
     thinkingMetadata.maxThinkingTokens: {since: 2.1.32, owner: none, handling: bookkeeping, values: integer, note: "Checked within the enclosing field."}
     timestamp: *timestamp_2_0_74
     todos: {since: 2.1.32, owner: none, handling: bookkeeping, values: empty, note: "Reserved for task state without any user wording."}
-    toolCallEnded: {since: 2.1.353, owner: user, handling: captured, values: ["stopped_during_run"], note: "Explicit user decisions become signals. Automatic decisions add no user speech."}
+    toolCallEnded: {since: 2.1.353, owner: user, handling: captured, values: ["stopped_during_run", "stopped_before_run"], note: "Keep the stop phase on the source. A call stopped while running is an interrupt. A call stopped before it ran is one only if it is marked user-rejected and neither toolDenialByPerson nor a rejecting permission decision is present. An accept does not rule out a later stop."}
     toolDenialAfterRun: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Like toolDenialBeforeRun, this flag records only the phase of a denial. The result carries the wording and toolDenialByPerson identifies a personal decision."}
     toolDenialBeforeRun: {since: 2.1.358, owner: none, handling: bookkeeping, values: boolean, note: "Execution phase of the denial."}
-    toolDenialByPerson: {since: 2.1.358, owner: user, handling: captured, values: boolean, note: "Identifies a personal denial before any wording is interpreted."}
+    toolDenialByPerson: {since: 2.1.358, owner: user, handling: captured, values: boolean, note: "Identifies a personal denial before any wording is interpreted. An explicit false overrides user-rejected unless a user source made the rejecting permission decision."}
     toolDenialAskedLater: {since: 2.1.358, owner: system, handling: bookkeeping, values: boolean, note: "Execution state outside the result text."}
     toolDenialKind: {since: 2.1.220, owner: user, handling: captured, values: ["cancelled", "interrupted", "permission-rule", "user-rejected", "automode-blocked", "automode-unavailable"], note: "Explicit user decisions become signals. Automatic denials, including when auto mode is unavailable, keep the tool result as an observation."}
     toolEndsTurn: {since: 2.1.322, owner: none, handling: bookkeeping, values: boolean, note: "Execution state outside the result text."}

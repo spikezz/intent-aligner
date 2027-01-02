@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import attrs
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, TypeAdapter
 
 from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
 from intent_aligner.merge import missing_record
@@ -31,7 +31,7 @@ THINKING_SEPARATOR = "\n\n"
 
 
 class Source(BaseModel):
-    """The session, optionally suffixed record UUID, Berlin-local time and Claude input flags."""
+    """The session, optionally suffixed record UUID, Berlin-local time and Claude input metadata."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -40,6 +40,16 @@ class Source(BaseModel):
     timestamp: datetime
     own_note: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     accepted_suggestion: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    tool_call_ended: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    joined_notice_lengths: tuple[StrictInt, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    joined_notice_own: tuple[StrictBool | None, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    joined_notice_run_ids: tuple[str | None, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class Relay(BaseModel):

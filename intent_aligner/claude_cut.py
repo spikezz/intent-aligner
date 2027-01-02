@@ -28,6 +28,7 @@ from intent_aligner.claude_speech import (
     hook_denial_lead,
     parts,
     rendered_text,
+    tool_interrupt,
 )
 from intent_aligner.claude_timeline import Timeline, hook_wording, scan, timeline_rows
 from intent_aligner.seeds import BERLIN
@@ -274,6 +275,10 @@ def _source(record: dict[str, Any]) -> Source:
         timestamp=stamp,
         own_note=record.get("ownNote"),
         accepted_suggestion=record.get("acceptedSuggestion"),
+        tool_call_ended=record.get("toolCallEnded"),
+        joined_notice_lengths=record.get("joinedNoticeLengths"),
+        joined_notice_own=record.get("joinedNoticeOwn"),
+        joined_notice_run_ids=record.get("joinedNoticeRunIds"),
     )
 
 
@@ -1318,11 +1323,7 @@ def _result_items(
     cancelled = state.line in state.timeline.cancelled
     interrupt = (
         cancelled
-        or denial == "cancelled"
-        or record.get("interruptedBySendNow")
-        or record.get("toolCallEnded") == "stopped_during_run"
-        or (denial == "interrupted" and text.startswith("Claude in Chrome tool call aborted"))
-        or (not denial and decision.get("decision") == "cancelled")
+        or tool_interrupt(record, text)
         or (
             not denial
             and tool == "Bash"
@@ -1337,17 +1338,23 @@ def _result_items(
         "hook",
         "classifier",
     )
+    personal_rejection = decision.get("decision") == "reject" and decision.get("source") in (
+        "user_abort",
+        "user_reject",
+        "user_temporary",
+    )
     rejected = (
         by_person is True
-        or (denial == "user-rejected" and not automatic_rejection)
+        or (
+            denial == "user-rejected"
+            and not automatic_rejection
+            and (by_person is None or personal_rejection)
+        )
         or (
             not denial
             and by_person is None
             and (
-                (
-                    decision.get("decision") == "reject"
-                    and decision.get("source") in ("user_abort", "user_reject", "user_temporary")
-                )
+                personal_rejection
                 or (not decision and error and text.startswith(REJECTION_PREFIXES))
             )
         )
