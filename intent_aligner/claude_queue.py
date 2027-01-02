@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict, defaultdict, deque
 from heapq import heappop, heappush
 from typing import Any
@@ -32,13 +31,10 @@ def canonical(piece: Part) -> str:
 def emitted_reminders(part: Part) -> list[str]:
     """Speech can retain a trailing reminder in raw after splitting it off."""
     if part.kind in SYSTEM_DELIVERIES or part.kind in ("reminder", "host"):
-        return _edges(part.text_only or part.body)
+        text = part.text_only or part.body
+        leading, _, trailing = split_reminders(text)
+        return [text[span] for span in leading + trailing]
     return []
-
-
-def _edges(text: str) -> list[str]:
-    leading, _, trailing = split_reminders(text)
-    return [text[span] for span in leading + trailing]
 
 
 def _whole(text: str) -> str:
@@ -151,53 +147,6 @@ class _Available:
     ready: list[int] = attrs.Factory(list)
 
 
-def _missing(
-    entries: list[_Entry],
-    deliveries: list[_Delivery],
-    available: _Available,
-    reserved: dict[Position, list[int]],
-) -> dict[Position, int]:
-    """Count exits without a delivery from each point where the queue starts out empty.
-
-    A complete period needs no guess about which delivery is missing.
-    """
-    periods: list[list[_Entry]] = []
-    size = 0
-    for e in entries:
-        if not size:
-            periods.append([])
-        periods[-1].append(e)
-        if e.operation == "enqueue":
-            size += 1
-        elif e.operation == "popAll" and not e.text:
-            size = 0
-        else:
-            size = max(0, size - 1)
-
-    indexes = {key: list(queue) for key, queue in available.queues.items()}
-    counts: dict[Position, int] = {}
-    # Deliveries of a period precede the exits of the next one.
-    end = len(deliveries)
-    for period in reversed(periods):
-        start = bisect_right(deliveries, period[0].line, key=lambda d: d.line)
-        queued = Counter((e.keys, e.whole) for e in period if e.operation == "enqueue")
-        found = 0
-        for (keys, whole), count in queued.items():
-            matches: set[int] = set()
-            words: list[Key | str] = [*keys, whole]
-            for key in words:
-                index = indexes.get(key, [])
-                matches.update(index[bisect_left(index, start) : bisect_left(index, end)])
-            found += min(count, len(matches))
-        exits = [e for e in period if e.operation != "enqueue"]
-        counts[period[0].line] = (
-            sum(e.operation != "popAll" and e.line not in reserved for e in exits) - found
-        )
-        if exits:
-            end = bisect_left(deliveries, exits[0].line, key=lambda d: d.line)
-    return counts
-
-
 @attrs.frozen(kw_only=True)
 class Ledger:
     """Keep fallback locations independent of the order in which exits resolve."""
@@ -214,16 +163,12 @@ class Ledger:
         text = row.get("content") or ""
         # A named sender in the queue needs a delivery that names the sender too.
         whole = "" if any(p.relay for p in pieces) else _whole(text)
-        keys = [_key(p) for p in pieces if p.kind != "reminder"]
-        if whole and any(p.kind in SYSTEM_DELIVERIES for p in pieces):
-            # The user can paste a notification. Only the delivery tells.
-            keys.append(("user", None, whole))
         self._entries.append(
             _Entry(
                 line=line,
                 text=text,
                 pieces=pieces,
-                keys=tuple(keys),
+                keys=tuple(_key(p) for p in pieces if p.kind != "reminder"),
                 whole=whole,
                 ids=(row.get("commandUuid"), row.get("deliveryId")),
                 operation=row["operation"],
@@ -293,29 +238,6 @@ class Ledger:
             candidate = front(queue, origin.line) if queue else end
             return candidate if candidate < end else None
 
-        missing_deliveries = _missing(self._entries, deliveries, everything, reserved)
-        missing = 0
-        named = _named(self._entries)
-        last_claim: dict[Key | str, Position] = {}
-        for exit_line, group_ids in sorted(reserved.items()):
-            if exit_line in named:
-                # This delivery belongs to the entry that the exit names, not to its equals.
-                continue
-            for i in group_ids:
-                last_claim[deliveries[i].key] = exit_line
-                for whole in filter(None, deliveries[i].wholes):
-                    last_claim[whole] = exit_line
-
-        def arrives(entry: _Entry, line: Position) -> bool:
-            """A later delivery, or one that a later exit has reserved, can be the entry's."""
-            keys: list[Key | str] = [*entry.keys, entry.whole]
-            for key in keys:
-                if key in last_claim and last_claim[key] > line:
-                    return True
-                if (queue := everything.queues.get(key)) and front(queue, line) < end:
-                    return True
-            return False
-
         def system_copy(entry: _Entry, exit_row: _Entry) -> int | None:
             """An earlier delivery by the user takes the copy.
 
@@ -335,13 +257,7 @@ class Ledger:
                 rival = end if pasted is None else pasted
             return found if found < rival else None
 
-        def finish(
-            entry: _Entry,
-            exit_row: _Entry | None = None,
-            withdrawn: bool = False,
-            copy: int | None = None,
-        ) -> bool:
-            """Tell whether the entry has a delivery."""
+        def finish(entry: _Entry, exit_row: _Entry | None = None, withdrawn: bool = False) -> None:
             removed = exit_row is not None and exit_row.operation == "remove"
             line = exit_row.line if exit_row and removed else entry.line
             matches = reserved.get(exit_row.line) if exit_row else None
@@ -352,11 +268,10 @@ class Ledger:
                 delivered[deliveries[i].line] = None
                 self.matched.add(deliveries[i].line)
 
-            if copy is None and exit_row and not withdrawn:
-                copy = system_copy(entry, exit_row)
-            if copy is not None:
+            if exit_row and not withdrawn and (copy := system_copy(entry, exit_row)) is not None:
                 consume(copy)
-                notes = _edges(entry.text)
+                leading, _, trailing = split_reminders(entry.text)
+                notes = [entry.text[span] for span in leading + trailing]
             else:
                 notes = []
                 identified: dict[Key, deque[int]] = defaultdict(deque)
@@ -368,8 +283,9 @@ class Ledger:
                         notes.append(piece.raw)
                         continue
                     found = None
-                    pasted = piece.kind in SYSTEM_DELIVERIES
                     if not withdrawn:
+                        # The user can paste a notification. Only the delivery tells.
+                        pasted = piece.kind in SYSTEM_DELIVERIES
                         key = ("user", None, entry.whole) if pasted else _key(piece)
                         if identified[key]:
                             found = identified[key].popleft()
@@ -379,8 +295,6 @@ class Ledger:
                         self.fallback.setdefault(line, []).append((piece, removed))
                     else:
                         consume(found)
-                        if pasted:
-                            notes.extend(_edges(piece.raw))
 
             # A batch shares the record's reminder parts across all of its senders.
             needed = Counter(notes)
@@ -397,76 +311,25 @@ class Ledger:
                 else:
                     part = Part(kind="reminder", raw=note, body=note)
                     self.fallback.setdefault(line, []).append((part, removed))
-            return bool(delivered)
 
-        starts: list[Position] = []
-
-        def period(line: Position) -> int:
-            """The queue has been empty between two rows with different numbers."""
-            return bisect_right(starts, line)
-
-        # Entries that an exit without text took or skipped without a delivery, by their words, with
-        # that exit and where their fallback stands.
-        lost: dict[str, list[tuple[_Entry, _Entry, Position]]] = defaultdict(list)
-        explained: set[Position] = set()
-
+        named = _named(self._entries)
         leaves_by_name = set(named.values())
         pending: OrderedDict[Position, _Entry] = OrderedDict()
         unnamed: list[Position] = []
         texts: dict[str, OrderedDict[Position, None]] = defaultdict(OrderedDict)
-        waiting: dict[Key | str, list[Position]] = defaultdict(list)
+        waiting: dict[Key | str, OrderedDict[Position, None]] = defaultdict(OrderedDict)
 
-        def head(heap: list[Position]) -> Position | None:
-            while heap and heap[0] not in pending:
-                heappop(heap)
-            return heap[0] if heap else None
-
-        named_exits: list[Position] = []
-        naming: dict[Key, list[Position]] = defaultdict(list)
-        naming_without_ids: dict[Key, list[Position]] = defaultdict(list)
-        blank_exits: list[Position] = []
-        blank_exits_without_ids: list[Position] = []
-        withdrawals: list[Position] = []
-        for e in self._entries:
-            if e.operation == "enqueue":
-                continue
-            if e.text:
-                named_exits.append(e.line)
-                if e.operation == "popAll" or e.line in reserved:
-                    continue
-                for key in dict.fromkeys(e.keys):
-                    naming[key].append(e.line)
-                    if not any(e.ids):
-                        naming_without_ids[key].append(e.line)
-            elif e.operation == "popAll":
-                withdrawals.append(e.line)
-            elif e.line not in reserved:
-                blank_exits.append(e.line)
-                if not any(e.ids):
-                    blank_exits_without_ids.append(e.line)
-
-        def another_exit_can_take(line: Position, delivery: _Delivery) -> bool:
-            """Past the next exit that names its entry, the delivery can belong to a later exit."""
-
-            def after(exits: list[Position]) -> Position:
-                index = bisect_right(exits, line)
-                return exits[index] if index < len(exits) else delivery.line
-
-            if missing <= 0 or after(named_exits) >= delivery.line:
-                return False
-            same, blanks = naming, blank_exits
-            if any(delivery.ids):
-                same, blanks = naming_without_ids, blank_exits_without_ids
-            if after(same.get(delivery.key, [])) < delivery.line:
-                return True
-            return after(blanks) < min(delivery.line, after(withdrawals))
+        def oldest_unnamed() -> Position | None:
+            while unnamed and (unnamed[0] not in pending or unnamed[0] in leaves_by_name):
+                heappop(unnamed)
+            return unnamed[0] if unnamed else None
 
         def next_position(exit_row: _Entry, oldest: Position) -> Position:
             if matches := reserved.get(exit_row.line):
                 delivery = deliveries[matches[0]]
-                for words in delivery.wholes or (delivery.key,):
-                    if position := head(waiting[words]):
-                        return position
+                for key in delivery.wholes or (delivery.key,):
+                    if waiting[key]:
+                        return next(iter(waiting[key]))
                 return oldest
 
             # Only the oldest entry competes on words alone. The heap covers
@@ -477,49 +340,37 @@ class Ledger:
             while group.ready and group.ready[0] < best[0]:
                 i = heappop(group.ready)
                 key = deliveries[i].key
-                if not (position := head(waiting[key])):
+                if not waiting[key]:
                     sleeping[key].append(group)
                     continue
                 candidate = front(group.queues[key], exit_row.line)
                 if candidate < end:
                     heappush(group.ready, candidate)
                 if candidate == i:
-                    # Words alone then do not show that this exit skipped the oldest entry,
-                    # whose delivery can be missing.
-                    if (
-                        key[0] != "user"
-                        or not another_exit_can_take(exit_row.line, deliveries[i])
-                        or arrives(pending[oldest], exit_row.line)
-                    ):
-                        best = i, position
+                    best = i, next(iter(waiting[key]))
                     break
             return best[1]
-
-        def offer(item: _Entry) -> None:
-            """Exits without text can take only the entries that no later exit names."""
-            heappush(unnamed, item.line)
-            heappush(waiting[item.whole], item.line)
-            for key in item.keys:
-                heappush(waiting[key], item.line)
-                for group in sleeping.pop(key, ()):
-                    if queue := group.queues[key]:
-                        heappush(group.ready, queue[0])
 
         def take(position: Position) -> _Entry:
             item = pending.pop(position)
             del texts[item.text][position]
+            del waiting[item.whole][position]
+            for key in set(item.keys):
+                del waiting[key][position]
             return item
 
         for e in self._entries:
-            missing = missing_deliveries.get(e.line, missing)
-            # A dequeue can also withdraw entries that it skips, which the count above cannot see.
-            if e.line in missing_deliveries or (e.operation == "enqueue" and not pending):
-                starts.append(e.line)
             if e.operation == "enqueue":
                 pending[e.line] = e
-                texts[e.text][e.line] = None
                 if e.line not in leaves_by_name:
-                    offer(e)
+                    heappush(unnamed, e.line)
+                texts[e.text][e.line] = None
+                waiting[e.whole][e.line] = None
+                for key in e.keys:
+                    waiting[key][e.line] = None
+                    for group in sleeping.pop(key, ()):
+                        if queue := group.queues[key]:
+                            heappush(group.ready, queue[0])
                 continue
             if e.operation == "popAll" and not e.text:
                 while pending:
@@ -535,87 +386,18 @@ class Ledger:
                     elif position not in leaves_by_name:
                         # The oldest of equal entries leaves first. The other one stays queued.
                         leaves_by_name.discard(partner)
-                        offer(pending[partner])
+                        heappush(unnamed, partner)
                 q = take(position) if same else e
             elif pending:
                 # An entry that a later exit names is still in the queue now.
-                oldest = head(unnamed)
-                if oldest is None:
-                    continue
-                position = next_position(e, oldest)
+                position = next_position(e, oldest_unnamed() or next(iter(pending)))
                 if e.operation == "dequeue" and e.line not in reserved:
-                    while (
-                        (stale := head(unnamed))
-                        and stale < position
-                        and not arrives(pending[stale], e.line)
-                    ):
-                        skipped = take(stale)
-                        finish(skipped, withdrawn=True)
-                        lost[skipped.whole].append((skipped, e, stale))
+                    while (stale := oldest_unnamed()) and stale < position:
+                        finish(take(stale), withdrawn=True)
                 q = take(position)
             else:
                 continue
-            if finish(q, e, e.operation == "popAll"):
-                explained.add(e.line)
-            elif e.operation != "popAll":
-                missing -= 1
-                if not e.text:
-                    place = e.line if e.operation == "remove" else position
-                    lost[q.whole].append((q, e, place))
-
-        # The next delivery after an exit without text shows what that exit took. If it is a system
-        # delivery, its words are no speech. After a delivery by the user, or if the queue was empty
-        # between the entry and the exit, the system can be repeating typed words instead. The same
-        # holds for an entry that an earlier exit lost, if another unmatched system delivery
-        # followed the later exit.
-        unexplained = set(blank_exits) - explained
-        blank = [e for e in self._entries if e.line in unexplained]
-        prompts = [d.line for d in deliveries if not d.wholes]
-        exits = [e.line for e in self._entries if e.operation != "enqueue"]
-        for left in lost.values():
-            left.sort(key=lambda loss: loss[0].line)
-        latest: Position | None = None
-        copies: list[tuple[_Entry, _Entry, int]] = []
-        for i, d in enumerate(deliveries):
-            index = bisect_left(blank, d.line, key=lambda e: e.line) - 1
-            if i in used or not d.wholes or index < 0:
-                continue
-            exit_row = blank[index]
-            last_exit = exits[bisect_left(exits, d.line) - 1]
-            number = period(exit_row.line)
-            later = starts[number] if number < len(starts) else d.line
-            previous, latest = latest, d.line
-            if any(exit_row.ids) and any(d.ids):
-                continue
-            if bisect_left(prompts, exit_row.line) != bisect_left(prompts, d.line):
-                continue
-            for whole in filter(None, d.wholes):
-                left = lost.get(whole, [])
-                oldest_lost = bisect_left(left, starts[number - 1], key=lambda loss: loss[0].line)
-                repeat = bisect_left(left, later, key=lambda loss: loss[0].line)
-                if oldest_lost == repeat:
-                    continue
-                # An equal entry of a later period that also lacks a delivery can explain this one.
-                if repeat < len(left) and left[repeat][0].line < last_exit:
-                    continue
-                entry, taker, place = left[oldest_lost]
-                if entry.line >= exit_row.line:
-                    continue
-                if taker.line < exit_row.line and previous and previous > exit_row.line:
-                    continue
-                del left[oldest_lost]
-                del self.fallback[place]
-                del blank[index]
-                # The entry that the exit seemed to take stayed, so the guessed starts after the exit
-                # are unreliable.
-                wrong = bisect_right(starts, exit_row.line)
-                while wrong < len(starts) and starts[wrong] not in missing_deliveries:
-                    del starts[wrong]
-                latest = previous
-                copies.append((entry, exit_row, i))
-                break
-        for entry, exit_row, i in copies:
-            finish(entry, exit_row, copy=i)
+            finish(q, e, e.operation == "popAll")
         if pending:
             # Enqueue positions can precede the last exit. Rewind the unused deliveries once.
             everything.queues.clear()
