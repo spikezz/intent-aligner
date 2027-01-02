@@ -53,6 +53,8 @@ claude plugin update intent-aligner@intent-aligner
 
 An update that changes the cutter can cause the next graph build to repeat model calls.
 
+Older versions wrote `claude-<session-id>.jsonl` and `units.jsonl` directly into the session directory. **After the update these two files stay there but are no longer updated.** Scripts must read the directory given by `cut.output` in the output of the `status` command. It is available after the first successful cut with the new version. See the [session commands](https://github.com/spikezz/intent-aligner/blob/main/docs/public/session-commands.md#cut).
+
 To uninstall the plugin, run the following command.
 
 ```bash
