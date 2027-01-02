@@ -7,8 +7,9 @@ harness in between: the request carries only the system prompt and the user prom
 Usage: python -m intent_aligner.llm --backend B --model M --system FILE
            [--effort E] [--schema FILE] [--home DIR] [--no-stream] < prompt.txt
 
-Every transcript a call produces lands under the home directory (--home, default
-LLM_HOME) and nowhere else:
+Each call stores its transcripts under --home. The default comes from
+INTENT_ALIGNER_LLM_HOME and otherwise uses llm-home under the tool root.
+
     llm-home/claude/projects/<cwd slug>/<session>.jsonl   CLAUDE_CONFIG_DIR of the call
     llm-home/codex/<thread>.jsonl                         request + `codex exec --json` events
     llm-home/pi/<time>_<session>.jsonl                    `pi --session-dir`
@@ -44,9 +45,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from tokenizers import CompiledTokenizer, Tokenizer
 
 from intent_aligner.corpus import TOOL_ROOT
-from intent_aligner.hook import CHILD_ENV
 
-LLM_HOME = (Path.cwd() if os.environ.get(CHILD_ENV) else TOOL_ROOT) / "llm-home"
+LLM_HOME = Path(os.environ.get("INTENT_ALIGNER_LLM_HOME", TOOL_ROOT / "llm-home"))
 
 Backend = Literal["claude", "codex", "pi", "hive"]
 Effort = Literal["low", "medium", "high", "xhigh"]

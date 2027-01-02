@@ -164,6 +164,8 @@ Enter a line of text and press Return to send it. The reply and the path to the 
 
 ## Claude Code plugin
 
+The plugin is experimental and has not yet been tested in a real Claude Code session.
+
 Install [uv](https://docs.astral.sh/uv/) first. On first use, uv prepares the plugin environment from `uv.lock`.
 
 ```bash
@@ -173,29 +175,15 @@ claude plugin install intent-aligner@intent-aligner
 
 You can also try `claude --plugin-dir /path/to/intent-aligner` without installing the plugin. In Claude Code, run `/plugin configure intent-aligner@intent-aligner` to change the options.
 
-At the end of each turn (`Stop`) and session (`SessionEnd`), the hook starts a detached worker. Neither event waits for the cut or graph build. At `SessionEnd`, the shell starts uv in a new session with `setsid` when available. The `nohup` fallback protects against hangups but leaves uv in the hook's process group until the worker detaches. The hook, worker and graph commands use isolated Python (`-I`) so the open repository and `PYTHONPATH` cannot supply imported modules.
+At the end of each turn (`Stop`) and session (`SessionEnd`), the hook starts a detached worker to cut the main transcript. Neither event waits for the cut or graph build. The hook removes `PYTHONPATH` and runs Python in isolated mode (`-I`), so the open repository cannot supply imported modules, even while uv installs the plugin environment. At `SessionEnd`, the shell uses `setsid` when available. The `nohup` fallback leaves uv in the hook's process group until the worker detaches.
 
-The worker merges the main transcript and cuts it into processing units offline, without model calls or telemetry. It reuses a successful cut only when the transcript size, modification time and cutter digest in `status.json` all match. The worker computes the digest from the Python and YAML files in the installed `intent_aligner` package. If the last line is incomplete, the worker waits up to two seconds for a newline or a complete JSON value, then tries to recover the available records. For subagent sidecars and related forks, use `intent_aligner.corpus`.
+Leave `INTENT_ALIGNER_BACKEND` empty for offline capture. Setting it enables graph builds after a successful cut at `SessionEnd` and sends session contents to the selected model. Set `INTENT_ALIGNER_MODEL` to choose the model. Nonempty plugin options take precedence over environment variables. See [Session commands](docs/public/session-commands.md) for backend and model requirements, output files, status, replay and resuming a build. A plugin update that changes the cutter can cause the next build to repeat model calls.
 
-### Session files and failures
+Results stay in `~/.claude/state/intent-aligner/<session-id>/` until you delete them. Set `INTENT_ALIGNER_STATE` to change the parent directory. The plugin writes worker output to `worker.log` and remembers which errors it has shown in `notices.json`.
 
-Results stay in `~/.claude/state/intent-aligner/<session-id>/` until you delete them. Set `INTENT_ALIGNER_STATE` to change the parent directory. On POSIX systems only your user can read the files (files `0600`, directories `0700`).
+At the next `Stop`, Claude Code shows each new failure or interruption once, with the relevant file and the Claude Code version when known. A running command defers its notice. A changed error appears again, and success clears the previous notice. If the status check fails, the hook warns you and still starts the worker. It also checks for a full disk before launch.
 
-- `claude-<session-id>.jsonl` holds the merged transcript and `units.jsonl` holds the processing units.
-- `status.json` records the latest cut, including counts by unit type, damaged lines and salvaged records. `worker.log` holds the output of the worker. The hook tests that it can write a file before it starts the worker, so a full disk is reported at Stop.
-- `build.json` records the latest automatic graph build, its directory, state and exit code. The run's `run.log` contains the command output.
-
-Claude Code shows a cut or build failure **once at the next Stop** in that session, with the status file path and the Claude Code version when known. A busy worker defers the notice. A changed error is shown again, and success clears the previous error. If Stop finds an invalid status file, it renames it to `status.json.invalid` or `build.json.invalid` and shows its path once. Workers ignore invalid status files. Reporting problems do not prevent capture.
-
-If the hook cannot start at Stop, Claude Code warns you immediately. Check that uv is installed and run `uv sync --frozen --no-dev` in the plugin directory to see the cause.
-
-### Optional graph builds
-
-Leave `INTENT_ALIGNER_BACKEND` empty for offline capture only. To build a graph at `SessionEnd`, choose `hive`, `claude` or `codex`. Hive sends requests to your gateway and defaults to `deployment/local-model`. Claude and Codex send requests to their providers and require `INTENT_ALIGNER_MODEL`.
-
-Each build uses a snapshot under `runs/<backend>-<sanitized-model>-<hash>-<cutter>/` inside the session directory. The hash is the first 12 hexadecimal digits of SHA-256 over the backend, a NUL byte, the exact model name, a NUL byte and the merged transcript bytes. The last part of the name is the first 12 digits of the cutter digest, so a build never resumes results from another cutter, and an older `run.sh` stops. After a plugin update, the next `SessionEnd` therefore builds the graph again and repeats the model calls, even if the session has not changed. Builds for one session run one at a time, while new turns can still be cut. On POSIX, the build shell keeps the lock if its worker is killed. Other builds wait and Stop defers any interruption notice until the lock is released.
-
-The run contains `run.sh`, the snapshot, digests, segments, the graph in `extract/` and model call records in `llm-home/`. Set `RUN` to the directory listed in `build.json`. Open the replay with `"$PY" -P -m intent_aligner.replay "$RUN"`. **Only when no build is running for this session**, run `bash "$RUN/run.sh"` to resume compression and extraction by hand. Manual runs bypass the automatic build lock and do not update `build.json`.
+If the hook cannot start at `Stop`, check that uv is installed and run `uv sync --frozen --no-dev` in the plugin directory to see the cause.
 
 ## Tests
 
