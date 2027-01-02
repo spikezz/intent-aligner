@@ -38,8 +38,47 @@ jobs:
           ruff format --check .
           shellcheck scripts/*.sh
       - name: Type check
-        run: mypy intent_aligner tests cli_tracking
+        run: |
+          mypy intent_aligner tests cli_tracking
+          mypy --config-file pyproject.toml plugins/claude-code/src plugins/claude-code/tests
       - name: Test
         # The corpus tests skip without a built corpus and the live LLM tests skip
         # without INTENT_ALIGNER_LIVE=1, so CI runs the offline suite only.
-        run: pytest -q
+        run: |
+          pytest -q
+          pytest -q plugins/claude-code/tests
+
+  plugin-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: pip install uv==0.11.18 pytest
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - run: npm install -g @anthropic-ai/claude-code@2.1.358
+      - name: Isolate Claude Code settings and cache
+        run: |
+          mkdir -p "$RUNNER_TEMP/home" "$RUNNER_TEMP/claude"
+          echo "HOME=$RUNNER_TEMP/home" >> "$GITHUB_ENV"
+          echo "CLAUDE_CONFIG_DIR=$RUNNER_TEMP/claude" >> "$GITHUB_ENV"
+      - name: Validate and install the plugin
+        id: install
+        run: |
+          claude plugin validate --strict plugins/claude-code
+          claude plugin marketplace add "$GITHUB_WORKSPACE"
+          claude plugin install intent-aligner@intent-aligner
+      - name: Test the installed copy
+        run: |
+          INTENT_ALIGNER_PLUGIN_DIR=$(claude plugin list --json |
+            jq -er '.[] | select(.id == "intent-aligner@intent-aligner") | .installPath | select(length > 0)')
+          export INTENT_ALIGNER_PLUGIN_DIR
+          pytest -q plugins/claude-code/tests/test_package.py
+      - name: Uninstall and verify removal
+        if: always() && steps.install.outcome == 'success'
+        run: |
+          claude plugin uninstall intent-aligner@intent-aligner
+          claude plugin list --json | jq -e 'all(.[]; .id != "intent-aligner@intent-aligner")'

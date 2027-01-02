@@ -1,6 +1,6 @@
 # Session commands
 
-These three commands process one Claude Code session. They are the only interface between Intent Aligner and an integration such as the [Claude Code plugin](../../README.md#claude-code-plugin). An integration runs the commands and must not import modules from `intent_aligner` or read the state files directly. Intent Aligner does not know which integrations exist.
+These three commands process one Claude Code session. They are the only interface between Intent Aligner and an integration such as the [Claude Code plugin](../../plugins/claude-code/README.md). An integration runs the commands and must not import modules from `intent_aligner` or read the state files directly. Intent Aligner does not know which integrations exist.
 
 ```bash
 intent-aligner cut TRANSCRIPT --session ID --out DIR

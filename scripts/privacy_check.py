@@ -22,11 +22,20 @@ ROOT_FILES = {
     "README.en.md",
     "README.zh.md",
     "pyproject.toml",
-    "uv.lock",
 }
 EXACT_FILES = {
     ".claude-plugin/marketplace.json",
+    # The history scan still meets the original plugin paths.
     ".claude-plugin/plugin.json",
+    "hooks/hooks.json",
+    "uv.lock",
+    "plugins/claude-code/.claude-plugin/plugin.json",
+    "plugins/claude-code/hooks/hooks.json",
+    "plugins/claude-code/LICENSE",
+    "plugins/claude-code/README.md",
+    "plugins/claude-code/README.zh.md",
+    "plugins/claude-code/pyproject.toml",
+    "plugins/claude-code/uv.lock",
     ".github/workflows/ci.yml",
     ".githooks/pre-commit",
     ".githooks/pre-push",
@@ -39,7 +48,6 @@ EXACT_FILES = {
     "examples/standing.yaml",
     "examples/topic.yaml",
     "intent_aligner/claude_schema.yaml",
-    "hooks/hooks.json",
     "intent_aligner/py.typed",
     "cli_tracking/systemd/cli-tracking.service",
     "cli_tracking/systemd/cli-tracking.timer",
@@ -80,7 +88,7 @@ def allowed_path(path: str) -> bool:
     p = PurePosixPath(path)
     if path in ROOT_FILES | EXACT_FILES:
         return True
-    if p.suffix == ".py" and p.parts[0] in {"intent_aligner", "tests", "cli_tracking"}:
+    if p.suffix == ".py" and p.parts[0] in {"intent_aligner", "tests", "cli_tracking", "plugins"}:
         return not any(part.startswith(".") for part in p.parts)
     return path.startswith("docs/public/") and p.suffix == ".md"
 

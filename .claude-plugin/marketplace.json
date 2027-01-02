@@ -5,7 +5,7 @@
   "plugins": [
     {
       "name": "intent-aligner",
-      "source": "./",
+      "source": "./plugins/claude-code",
       "description": "Keep an intent-aligner corpus of every Claude Code session, locally."
     }
   ]

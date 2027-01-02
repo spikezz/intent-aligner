@@ -164,26 +164,9 @@ Enter a line of text and press Return to send it. The reply and the path to the 
 
 ## Claude Code plugin
 
-The plugin is experimental and has not yet been tested in a real Claude Code session.
+The [Claude Code plugin](plugins/claude-code/README.md) saves each session locally and splits the transcript into processing units in the background. You can also configure a model to build an intent graph when the session ends.
 
-Install [uv](https://docs.astral.sh/uv/) first. On first use, uv prepares the plugin environment from `uv.lock`.
-
-```bash
-claude plugin marketplace add spikezz/intent-aligner
-claude plugin install intent-aligner@intent-aligner
-```
-
-You can also try `claude --plugin-dir /path/to/intent-aligner` without installing the plugin. In Claude Code, run `/plugin configure intent-aligner@intent-aligner` to change the options.
-
-At the end of each turn (`Stop`) and session (`SessionEnd`), the hook starts a detached worker to cut the main transcript. Neither event waits for the cut or graph build. The hook removes `PYTHONPATH` and runs Python in isolated mode (`-I`), so the open repository cannot supply imported modules, even while uv installs the plugin environment. At `SessionEnd`, the shell uses `setsid` when available. The `nohup` fallback leaves uv in the hook's process group until the worker detaches.
-
-Leave `INTENT_ALIGNER_BACKEND` empty for offline capture. Setting it enables graph builds after a successful cut at `SessionEnd` and sends session contents to the selected model. Set `INTENT_ALIGNER_MODEL` to choose the model. Nonempty plugin options take precedence over environment variables. See [Session commands](docs/public/session-commands.md) for backend and model requirements, output files, status, replay and resuming a build. A plugin update that changes the cutter can cause the next build to repeat model calls.
-
-Results stay in `~/.claude/state/intent-aligner/<session-id>/` until you delete them. Set `INTENT_ALIGNER_STATE` to change the parent directory. The plugin writes worker output to `worker.log` and remembers which errors it has shown in `notices.json`.
-
-At the next `Stop`, Claude Code shows each new failure or interruption once, with the relevant file and the Claude Code version when known. A running command defers its notice. A changed error appears again, and success clears the previous notice. If the status check fails, the hook warns you and still starts the worker. It also checks for a full disk before launch.
-
-If the hook cannot start at `Stop`, check that uv is installed and run `uv sync --frozen --no-dev` in the plugin directory to see the cause.
+The plugin is experimental. Capture has been tested in Claude Code 2.1.358. Graph builds have not yet been tested in a real session.
 
 ## Tests
 
