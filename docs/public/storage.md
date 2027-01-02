@@ -71,7 +71,7 @@ Claude 同一条记录里第一块思考沿用记录 UUID，后续各块追加 `
 
 Claude Code 的 `interruptedByCancel` 为真时，中断信号带有 `interrupted_by_cancel: true`。工具结果和中断标记记录同一次取消时，只保留带调用编号的信号。用户记录中的 `ownNote` 和 `acceptedSuggestion` 布尔值分别保存在切分条目的 `source.own_note` 和 `source.accepted_suggestion` 中。这两个标记不改变正文、发言者或送达状态。
 
-Claude Code 的 `toolCallEnded` 保存在 `source.tool_call_ended` 中。`stopped_during_run` 表示工具在执行中停止，切分器把它记为用户中断。`stopped_before_run` 表示工具在执行前停止。用户停止一批并行调用时，尚未执行的调用带有 `user-rejected`，但没有个人拒绝标记，也没有拒绝决定，切分器同样把它们记为中断。调用在停止之前可能已获自动批准或用户批准，所以批准决定不影响这项判断。每个被停止的调用各有一个中断信号，随后的中断标记不再重复计数。如果记录里有拒绝决定，切分器按决定来源区分用户拒绝和自动拒绝。如果 `toolDenialByPerson` 明确为 `false`，并且没有来自用户的拒绝决定，`user-rejected` 不算用户拒绝，切分器只保留工具结果。其他在执行前停止的调用保留为系统观测。
+Claude Code 的 `toolCallEnded` 保存在 `source.tool_call_ended` 中。`stopped_during_run` 表示工具在执行中停止，切分器把它记为用户中断。`stopped_before_run` 表示工具在执行前停止。用户停止一批并行调用时，只产生一个中断信号，它属于正在执行的调用。如果当时没有调用在执行，它属于第一个被停止的调用。同一批里尚未执行的调用带有 `user-rejected`，但没有个人拒绝标记，也没有拒绝决定，切分器把它们的结果保留为系统观测。调用在停止之前可能已获自动批准或用户批准，所以批准决定不影响这项判断。用户拒绝调用而没有写任何文字时，Claude Code 会结束这一轮，并在后面写一条中断标记。切分器只保留一个拒绝信号，中断标记和同一批里随之关闭的调用不再产生信号。用户拒绝时写了文字，或者选择先澄清问题，这一轮会继续，所以之后的中断标记是另一次操作，单独计数。来源为 `user_abort` 的拒绝决定表示用户中止了权限提示。它单独出现时记为拒绝。如果同一批里还有被停止的调用，这次操作只产生一个中断信号。如果记录明确表明用户单独拒绝了某个调用，即使同一批里有调用被停止，切分器也保留这个拒绝信号。如果记录里有拒绝决定，切分器按决定来源区分用户拒绝和自动拒绝。如果 `toolDenialByPerson` 明确为 `false`，并且没有来自用户的拒绝决定，`user-rejected` 不算用户拒绝，切分器只保留工具结果。其他在执行前停止的调用保留为系统观测。
 
 Claude Code 用户记录中的 `joinedNoticeLengths`、`joinedNoticeOwn` 和 `joinedNoticeRunIds` 分别保存在 `source.joined_notice_lengths`、`source.joined_notice_own` 和 `source.joined_notice_run_ids` 中。每个列表保留原顺序。切分器不根据这些列表拆分正文或判断发言者。这些列表的元素类型不符、长度不一致，或者出现在非任务通知的消息上时，切分器报错。
 

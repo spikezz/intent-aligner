@@ -77,6 +77,7 @@ def _queue(op: str, text: str = "") -> Row:
 
 
 _ACCEPT = {"source": "user_temporary", "decision": "accept"}
+_ABORT = {"source": "user_abort", "decision": "reject"}
 
 
 def test_answers_are_verbatim_and_the_result_stays_paired(tmp_path: Path) -> None:
@@ -384,28 +385,253 @@ def test_stopped_call_and_harness_marker_are_one_interrupt(tmp_path: Path) -> No
     )
 
 
-def test_one_stop_of_parallel_calls_is_one_interrupt_per_call(tmp_path: Path) -> None:
-    stopped: dict[str, Any] = {"is_error": True, "toolDenialKind": "user-rejected"}
-    rows = [_result(_REJECT, toolCallEnded="stopped_during_run", **stopped)]
-    for number in (1, 2):
-        row = _result(
-            _REJECT, toolCallEnded="stopped_before_run", toolDenialBeforeRun=True, **stopped
-        )
-        row["message"]["content"][0]["tool_use_id"] = f"waiting-{number}"
-        rows.append(row | {"uuid": f"waiting-{number}"})
-    marker = _claude_user("m", [_text("[Request interrupted by user for tool use]")])
-    signals = list(claude_units(_write(tmp_path, *rows, marker)))
-    assert [(s.kind, s.signal, s.tool_use_id) for s in signals if isinstance(s, UserSignal)] == [
-        ("user_signal", "interrupt", "tx"),
-        ("user_signal", "interrupt", "waiting-1"),
-        ("user_signal", "interrupt", "waiting-2"),
+def _batch(message: str, *calls: str) -> Row:
+    row = _assistant(
+        *({"type": "tool_use", "name": "Bash", "input": {}, "id": call} for call in calls),
+        uuid=f"call-{calls[0]}",
+    )
+    row["message"]["id"] = message
+    return row
+
+
+def _denied(call: str, text: str = "User denied this tool use.", **fields: Any) -> Row:
+    row = _result(text, is_error=True, toolDenialKind="user-rejected", **fields)
+    row["message"]["content"][0]["tool_use_id"] = call
+    row["uuid"] = f"result-{call}"
+    return row
+
+
+def _marker(call: str, **fields: Any) -> Row:
+    return _claude_user(
+        f"marker-{call}",
+        [_text("[Request interrupted by user for tool use]")],
+        parentUuid=f"result-{call}",
+        **fields,
+    )
+
+
+def test_one_stop_of_parallel_calls_belongs_to_the_running_call(tmp_path: Path) -> None:
+    rows = [
+        _batch("parallel", "first"),
+        _denied("first", _REJECT, toolCallEnded="stopped_before_run", permissionDecision=_ACCEPT),
+        _batch("parallel", "running", "last"),
+        _denied("running", "Stopped", toolCallEnded="stopped_during_run"),
+        _denied("last", "Closed", toolCallEnded="stopped_before_run", toolDenialBeforeRun=True),
+        _marker("last", interruptedByCancel=True),
     ]
-    assert len(signals) == 3
-    assert [s.source.tool_call_ended for s in signals] == [
-        "stopped_during_run",
-        "stopped_before_run",
-        "stopped_before_run",
+    _, first, _, _, signal, last = claude_units(_write(tmp_path, *rows))
+    assert signal.kind == "user_signal" and signal.signal == "interrupt"
+    assert signal.tool_use_id == "running" and signal.text == "Stopped"
+    assert signal.interrupted_by_cancel and signal.source.tool_call_ended == "stopped_during_run"
+    for item, call, text in [(first, "first", _REJECT), (last, "last", "Closed")]:
+        assert item.kind == "observation" and item.origin == "tool_result" and item.is_error
+        assert item.tool_use_id == call and item.text == text
+        assert item.source.tool_call_ended == "stopped_before_run"
+
+
+def test_stop_before_any_call_runs_uses_first_result_in_record_order(tmp_path: Path) -> None:
+    rows = [
+        _batch("parallel", "a", "b"),
+        _denied("b", toolCallEnded="stopped_before_run"),
+        _denied("a", toolCallEnded="stopped_before_run"),
+        _marker("a"),
     ]
+    _, _, signal, result = claude_units(_write(tmp_path, *rows))
+    assert (
+        signal.kind == "user_signal" and signal.signal == "interrupt" and signal.tool_use_id == "b"
+    )
+    assert result.kind == "observation" and result.tool_use_id == "a"
+    assert result.source.tool_call_ended == "stopped_before_run"
+
+
+def test_marker_after_an_ordinary_sibling_result_still_identifies_the_stop(tmp_path: Path) -> None:
+    rows = [
+        _batch("parallel", "a", "tx"),
+        _denied("a", toolCallEnded="stopped_during_run"),
+        _result("Sibling error", is_error=True, toolCallEnded="stopped_before_run"),
+        _claude_user(
+            "m", "[Request interrupted by user]", parentUuid="r", interruptedByCancel=True
+        ),
+    ]
+    _, _, signal, result = claude_units(_write(tmp_path, *rows))
+    assert signal.kind == "user_signal" and signal.signal == "interrupt"
+    assert signal.tool_use_id == "a" and signal.interrupted_by_cancel
+    assert result.kind == "observation" and result.origin == "tool_result"
+    assert result.text == "Sibling error" and result.tool_use_id == "tx"
+
+
+@pytest.mark.parametrize("identified", [True, False])
+def test_adjacent_results_need_a_shared_message_to_count_as_one_stop(
+    tmp_path: Path, identified: bool
+) -> None:
+    calls = [_batch("one", "a"), _batch("two", "b")]
+    if not identified:
+        for row in calls:
+            del row["message"]["id"]
+    rows = [
+        *calls,
+        _denied("a", toolCallEnded="stopped_during_run"),
+        _denied("b", toolCallEnded="stopped_before_run"),
+    ]
+    _, _, first, second = claude_units(_write(tmp_path, *rows))
+    assert first.kind == "user_signal" and first.signal == "interrupt" and first.tool_use_id == "a"
+    assert second.kind == "user_signal" and second.signal == "interrupt"
+    assert second.tool_use_id == "b"
+
+
+@pytest.mark.parametrize("calls", [("a",), ("a", "b")])
+def test_wordless_rejection_ends_the_batch(tmp_path: Path, calls: tuple[str, ...]) -> None:
+    rows = [
+        _batch("parallel", *calls),
+        *(_denied(call) for call in calls),
+        _marker(calls[-1], interruptedByCancel=True),
+    ]
+    items = list(claude_units(_write(tmp_path, *rows)))
+    signal, *results = items[len(calls) :]
+    assert signal.kind == "user_signal" and signal.signal == "rejection"
+    assert signal.tool_use_id == "a" and signal.interrupted_by_cancel
+    assert len(results) == len(calls) - 1
+    for result in results:
+        assert result.kind == "observation" and result.origin == "tool_result" and result.is_error
+        assert result.tool_use_id == "b" and result.text == "User denied this tool use."
+
+
+def test_user_abort_and_send_now_are_one_batch_interrupt(tmp_path: Path) -> None:
+    rows = [
+        _batch("parallel", "a", "b"),
+        _denied("a", permissionDecision=_ABORT),
+        _denied("b", "Stopped", interruptedBySendNow=True) | {"toolDenialKind": "cancelled"},
+        _claude_user("u", "Change course", promptSource="queued"),
+    ]
+    _, _, result, signal, message = claude_units(_write(tmp_path, *rows))
+    assert result.kind == "observation" and result.origin == "tool_result" and result.is_error
+    assert result.tool_use_id == "a" and result.text == "User denied this tool use."
+    assert signal.kind == "user_signal" and signal.signal == "interrupt"
+    assert signal.tool_use_id == "b"
+    assert message.kind == "user_message" and message.queued and message.body == "Change course"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"toolDenialKind": "user-rejected"},
+        {"toolDenialKind": "user-rejected", "toolDenialByPerson": False},
+    ],
+)
+def test_user_abort_alone_before_queued_input_is_a_rejection(tmp_path: Path, fields: Row) -> None:
+    rows = [
+        _call("Bash"),
+        _result("User denied this tool use.", is_error=True, permissionDecision=_ABORT, **fields),
+        _claude_user("u", "Change course", promptSource="queued"),
+    ]
+    _, signal, message = claude_units(_write(tmp_path, *rows))
+    assert signal.kind == "user_signal" and signal.signal == "rejection"
+    assert signal.tool_use_id == "tx"
+    assert message.kind == "user_message" and message.queued and message.body == "Change course"
+
+
+_CLARIFICATION = 'The user wants to clarify these questions.\n- "Color?"\n  (No answer provided)'
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [_denied("tx", _REJECT + _CLARIFICATION), _denied("tx", userFeedback=_CLARIFICATION)],
+)
+def test_marker_after_unanswered_clarification_is_a_new_interrupt(
+    tmp_path: Path, reply: Row
+) -> None:
+    rows = [_call("AskUserQuestion"), reply, _marker("tx")]
+    _, rejection, marker = claude_units(_write(tmp_path, *rows))
+    assert rejection.kind == "user_signal" and rejection.signal == "rejection"
+    assert rejection.tool_use_id == "tx"
+    assert marker.kind == "user_signal" and marker.signal == "interrupt"
+    assert marker.tool_use_id is None
+
+
+def test_batch_stop_keeps_unanswered_clarification(tmp_path: Path) -> None:
+    calls = _batch("parallel", "a", "b")
+    calls["message"]["content"][0]["name"] = "AskUserQuestion"
+    rows = [
+        calls,
+        _denied("a", _REJECT + _CLARIFICATION),
+        _denied("b", toolCallEnded="stopped_during_run"),
+        _marker("b"),
+    ]
+    _, _, rejection, stop = claude_units(_write(tmp_path, *rows))
+    assert rejection.kind == "user_signal" and rejection.signal == "rejection"
+    assert rejection.tool_use_id == "a"
+    assert stop.kind == "user_signal" and stop.signal == "interrupt" and stop.tool_use_id == "b"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [_denied("a", _REJECT + "Wait here"), _denied("a", userFeedback="Wait here")],
+)
+def test_marker_after_rejection_with_words_is_a_new_interrupt(tmp_path: Path, reply: Row) -> None:
+    rows = [_batch("m", "a"), reply, _marker("a", interruptedByCancel=True)]
+    _, rejection, words, marker = claude_units(_write(tmp_path, *rows))
+    assert rejection.kind == "user_signal" and rejection.signal == "rejection"
+    assert rejection.tool_use_id == "a" and not rejection.interrupted_by_cancel
+    assert words.kind == "user_message" and words.body == "Wait here"
+    assert marker.kind == "user_signal" and marker.signal == "interrupt"
+    assert marker.tool_use_id is None and marker.interrupted_by_cancel
+
+
+@pytest.mark.parametrize(
+    "personal",
+    [
+        _denied("b", toolDenialByPerson=True),
+        _denied("b", permissionDecision={"source": "user_reject", "decision": "reject"}),
+        _denied("b", _REJECT + "Wait here", toolCallEnded="stopped_before_run"),
+    ],
+)
+def test_batch_stop_keeps_independent_rejections(tmp_path: Path, personal: Row) -> None:
+    rows = [
+        _batch("parallel", "a", "b", "c"),
+        _denied("a"),
+        personal,
+        _denied("c", toolCallEnded="stopped_during_run"),
+    ]
+    _, _, _, result, *items = claude_units(_write(tmp_path, *rows))
+    assert result.kind == "observation" and result.tool_use_id == "a"
+    assert [(i.signal, i.tool_use_id) for i in items if i.kind == "user_signal"] == [
+        ("rejection", "b"),
+        ("interrupt", "c"),
+    ]
+
+
+def test_explicit_wordless_rejection_takes_precedence_over_batch_closures(tmp_path: Path) -> None:
+    rows = [
+        _batch("parallel", "a", "b"),
+        _denied("a"),
+        _denied("b", toolDenialByPerson=True),
+        _marker("b"),
+    ]
+    _, _, result, signal = claude_units(_write(tmp_path, *rows))
+    assert result.kind == "observation" and result.tool_use_id == "a"
+    assert signal.kind == "user_signal" and signal.signal == "rejection"
+    assert signal.tool_use_id == "b"
+
+
+def test_two_turns_have_separate_stops(tmp_path: Path) -> None:
+    rows = [
+        _batch("one", "a"),
+        _denied("a", toolCallEnded="stopped_during_run"),
+        _marker("a"),
+        _claude_user("u", "Try again"),
+        _batch("two", "b"),
+        _denied("b", toolCallEnded="stopped_before_run"),
+        _marker("b", interruptedByCancel=True),
+    ]
+    _, first, message, _, second = claude_units(_write(tmp_path, *rows))
+    assert message.kind == "user_message" and message.body == "Try again"
+    assert first.kind == "user_signal" and first.signal == "interrupt" and first.tool_use_id == "a"
+    assert not first.interrupted_by_cancel
+    assert (
+        second.kind == "user_signal" and second.signal == "interrupt" and second.tool_use_id == "b"
+    )
+    assert second.interrupted_by_cancel
 
 
 def test_stop_before_execution_needs_evidence_of_the_user(tmp_path: Path) -> None:

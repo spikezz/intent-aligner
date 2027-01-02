@@ -30,16 +30,18 @@ from intent_aligner.claude_speech import (
     AUTHORS,
     UTTERANCES,
     Part,
+    ToolDecision,
     has_hook_feedback,
     hook_denial_lead,
     parts,
-    tool_interrupt,
+    tool_decision,
 )
 from intent_aligner.jsonl import DamagedLine, Record, read_jsonl
 from intent_aligner.merge import duplicate, missing_record
 from intent_aligner.units import split_reminders
 
 type Row = dict[str, Any]
+type _Result = tuple[Position, str]
 EPOCH = datetime.fromtimestamp(0, UTC)
 
 
@@ -65,7 +67,13 @@ class _ToolHistory:
     """Execution and denial logs can precede their exchange, including across forks."""
 
     calls: dict[str, Row] = attrs.Factory(dict)
+    messages: dict[str, str] = attrs.Factory(dict)
     results: dict[str, bytes] = attrs.Factory(dict)
+
+    def batch(self, result: _Result) -> str | _Result:
+        """Without an API message ID there is no evidence linking separate results."""
+        _, call = result
+        return self.messages.get(call, result)
 
     def unmatched(self, log: Row) -> Row:
         """A missing proposal and a missing response require independent evidence."""
@@ -104,7 +112,11 @@ class Timeline:
     goal_deliveries: dict[Position, Part] = attrs.Factory(dict)
     goal_echoes: set[tuple[Position, int]] = attrs.Factory(set)
     refusals: set[tuple[str, str]] = attrs.Factory(set)
-    queued_next: set[Position] = attrs.Factory(set)
+    # A closed sibling can carry an earlier approval. None keeps it out of approval handling.
+    tool_signals: dict[_Result, ToolDecision | None] = attrs.Factory(dict)
+    _pending_results: tuple[Position, Row, list[Part]] | None = None
+    _last_result: _Result | None = None
+    _markers: dict[Position, _Result] = attrs.Factory(dict)
     skipped: set[Position] = attrs.Factory(set)
     repeated_stops: set[Position] = attrs.Factory(set)
     cancelled: set[Position] = attrs.Factory(set)
@@ -112,8 +124,6 @@ class Timeline:
     command_args: set[Position] = attrs.Factory(set)
     tool_logs: dict[Position, list[Row]] = attrs.Factory(dict)
     ledger: Ledger = attrs.Factory(Ledger)
-    _previous_user: Position | None = None
-    _stopped: Position | None = None
     _unknown: Position | None = None
     images: dict[str, list[str]] = attrs.Factory(dict)
     _parents: dict[str, str] = attrs.Factory(dict)
@@ -145,10 +155,12 @@ class Timeline:
         elif kind == "declined-call":
             self.tool_logs[line] = [row["call"]]
         elif kind == "assistant":
-            self._stopped = None
+            self._last_result = None
             for block in row["message"]["content"]:
                 if block["type"] == "tool_use":
                     tools.calls[block["id"]] = block
+                    if message := row["message"].get("id"):
+                        tools.messages[block["id"]] = message
             if row.get("declinedCalls"):
                 self.tool_logs[line] = row["declinedCalls"]
         elif kind == "queue-operation":
@@ -161,10 +173,6 @@ class Timeline:
                 self.blocking_errors.add(error["blockingError"].strip())
             if "uuid" in row and row.get("parentUuid"):
                 self._parents[row["uuid"]] = row["parentUuid"]
-        elif kind == "user":
-            if self._previous_user is not None and row.get("promptSource") == "queued":
-                self.queued_next.add(self._previous_user)
-            self._previous_user = line
         elif kind == "system":
             text = row.get("content") or ""
             if row["subtype"] in ("model_refusal_fallback", "model_refusal_no_fallback") and (
@@ -203,6 +211,7 @@ class Timeline:
                             emitted_reminders(piece)
                         )
             if kind == "user":
+                self._classify_results(tools, queued_next=row.get("promptSource") == "queued")
                 self._link_interrupt(row, line, pieces)
                 if (
                     row.get("parentUuid")
@@ -260,23 +269,71 @@ class Timeline:
                     if stop or has_hook_feedback(row):
                         self.hook_feedback.add(part.body.strip())
 
+    def _classify_results(self, tools: _ToolHistory, *, queued_next: bool) -> None:
+        """A Bash abort needs the next user record to establish who stopped it."""
+        if self._pending_results is None:
+            return
+        line, row, results = self._pending_results
+        self._pending_results = None
+        for part in results:
+            assert part.block is not None
+            call = part.block["tool_use_id"]
+            name = tools.calls.get(call, {}).get("name")
+            if decision := tool_decision(row, part, name, queued_next=queued_next):
+                self.tool_signals[line, call] = decision
+
     def _link_interrupt(self, row: Row, line: Position, pieces: list[Part]) -> None:
-        """A harness marker can repeat a tool stop in this or the preceding user record."""
-        previous = self._stopped
-        self._stopped = None
-        cancelled = row.get("interruptedByCancel")
-        if (cancelled or "toolCallEnded" in row) and any(
-            p.kind == "tool_result" and tool_interrupt(row, p.body) for p in pieces
-        ):
-            self._stopped = line
-        stopped = self._stopped or previous
+        """A marker can share a result record or follow the last result of a batch."""
+        previous = self._last_result
+        self._last_result = None
+        results = [p for p in pieces if p.kind == "tool_result"]
+        if results:
+            self._pending_results = line, row, results
+            last = results[-1].block
+            assert last is not None
+            self._last_result = line, last["tool_use_id"]
+        result = self._last_result or previous
         # A flag alongside new words has no raw marker to match against an earlier stop.
-        if stopped is not None and any(p.kind == "interrupt" and p.raw for p in pieces):
-            self.repeated_stops.add(line)
-            if cancelled:
-                self.cancelled.add(stopped)
-        elif cancelled:
+        if result is not None and any(p.kind == "interrupt" and p.raw for p in pieces):
+            self._markers[line] = result
+            self._last_result = None
+        if row.get("interruptedByCancel"):
             self.cancelled.add(line)
+
+    def _resolve_stops(self, tools: _ToolHistory) -> None:
+        """Choose the call that ended each batch, keeping independent refusals."""
+        batches: dict[str | _Result, dict[_Result, ToolDecision]] = defaultdict(dict)
+        for key, decision in self.tool_signals.items():
+            assert decision is not None
+            batches[tools.batch(key)][key] = decision
+
+        owners: dict[str | _Result, _Result] = {}
+        for batch, decisions in batches.items():
+            endings = [key for key, decision in decisions.items() if not decision.continues_turn]
+            if not endings:
+                continue
+            # max preserves record order among equally strong candidates.
+            owner = max(
+                endings,
+                key=lambda k: (
+                    decisions[k].running,
+                    decisions[k].signal == "interrupt",
+                    decisions[k].personal,
+                ),
+            )
+            owners[batch] = owner
+            for key, decision in decisions.items():
+                if key != owner and not decision.personal:
+                    self.tool_signals[key] = None
+                    if key[0] in self.cancelled:
+                        self.cancelled.add(owner[0])
+
+        for line, result in self._markers.items():
+            batch = tools.batch(result)
+            if batch in owners:
+                self.repeated_stops.add(line)
+                if line in self.cancelled:
+                    self.cancelled.add(owners[batch][0])
 
     def _index_unmarked_prompt(self, row: Row, line: Position) -> str:
         """Queue, last-prompt and goal rows repeat the full text without attribution.
@@ -314,6 +371,8 @@ class Timeline:
 
     def finish(self, tools: _ToolHistory) -> None:
         """Resolve links only within the original session, including slice prefixes."""
+        self._classify_results(tools, queued_next=False)
+        self._resolve_stops(tools)
         for position, logs in self.tool_logs.items():
             self.tool_logs[position] = [tools.unmatched(log) for log in logs]
         for line, parent, images in self._sources:
