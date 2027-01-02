@@ -53,6 +53,8 @@ claude plugin update intent-aligner@intent-aligner
 
 如果更新改变了切分器，下次构图时可能会重复调用模型。
 
+旧版本把 `claude-<会话 ID>.jsonl` 和 `units.jsonl` 直接写在会话目录里。**更新后，这两个旧文件会保留，但不再更新。** 脚本应改为运行 `status` 命令，并从输出中 `cut.output` 指向的目录读取。新版本第一次切分成功后，才有这个目录。详见[会话命令说明](https://github.com/spikezz/intent-aligner/blob/main/docs/public/session-commands.md#cut)。
+
 需要卸载插件时，请运行以下命令。
 
 ```bash
