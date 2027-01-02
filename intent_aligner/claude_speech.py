@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
+import attrs
 from pydantic import BaseModel, ConfigDict
 
 from intent_aligner.claude_relay import bridge, channels
+from intent_aligner.claude_schema import question_notes
 from intent_aligner.units import INTERRUPT_MARKERS, Relay, split_reminders
 
 type Row = dict[str, Any]
@@ -305,28 +307,155 @@ def _tool_result(block: Row) -> Part:
     return Part(kind="tool_result", body=text, raw=text, block=block)
 
 
-def tool_interrupt(row: Row, text: str) -> bool:
-    """Use the same decision for a tool result and its possible interruption marker."""
+# Older results have no denial fields. Only these openings distinguish a user refusal
+# from a built-in safety check.
+REJECTION_PREFIXES = (
+    "The user doesn't want to proceed with this tool use",
+    "The user doesn't want to take this action right now",
+    "User denied this tool use.",
+)
+
+
+def _answers(answers: dict[str, str], notes: dict[str, str]) -> str:
+    parts = []
+    for question in answers | notes:
+        body = f"问题：{question}\n回答：{answers.get(question, '')}"
+        if question in notes:
+            body += f"\n备注：{notes[question]}"
+        parts.append(body)
+    return "\n\n".join(parts)
+
+
+_CLARIFY = "The user wants to clarify"
+_CLARIFICATION = re.compile(r'(?m)^- "([^\n]*)"\r?\n[ \t]*Answer:[ \t]*(.*?)(?=\r?\n- "|\Z)', re.S)
+
+
+def _rejection(text: str, answers: dict[str, str]) -> tuple[str, str, bool]:
+    """Separate the refusal template, user words and an explicit request to clarify."""
+    intro, marker, rest = text.partition("the user said:")
+    if not marker:
+        return text, "", False
+    words, note, tail = rest.partition(
+        "\n\nNote: The user's next message may contain a correction or preference"
+    )
+    if words.strip().startswith(_CLARIFY):
+
+        def extract(match: re.Match[str]) -> str:
+            question, answer = match.groups()
+            if (
+                not answer.strip()
+                or answer.strip() == "(No answer provided)"
+                or answers.get(question, answer) != answer
+            ):
+                return match[0]
+            answers[question] = answer
+            return match[0][: match.start(2) - match.start()]
+
+        return intro + marker + _CLARIFICATION.sub(extract, words) + note + tail, "", True
+    return intro + marker + note + tail, words.strip(), False
+
+
+def tool_messages(
+    answers: dict[str, str],
+    notes: dict[str, str],
+    feedback: str,
+    *,
+    rejection_words: str | None = None,
+) -> tuple[str, ...]:
+    """Collect the user's words once across the result, answers and feedback."""
+    if (
+        feedback in answers.values()
+        or feedback in notes.values()
+        or (
+            feedback.startswith(_CLARIFY)
+            and (rejection_words is not None or not _CLARIFICATION.search(feedback))
+        )
+    ):
+        feedback = ""
+    bodies = dict.fromkeys((rejection_words, _answers(answers, notes), feedback))
+    return tuple(body for body in bodies if body)
+
+
+@attrs.frozen
+class ToolDecision:
+    """A possible signal and its user messages before matching parallel results."""
+
+    signal: Literal["interrupt", "rejection"]
+    text: str
+    messages: tuple[str, ...]
+    personal: bool = False
+    running: bool = False
+    continues_turn: bool = False
+
+
+def tool_decision(
+    row: Row, part: Part, tool: str | None, *, queued_next: bool
+) -> ToolDecision | None:
+    """Classify a result using the permission source and the user's actual words."""
+    assert part.block is not None
+    text = part.body
+    result = row.get("toolUseResult")
+    data = result if isinstance(result, dict) else {}
     denial = row.get("toolDenialKind")
-    decision = (row.get("permissionDecision") or {}).get("decision")
+    ended = row.get("toolCallEnded")
+    running = ended == "stopped_during_run"
+    permission = row.get("permissionDecision") or {}
+    decision = permission.get("decision")
+    feedback = row.get("userFeedback") or ""
     if (
         row.get("interruptedByCancel")
         or row.get("interruptedBySendNow")
         or denial == "cancelled"
         or (denial == "interrupted" and text.startswith("Claude in Chrome tool call aborted"))
         or (not denial and decision == "cancelled")
-    ):
-        return True
-    ended = row.get("toolCallEnded")
-    if ended == "stopped_before_run":
-        # Stopping a batch marks its waiting calls user-rejected. An earlier accept does not
-        # explain that mark, but a rejection or a personal denial is a decision of its own.
-        return (
-            denial == "user-rejected"
-            and decision != "reject"
-            and row.get("toolDenialByPerson") is None
+        or running
+        or (
+            not denial
+            and tool == "Bash"
+            and data.get("interrupted")
+            and "Command was aborted before completion" in text
+            and queued_next
         )
-    return ended is not None
+    ):
+        messages = tool_messages(data.get("answers") or {}, question_notes(data), feedback)
+        return ToolDecision("interrupt", text, messages, running=running)
+
+    by_person = row.get("toolDenialByPerson")
+    source = permission.get("source")
+    prompt_aborted = decision == "reject" and source == "user_abort"
+    personal = by_person is True or (
+        decision == "reject" and source in ("user_reject", "user_temporary")
+    )
+    automatic = decision == "reject" and source in ("config", "hook", "classifier")
+    template = text.startswith(REJECTION_PREFIXES)
+    legacy = not denial and not permission and part.block.get("is_error") and template
+    rejected = (
+        personal
+        or prompt_aborted
+        or (by_person is None and not automatic and (denial == "user-rejected" or legacy))
+    )
+    if not rejected:
+        return None
+
+    answers = dict(data.get("answers") or {})
+    if template:
+        body, words, clarification = _rejection(text, answers)
+    else:
+        body, words, clarification = text, "", text.startswith(_CLARIFY)
+    messages = tool_messages(answers, question_notes(data), feedback, rejection_words=words)
+    continues_turn = bool(messages) or clarification or feedback.startswith(_CLARIFY)
+    personal = personal or continues_turn
+    # A previous accept still allows a batch stop to close a waiting call as user-rejected.
+    if (
+        ended == "stopped_before_run"
+        and denial == "user-rejected"
+        and decision != "reject"
+        and not personal
+    ):
+        return ToolDecision("interrupt", text, messages)
+    return ToolDecision(
+        "rejection", body, messages, personal=personal, continues_turn=continues_turn
+    )
 
 
 def has_hook_feedback(row: Row) -> bool:

@@ -28,7 +28,7 @@ from intent_aligner.claude_speech import (
     hook_denial_lead,
     parts,
     rendered_text,
-    tool_interrupt,
+    tool_messages,
 )
 from intent_aligner.claude_timeline import Timeline, hook_wording, scan, timeline_rows
 from intent_aligner.seeds import BERLIN
@@ -46,15 +46,6 @@ from intent_aligner.units import (
     UserSignal,
     render_tool_call,
     rule_sections,
-)
-
-# Claude Code's fixed openings for a tool call the user turned down. The safety-check
-# denial ("denied by a built-in Claude Code safety check") is not the user and stays
-# an observation.
-REJECTION_PREFIXES = (
-    "The user doesn't want to proceed with this tool use",
-    "The user doesn't want to take this action right now",
-    "User denied this tool use.",
 )
 
 
@@ -1221,44 +1212,6 @@ def _emit(
         yield _observation(record, "system", hook)
 
 
-def _answers(answers: dict[str, str], notes: dict[str, str]) -> str:
-    parts = []
-    for question in answers | notes:
-        body = f"问题：{question}\n回答：{answers.get(question, '')}"
-        if question in notes:
-            body += f"\n备注：{notes[question]}"
-        parts.append(body)
-    return "\n\n".join(parts)
-
-
-_CLARIFY = "The user wants to clarify"
-_CLARIFICATION = re.compile(r'(?m)^- "([^\n]*)"\r?\n[ \t]*Answer:[ \t]*(.*?)(?=\r?\n- "|\Z)', re.S)
-
-
-def _rejection(text: str, answers: dict[str, str]) -> tuple[str, str]:
-    intro, marker, rest = text.partition("the user said:")
-    if not marker:
-        return text, ""
-    words, note, tail = rest.partition(
-        "\n\nNote: The user's next message may contain a correction or preference"
-    )
-    if words.strip().startswith(_CLARIFY):
-
-        def extract(match: re.Match[str]) -> str:
-            question, answer = match.groups()
-            if (
-                not answer.strip()
-                or answer.strip() == "(No answer provided)"
-                or answers.get(question, answer) != answer
-            ):
-                return match[0]
-            answers[question] = answer
-            return match[0][: match.start(2) - match.start()]
-
-        return intro + marker + _CLARIFICATION.sub(extract, words) + note + tail, ""
-    return intro + marker + note + tail, words.strip()
-
-
 def _edit_arguments(values: dict[str, Any]) -> dict[str, Any]:
     return {k.replace("_", "").lower(): v for k, v in values.items()}
 
@@ -1314,69 +1267,23 @@ def _result_items(
         state.calls.record_file(state.calls.reads[call], body, call)
     answers = dict(data.get("answers") or {})
     notes = question_notes(data)
-    feedback = record.get("userFeedback") or ""
     denial = record.get("toolDenialKind")
     decision = record.get("permissionDecision") or {}
     accepted = decision.get("decision") == "accept"
     approved = accepted and decision.get("source") in ("user_temporary", "user_permanent")
     error = bool(block.get("is_error"))
-    cancelled = state.line in state.timeline.cancelled
-    interrupt = (
-        cancelled
-        or tool_interrupt(record, text)
-        or (
-            not denial
-            and tool == "Bash"
-            and data.get("interrupted")
-            and "Command was aborted before completion" in text
-            and state.line in state.timeline.queued_next
-        )
-    )
-    by_person = record.get("toolDenialByPerson")
-    automatic_rejection = decision.get("decision") == "reject" and decision.get("source") in (
-        "config",
-        "hook",
-        "classifier",
-    )
-    personal_rejection = decision.get("decision") == "reject" and decision.get("source") in (
-        "user_abort",
-        "user_reject",
-        "user_temporary",
-    )
-    rejected = (
-        by_person is True
-        or (
-            denial == "user-rejected"
-            and not automatic_rejection
-            and (by_person is None or personal_rejection)
-        )
-        or (
-            not denial
-            and by_person is None
-            and (
-                personal_rejection
-                or (not decision and error and text.startswith(REJECTION_PREFIXES))
-            )
-        )
-    )
-    words = ""
+    key = state.line, call
+    signal = state.timeline.tool_signals.get(key)
     correction = ""
-    if interrupt:
+    if signal:
         yield UserSignal(
             source=source,
-            signal="interrupt",
-            text=text,
+            signal=signal.signal,
+            text=signal.text,
             tool_use_id=call,
-            interrupted_by_cancel=cancelled,
+            interrupted_by_cancel=state.line in state.timeline.cancelled,
         )
-    elif rejected:
-        template, words = (
-            _rejection(text, answers)
-            if error and text.startswith(REJECTION_PREFIXES)
-            else (text, "")
-        )
-        yield UserSignal(source=source, signal="rejection", text=template, tool_use_id=call)
-    else:
+    elif key not in state.timeline.tool_signals:
         if tool == "Edit" and not error and not denial and decision.get("decision") != "reject":
             state.calls.apply_edit(call, data)
         if tool == "ExitPlanMode" and (
@@ -1409,7 +1316,7 @@ def _result_items(
         plan = data.get("plan") if tool == "ExitPlanMode" else None
         shown = plan if plan and (plan in text or plan in correction) else None
         details = _result_details(record, [part], proposed, shown)
-    if interrupt or rejected:
+    if signal:
         # A decision replaces the result. Keep tool details separate from the user's words.
         if details:
             yield _observation(record, "system", details)
@@ -1424,15 +1331,13 @@ def _result_items(
         yield Observation(
             source=source, origin="tool_result", text=output, tool_use_id=call, is_error=error
         )
-    if (
-        feedback in answers.values()
-        or feedback in notes.values()
-        or (feedback.startswith(_CLARIFY) and (rejected or not _CLARIFICATION.search(feedback)))
-    ):
-        feedback = ""
-    for body in dict.fromkeys((words, _answers(answers, notes), feedback)):
-        if body:
-            yield UserMessage(source=source, body=body, queued=False, images=())
+    messages = (
+        signal.messages
+        if signal
+        else tool_messages(answers, notes, record.get("userFeedback") or "")
+    )
+    for body in messages:
+        yield UserMessage(source=source, body=body, queued=False, images=())
 
 
 def _observation(record: dict[str, Any], origin: PushedOrigin, text: str) -> Observation:
